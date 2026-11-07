@@ -1659,11 +1659,11 @@ struct SendDestinationView: View {
         defer { isRefreshingSendMaxFee = false }
 
         await syncService.refresh(
+            .init(reason: .feeEstimate),
             profile: activeProfile,
             walletStore: walletStore,
             engine: engine,
-            preferences: preferences,
-            force: true
+            preferences: preferences
         )
         updateSendMaxAmount()
     }
@@ -2522,9 +2522,8 @@ private struct VerifiedTransactionReviewView: View {
                   review.changeVerified, review.feeVerified else {
                 throw SendVerificationError.integrityCheckFailed
             }
-            await syncService.refresh(profile: profile, walletStore: walletStore,
-                engine: engine, preferences: preferences, force: true,
-                includeTransactionHistory: false)
+            await syncService.refresh(.init(reason: .transactionValidation, work: [.wallet]),
+                profile: profile, walletStore: walletStore, engine: engine, preferences: preferences)
             guard syncService.state == .connected else {
                 throw SendVerificationError.walletStateChanged
             }
@@ -2570,9 +2569,8 @@ private struct VerifiedTransactionReviewView: View {
             } else {
                 showingBroadcastSuccess = true
             }
-            await syncService.refresh(profile: profile, walletStore: walletStore,
-                engine: engine, preferences: preferences, force: true,
-                includeTransactionHistory: false)
+            await syncService.refresh(.init(reason: .postBroadcast, work: [.wallet]),
+                profile: profile, walletStore: walletStore, engine: engine, preferences: preferences)
         } catch {
             testnetErrorMessage = StandardSendFee.errorMessage(error.localizedDescription)
         }

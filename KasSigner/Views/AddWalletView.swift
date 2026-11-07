@@ -401,9 +401,10 @@ struct AddWalletView: View {
             if let profile = walletStore.selectedProfile, profile.id == savedID,
                profile.requiresInitialDiscovery || profile.requiresInitialHistorySync {
                 Task { @MainActor in
-                    await syncService.refresh(profile: profile, walletStore: walletStore, engine: engine,
-                        preferences: preferences, force: false, includeTransactionHistory: true,
-                        addressDiscoveryPolicy: profile.requiresInitialDiscovery ? .comprehensive : .lightweight)
+                    await syncService.refresh(
+                        .init(reason: .activation, force: false,
+                              addressDiscoveryPolicy: profile.requiresInitialDiscovery ? .comprehensive : .lightweight),
+                        profile: profile, walletStore: walletStore, engine: engine, preferences: preferences)
                     guard !Task.isCancelled, walletStore.selectedProfileID == profile.id else { return }
                     syncService.completeTransactionHistoryReconciliation(profileID: profile.id, walletStore: walletStore)
                 }

@@ -407,9 +407,8 @@ final class InitialDiscoveryRetryTests: XCTestCase {
         let profile = WalletProfile(name: "Pending", kpub: "retry-test",
                                     requiresInitialDiscovery: true, requiresInitialHistorySync: true)
         wallet.beginPendingImport(profile)
-        await sync.refresh(profile: profile, walletStore: wallet, engine: engine,
-                           preferences: preferences, force: true, includeTransactionHistory: false,
-                           addressDiscoveryPolicy: .comprehensive)
+        await sync.refresh(.init(reason: .activation, work: [.wallet], addressDiscoveryPolicy: .comprehensive),
+                           profile: profile, walletStore: wallet, engine: engine, preferences: preferences)
         XCTAssertEqual(sync.initialDiscoveryError,
                        "Connect to the internet and retry discovery. The wallet has not been opened.")
         var errors: [String?] = []
@@ -420,9 +419,9 @@ final class InitialDiscoveryRetryTests: XCTestCase {
             errorSubscription.cancel()
             stateSubscription.cancel()
         }
-        await sync.refresh(profile: profile, walletStore: wallet, engine: engine,
-                           preferences: preferences, force: true, retryInitialDiscoveryWhenOffline: true,
-                           includeTransactionHistory: false, addressDiscoveryPolicy: .comprehensive)
+        await sync.refresh(.init(reason: .importRetry, work: [.wallet], retryInitialDiscoveryWhenOffline: true,
+                                 addressDiscoveryPolicy: .comprehensive),
+                           profile: profile, walletStore: wallet, engine: engine, preferences: preferences)
         XCTAssertEqual(sync.state, .failed("Complete discovery requires Automatic Nodes."))
         XCTAssertTrue(sync.initialDiscoveryError?.contains("select Automatic Nodes") == true)
         XCTAssertTrue(errors.contains(where: { $0 == nil }))
@@ -432,15 +431,14 @@ final class InitialDiscoveryRetryTests: XCTestCase {
         XCTAssertNil(sync.snapshot)
 
         // The exception is scoped to this explicit retry, not future refreshes.
-        await sync.refresh(profile: profile, walletStore: wallet, engine: engine,
-                           preferences: preferences, force: true, includeTransactionHistory: false)
+        await sync.refresh(.init(reason: .manual, work: [.wallet]),
+                           profile: profile, walletStore: wallet, engine: engine, preferences: preferences)
         XCTAssertEqual(sync.state, .failed("No internet connection."))
 
         // A completed account cannot use the initial-import exception.
         let completed = WalletProfile(name: "Existing", kpub: "existing")
-        await sync.refresh(profile: completed, walletStore: wallet, engine: engine,
-                           preferences: preferences, force: true, retryInitialDiscoveryWhenOffline: true,
-                           includeTransactionHistory: false)
+        await sync.refresh(.init(reason: .importRetry, work: [.wallet], retryInitialDiscoveryWhenOffline: true),
+                           profile: completed, walletStore: wallet, engine: engine, preferences: preferences)
         XCTAssertEqual(sync.state, .failed("No internet connection."))
     }
 }
@@ -2024,7 +2022,8 @@ private final class RefreshScopeOneGate: @unchecked Sendable {
     private var requests: [RefreshScopeOneProtocol] = []
     var count: Int { lock.withLock { requests.count } }
     func append(_ request: RefreshScopeOneProtocol) { lock.withLock { requests.append(request) } }
-    func respond(_ index: Int, json: [String: Any]) throws {
+    func request(at index: Int) -> URLRequest { lock.withLock { requests[index].request } }
+    func respond(_ index: Int, json: Any) throws {
         let request = lock.withLock { requests[index] }
         let data = try JSONSerialization.data(withJSONObject: json)
         let response = HTTPURLResponse(url: request.request.url!, statusCode: 200,
@@ -2133,12 +2132,12 @@ final class RefreshContextSafetyTests: XCTestCase {
         let fresh = Task { await service.refreshVirtualBlueScore(force: true) }
         try await waitForRequests(2, gate: gate)
         try gate.respond(0, json: ["blueScore": 1000])
-        await old.value
+        _ = await old.value
         XCTAssertNil(service.virtualBlueScore)
         await service.refreshVirtualBlueScore(force: true)
         XCTAssertEqual(gate.count, 2, "Old cleanup must not clear the new in-flight request")
         try gate.respond(1, json: ["blueScore": 9])
-        await fresh.value
+        _ = await fresh.value
         XCTAssertEqual(service.virtualBlueScore, 9)
     }
 
@@ -2177,6 +2176,533 @@ final class RefreshContextSafetyTests: XCTestCase {
         try gate.respond(1, json: response(200))
         await fresh.value
         XCTAssertEqual(fixture.wallet.transactions.first { $0.transactionID == id }?.acceptingBlockBlueScore, 200)
+    }
+}
+
+@MainActor
+final class RefreshRequestInterfaceTests: XCTestCase {
+    private func client() -> TransactionHistoryClient {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [TestnetActivityFixtureProtocol.self]
+        return TransactionHistoryClient(session: URLSession(configuration: configuration), pause: { _ in })
+    }
+
+    func testWalletFailureReportsRequestedWorkWithoutStartingOtherWorkers() async {
+        for network in KaspaNetwork.allCases {
+            let fixture = RefreshScopeOneFixture()
+            defer { fixture.cleanup() }
+            fixture.preferences.network = network
+            fixture.wallet.activateNetwork(network)
+            let profile = WalletProfile(name: "Offline", kpub: "refresh-request-offline", network: network.rawValue)
+            XCTAssertTrue(fixture.wallet.add(profile))
+            let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { false })
+            let result = await service.refresh(.init(reason: .manual), profile: profile,
+                walletStore: fixture.wallet, engine: KasSignerEngine(), preferences: fixture.preferences)
+            XCTAssertEqual(result.request.reason, .manual)
+            XCTAssertEqual(result[.wallet], .failed("No internet connection."))
+            XCTAssertEqual(result[.transactionHistory], .failed("No internet connection."))
+            XCTAssertEqual(result[.confirmationScore], .notRequested)
+            XCTAssertEqual(result[.historicalAddresses], .notRequested)
+            XCTAssertEqual(result.context?.profileID, profile.id)
+            XCTAssertNil(service.transactionHistoryUpdatedAt)
+            XCTAssertNil(service.transactionHistoryError)
+        }
+    }
+
+    func testHistoryOnlyReportsCompletionCooldownAndFailureOnBothNetworks() async {
+        defer { TestnetActivityFixtureProtocol.install(nil) }
+        for network in KaspaNetwork.allCases {
+            let fixture = RefreshScopeOneFixture()
+            defer { fixture.cleanup() }
+            fixture.preferences.network = network
+            fixture.wallet.activateNetwork(network)
+            let address = network == .mainnet ? "kaspa:qrefreshrequest" : "kaspatest:qrefreshrequest"
+            let profile = WalletProfile(name: "History", kpub: "refresh-request-history", network: network.rawValue,
+                receiveAddresses: [address])
+            XCTAssertTrue(fixture.wallet.add(profile))
+            let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true }, historyClient: client())
+            let engine = KasSignerEngine()
+            TestnetActivityFixtureProtocol.install { request in
+                XCTAssertEqual(request.url?.path, "/addresses/active")
+                XCTAssertEqual(request.url?.host, network == .mainnet ? "api.kaspa.org" : "api-tn10.kaspa.org")
+                return (200, try JSONSerialization.data(withJSONObject: [["address": address, "active": false]]))
+            }
+            let request = WalletSyncService.RefreshRequest(reason: .historyScreen, work: [.transactionHistory], force: false)
+            let completed = await service.refresh(request, profile: profile,
+                walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
+            XCTAssertEqual(completed[.transactionHistory], .completed)
+            XCTAssertEqual(completed[.wallet], .notRequested)
+            XCTAssertEqual(service.state, .idle, "History-only work must not run the wallet/fee worker")
+            XCTAssertNil(service.snapshot)
+            let throttled = await service.refresh(request, profile: profile,
+                walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
+            XCTAssertEqual(throttled[.transactionHistory], .unchanged)
+            TestnetActivityFixtureProtocol.install { _ in (403, Data()) }
+            let failed = await service.refresh(.init(reason: .manual, work: [.transactionHistory], forceTransactionHistory: true),
+                profile: profile, walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
+            guard case .failed(let message) = failed[.transactionHistory] else {
+                XCTFail("Expected the history worker's error"); continue
+            }
+            XCTAssertTrue(message.contains("HTTP 403"))
+            XCTAssertEqual(failed[.wallet], .notRequested)
+        }
+    }
+
+    func testScoreOnlyReportsCompletionAndFailureAndKeepsLastValidScoreOnBothNetworks() async {
+        defer { TestnetActivityFixtureProtocol.install(nil) }
+        for network in KaspaNetwork.allCases {
+            let fixture = RefreshScopeOneFixture()
+            defer { fixture.cleanup() }
+            fixture.preferences.network = network
+            fixture.wallet.activateNetwork(network)
+            let profile = WalletProfile(name: "Score", kpub: "refresh-request-score", network: network.rawValue)
+            XCTAssertTrue(fixture.wallet.add(profile))
+            let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true }, historyClient: client())
+            service.preload(profile: profile)
+            service.rememberVirtualBlueScore(42)
+            TestnetActivityFixtureProtocol.install { request in
+                XCTAssertEqual(request.url?.path, "/info/virtual-chain-blue-score")
+                XCTAssertEqual(request.url?.host, network == .mainnet ? "api.kaspa.org" : "api-tn10.kaspa.org")
+                return (200, Data("{\"blueScore\":100}".utf8))
+            }
+            let engine = KasSignerEngine()
+            let completed = await service.refresh(.init(reason: .scheduled, work: [.confirmationScore]),
+                profile: profile, walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
+            XCTAssertEqual(completed[.confirmationScore], .completed)
+            XCTAssertEqual(service.virtualBlueScore, 100)
+            TestnetActivityFixtureProtocol.install { _ in (200, Data("{}".utf8)) }
+            let result = await service.refresh(.init(reason: .scheduled, work: [.confirmationScore]),
+                profile: profile, walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
+            guard case .failed = result[.confirmationScore] else { XCTFail("Expected a score lookup failure"); continue }
+            XCTAssertEqual(service.virtualBlueScore, 100)
+            XCTAssertEqual(result[.wallet], .notRequested)
+            XCTAssertEqual(result[.transactionHistory], .notRequested)
+            XCTAssertEqual(service.state, .idle)
+        }
+    }
+
+    func testScoreRequestReportsScheduledWhileOriginalWorkRunsAndObsoleteAfterSwitch() async throws {
+        let fixture = RefreshScopeOneFixture()
+        let gate = RefreshScopeOneGate()
+        RefreshScopeOneProtocol.install(gate)
+        defer { RefreshScopeOneProtocol.install(nil); fixture.cleanup() }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RefreshScopeOneProtocol.self]
+        let client = TransactionHistoryClient(session: URLSession(configuration: configuration), pause: { _ in })
+        let a = WalletProfile(name: "A", kpub: "request-held-a")
+        let b = WalletProfile(name: "B", kpub: "request-held-b")
+        XCTAssertTrue(fixture.wallet.add(a)); XCTAssertTrue(fixture.wallet.add(b))
+        fixture.wallet.selectedProfileID = a.id
+        let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true }, historyClient: client)
+        let engine = KasSignerEngine()
+        let request = WalletSyncService.RefreshRequest(reason: .scheduled, work: [.confirmationScore])
+        let original = Task { await service.refresh(request, profile: a,
+            walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
+        for _ in 0..<200 where gate.count == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(gate.count, 1)
+        guard gate.count == 1 else { original.cancel(); return }
+        let joined = await service.refresh(request, profile: a,
+            walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
+        XCTAssertEqual(joined[.confirmationScore], .scheduled)
+        XCTAssertEqual(gate.count, 1, "Scope two must preserve the existing in-flight score guard")
+        fixture.wallet.selectedProfileID = b.id
+        service.preload(profile: b)
+        try gate.respond(0, json: ["blueScore": 100])
+        let obsolete = await original.value
+        XCTAssertEqual(obsolete[.confirmationScore], .obsolete)
+        XCTAssertNil(service.virtualBlueScore)
+    }
+
+    func testWrongWalletNetworkAndCanceledRequestsAreObsoleteBeforeWorkStarts() async {
+        let fixture = RefreshScopeOneFixture()
+        defer { fixture.cleanup() }
+        let a = WalletProfile(name: "A", kpub: "request-reject-a")
+        let b = WalletProfile(name: "B", kpub: "request-reject-b")
+        XCTAssertTrue(fixture.wallet.add(a)); XCTAssertTrue(fixture.wallet.add(b))
+        fixture.wallet.selectedProfileID = a.id
+        let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { false })
+        let engine = KasSignerEngine()
+        let wrongWallet = await service.refresh(.init(reason: .manual), profile: b,
+            walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
+        XCTAssertEqual(wrongWallet[.wallet], .obsolete)
+        XCTAssertNil(wrongWallet.context)
+        fixture.preferences.network = .testnet10
+        let wrongNetwork = await service.refresh(.init(reason: .manual), profile: a,
+            walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
+        XCTAssertEqual(wrongNetwork[.wallet], .obsolete)
+        fixture.preferences.network = .mainnet
+        let task = Task { await service.refresh(.init(reason: .manual), profile: a,
+            walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
+        task.cancel()
+        let canceled = await task.value
+        XCTAssertEqual(canceled[.wallet], .obsolete)
+        XCTAssertEqual(service.state, .idle)
+    }
+
+    func testHistoricalCoverageRequestKeepsItsExistingCooldown() async {
+        let fixture = RefreshScopeOneFixture()
+        defer { fixture.cleanup() }
+        let profile = WalletProfile(name: "Coverage", kpub: "request-coverage", lastHistoricalDiscoveryAt: Date())
+        XCTAssertTrue(fixture.wallet.add(profile))
+        let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true })
+        let result = await service.refresh(.init(reason: .scheduled, work: [.historicalAddresses], force: false),
+            profile: profile, walletStore: fixture.wallet, engine: KasSignerEngine(), preferences: fixture.preferences)
+        XCTAssertEqual(result[.historicalAddresses], .unchanged)
+        XCTAssertEqual(result[.wallet], .notRequested)
+        XCTAssertEqual(service.state, .idle)
+    }
+}
+
+@MainActor
+private final class RefreshWalletGate {
+    private(set) var profiles: [WalletProfile] = []
+    private var pending: [CheckedContinuation<WalletSyncPayload, Error>?] = []
+    var count: Int { profiles.count }
+
+    func sync(_ profile: WalletProfile, configuration: [String: Any]) async throws -> WalletSyncPayload {
+        profiles.append(profile)
+        return try await withCheckedThrowingContinuation { pending.append($0) }
+    }
+
+    func respond(_ index: Int, amount: UInt64 = 10) {
+        let continuation = pending[index]
+        pending[index] = nil
+        continuation?.resume(returning: WalletSyncPayload(
+            balance: WalletBalanceInfo(totalSompi: amount, totalKas: Double(amount) / 100_000_000,
+                utxoCount: 1, fundedAddresses: 1, fundedReceiveIndices: [], fundedChangeIndices: []),
+            utxos: [WalletUTXO(txID: "refresh-pass-\(index)", index: 0, amount: amount,
+                scriptPublicKey: [], blockDAAScore: 1, covenantID: nil)],
+            nodeURL: "wss://refresh-fixture.invalid", resolverName: "fixture", syncedAt: Date().timeIntervalSince1970))
+    }
+
+    func releasePending() {
+        for index in pending.indices where pending[index] != nil {
+            pending[index]?.resume(throwing: URLError(.cancelled))
+            pending[index] = nil
+        }
+    }
+}
+
+@MainActor
+final class RefreshCoalescingTests: XCTestCase {
+    private func waitUntil(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+        for _ in 0..<200 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("Refresh did not reach the expected state", file: file, line: line)
+        throw URLError(.timedOut)
+    }
+
+    private func profile(_ network: KaspaNetwork) -> WalletProfile {
+        let count = network == .mainnet ? 50 : 8
+        let prefix = network == .mainnet ? "kaspa:" : "kaspatest:"
+        return WalletProfile(name: "Coalescing", kpub: "refresh-coalescing", network: network.rawValue,
+            receiveAddresses: (0..<count).map { "\(prefix)qreceive\($0)" },
+            changeAddresses: (0..<count).map { "\(prefix)qchange\($0)" })
+    }
+
+    private func service(_ fixture: RefreshScopeOneFixture, gate: RefreshWalletGate,
+                         historyClient: TransactionHistoryClient = TransactionHistoryClient()) -> WalletSyncService {
+        WalletSyncService(defaults: fixture.defaults, networkAvailability: { true }, historyClient: historyClient,
+            walletSync: { try await gate.sync($0, configuration: $1) },
+            feeEstimate: { _ in FeeEstimate(lowSompiPerGram: 1, normalSompiPerGram: 1, prioritySompiPerGram: 1,
+                suggestedFee: 1, lowSeconds: 1, normalSeconds: 1, prioritySeconds: 1) })
+    }
+
+    func testRoutineForcedRequestsShareRunningWorkOnBothNetworks() async throws {
+        for network in KaspaNetwork.allCases {
+            let fixture = RefreshScopeOneFixture()
+            let gate = RefreshWalletGate()
+            fixture.preferences.network = network
+            fixture.wallet.activateNetwork(network)
+            let profile = profile(network)
+            XCTAssertTrue(fixture.wallet.add(profile))
+            let service = service(fixture, gate: gate)
+            defer { service.reset(); gate.releasePending(); WalletSnapshotCache.shared.remove(profileID: profile.id); fixture.cleanup() }
+            let engine = KasSignerEngine()
+            var callbacks = 0
+            let first = Task { await service.refresh(.init(reason: .activation, work: [.wallet], force: false),
+                profile: profile, walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences,
+                onWalletReady: { callbacks += 1 }) }
+            try await waitUntil { gate.count == 1 }
+            let callers = [WalletSyncService.RefreshReason.scheduled, .activation].map { reason in
+                Task { await service.refresh(.init(reason: reason, work: [.wallet], force: true),
+                    profile: profile, walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences,
+                    onWalletReady: { callbacks += 1 }) }
+            }
+            try await Task.sleep(for: .milliseconds(20))
+            XCTAssertEqual(gate.count, 1)
+            gate.respond(0)
+            let firstResult = await first.value
+            XCTAssertEqual(firstResult[.wallet], .completed)
+            for caller in callers { let result = await caller.value; XCTAssertEqual(result[.wallet], .completed) }
+            XCTAssertEqual(gate.count, 1, "Force alone must not create a second pass")
+            XCTAssertEqual(callbacks, 3)
+        }
+    }
+
+    func testFreshnessRequestsMergeButNewEventDuringFollowUpGetsAnotherPass() async throws {
+        for network in KaspaNetwork.allCases {
+            let fixture = RefreshScopeOneFixture()
+            let gate = RefreshWalletGate()
+            fixture.preferences.network = network
+            fixture.wallet.activateNetwork(network)
+            let profile = profile(network)
+            XCTAssertTrue(fixture.wallet.add(profile))
+            let service = service(fixture, gate: gate)
+            defer { service.reset(); gate.releasePending(); WalletSnapshotCache.shared.remove(profileID: profile.id); fixture.cleanup() }
+            let engine = KasSignerEngine()
+            var firstFinished = false
+            var followUpsFinished = 0
+            let first = Task {
+                let result = await service.refresh(.init(reason: .activation, work: [.wallet]), profile: profile,
+                    walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
+                firstFinished = true
+                return result
+            }
+            try await waitUntil { gate.count == 1 }
+            let callers = [WalletSyncService.RefreshReason.manual, .liveNotification, .postBroadcast,
+                           .connectivityRestored, .transactionValidation].map { reason in
+                Task {
+                    let result = await service.refresh(.init(reason: reason, work: [.wallet]), profile: profile,
+                        walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
+                    followUpsFinished += 1
+                    return result
+                }
+            }
+            try await Task.sleep(for: .milliseconds(20))
+            gate.respond(0, amount: 10)
+            try await waitUntil { gate.count == 2 && firstFinished }
+            XCTAssertEqual(followUpsFinished, 0)
+            var lateFinished = false
+            let late = Task {
+                let result = await service.refresh(.init(reason: .liveNotification, work: [.wallet]), profile: profile,
+                    walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
+                lateFinished = true
+                return result
+            }
+            try await Task.sleep(for: .milliseconds(20))
+            gate.respond(1, amount: 20)
+            try await waitUntil { gate.count == 3 && followUpsFinished == callers.count }
+            XCTAssertFalse(lateFinished)
+            gate.respond(2, amount: 30)
+            let firstResult = await first.value
+            XCTAssertEqual(firstResult[.wallet], .completed)
+            for caller in callers { let result = await caller.value; XCTAssertEqual(result[.wallet], .completed) }
+            let lastResult = await late.value
+            XCTAssertEqual(lastResult[.wallet], .completed)
+            XCTAssertEqual(service.snapshot?.balance.totalSompi, 30)
+            XCTAssertEqual(gate.count, 3)
+        }
+    }
+
+    func testStrongerAddressCoverageGetsFollowUpDespiteRoutineCooldown() async throws {
+        let fixture = RefreshScopeOneFixture()
+        let gate = RefreshWalletGate()
+        let profile = profile(.mainnet)
+        XCTAssertTrue(fixture.wallet.add(profile))
+        let service = service(fixture, gate: gate)
+        defer { service.reset(); gate.releasePending(); WalletSnapshotCache.shared.remove(profileID: profile.id); fixture.cleanup() }
+        let engine = KasSignerEngine()
+        let first = Task { await service.refresh(.init(reason: .scheduled, work: [.wallet], force: false), profile: profile,
+            walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
+        try await waitUntil { gate.count == 1 }
+        var expanded = profile
+        expanded.receiveAddresses.append("kaspa:qnewlydiscovered")
+        XCTAssertTrue(fixture.wallet.update(expanded))
+        let expandedProfile = expanded
+        let next = Task { await service.refresh(.init(reason: .activation, work: [.wallet], force: false), profile: expandedProfile,
+            walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
+        try await Task.sleep(for: .milliseconds(20))
+        gate.respond(0)
+        try await waitUntil { gate.count == 2 }
+        XCTAssertTrue(gate.profiles[1].receiveAddresses.contains("kaspa:qnewlydiscovered"))
+        gate.respond(1)
+        _ = await first.value
+        let result = await next.value
+        XCTAssertEqual(result[.wallet], .completed)
+    }
+
+    func testCanceledCallerFinishesWithoutCancelingSharedWalletWork() async throws {
+        let fixture = RefreshScopeOneFixture()
+        let gate = RefreshWalletGate()
+        let profile = profile(.mainnet)
+        XCTAssertTrue(fixture.wallet.add(profile))
+        let service = service(fixture, gate: gate)
+        defer { service.reset(); gate.releasePending(); WalletSnapshotCache.shared.remove(profileID: profile.id); fixture.cleanup() }
+        let engine = KasSignerEngine()
+        var callbacks = 0
+        let first = Task { await service.refresh(.init(reason: .activation, work: [.wallet]), profile: profile,
+            walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences,
+            onWalletReady: { callbacks += 1 }) }
+        try await waitUntil { gate.count == 1 }
+        var canceledFinished = false
+        let canceled = Task {
+            let result = await service.refresh(.init(reason: .scheduled, work: [.wallet]), profile: profile,
+                walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences,
+                onWalletReady: { callbacks += 100 })
+            canceledFinished = true
+            return result
+        }
+        try await Task.sleep(for: .milliseconds(20))
+        canceled.cancel()
+        try await waitUntil { canceledFinished }
+        let canceledResult = await canceled.value
+        XCTAssertEqual(canceledResult[.wallet], .obsolete)
+        XCTAssertNil(service.snapshot)
+        gate.respond(0)
+        let result = await first.value
+        XCTAssertEqual(result[.wallet], .completed)
+        XCTAssertEqual(callbacks, 1)
+        XCTAssertEqual(gate.count, 1)
+    }
+
+    func testNodeChangeReleasesOldWaitersBeforeOldNetworkResponseArrives() async throws {
+        let fixture = RefreshScopeOneFixture()
+        let gate = RefreshWalletGate()
+        let profile = profile(.mainnet)
+        XCTAssertTrue(fixture.wallet.add(profile))
+        let service = service(fixture, gate: gate)
+        defer { service.reset(); gate.releasePending(); WalletSnapshotCache.shared.remove(profileID: profile.id); fixture.cleanup() }
+        let engine = KasSignerEngine()
+        var oldFinished = false
+        let old = Task {
+            let result = await service.refresh(.init(reason: .activation, work: [.wallet]), profile: profile,
+                walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
+            oldFinished = true
+            return result
+        }
+        try await waitUntil { gate.count == 1 }
+        fixture.preferences.nodeMode = .custom
+        fixture.preferences.customNodeURL = "wss://replacement.invalid"
+        let fresh = Task { await service.refresh(.init(reason: .nodeSettingsChanged, work: [.wallet]), profile: profile,
+            walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
+        try await waitUntil { gate.count == 2 && oldFinished }
+        let oldResult = await old.value
+        XCTAssertEqual(oldResult[.wallet], .obsolete)
+        gate.respond(0, amount: 10)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertNil(service.snapshot)
+        gate.respond(1, amount: 20)
+        let result = await fresh.value
+        XCTAssertEqual(result[.wallet], .completed)
+        XCTAssertEqual(service.snapshot?.balance.totalSompi, 20)
+    }
+
+    func testWalletSwitchReleasesActiveAndQueuedCallersAndPreservesNewWalletQueue() async throws {
+        let fixture = RefreshScopeOneFixture()
+        let gate = RefreshWalletGate()
+        let a = profile(.mainnet)
+        let b = WalletProfile(name: "B", kpub: "refresh-coalescing-b", receiveAddresses: a.receiveAddresses,
+            changeAddresses: a.changeAddresses)
+        XCTAssertTrue(fixture.wallet.add(a)); XCTAssertTrue(fixture.wallet.add(b))
+        fixture.wallet.selectedProfileID = a.id
+        let service = service(fixture, gate: gate)
+        defer {
+            service.reset(); gate.releasePending()
+            WalletSnapshotCache.shared.remove(profileID: a.id); WalletSnapshotCache.shared.remove(profileID: b.id)
+            fixture.cleanup()
+        }
+        let engine = KasSignerEngine()
+        var oldFinished = 0
+        let active = Task {
+            let result = await service.refresh(.init(reason: .activation, work: [.wallet]), profile: a,
+                walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
+            oldFinished += 1
+            return result
+        }
+        try await waitUntil { gate.count == 1 }
+        let queued = Task {
+            let result = await service.refresh(.init(reason: .manual, work: [.wallet]), profile: a,
+                walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
+            oldFinished += 1
+            return result
+        }
+        try await Task.sleep(for: .milliseconds(20))
+        fixture.wallet.selectedProfileID = b.id
+        service.preload(profile: b)
+        let fresh = Task { await service.refresh(.init(reason: .activation, work: [.wallet]), profile: b,
+            walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
+        try await waitUntil { gate.count == 2 && oldFinished == 2 }
+        let next = Task { await service.refresh(.init(reason: .postBroadcast, work: [.wallet]), profile: b,
+            walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
+        try await Task.sleep(for: .milliseconds(20))
+        gate.respond(0, amount: 10)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertNil(service.snapshot)
+        gate.respond(1, amount: 20)
+        try await waitUntil { gate.count == 3 }
+        XCTAssertEqual(gate.profiles[2].id, b.id)
+        gate.respond(2, amount: 30)
+        let activeResult = await active.value
+        let queuedResult = await queued.value
+        XCTAssertEqual(activeResult[.wallet], .obsolete)
+        XCTAssertEqual(queuedResult[.wallet], .obsolete)
+        _ = await fresh.value
+        let finalResult = await next.value
+        XCTAssertEqual(finalResult[.wallet], .completed)
+        XCTAssertEqual(service.snapshotProfileID, b.id)
+        XCTAssertEqual(service.snapshot?.balance.totalSompi, 30)
+    }
+
+    func testInitialHistorySharesForceButPreservesFreshFollowUp() async throws {
+        let fixture = RefreshScopeOneFixture()
+        let gate = RefreshScopeOneGate()
+        RefreshScopeOneProtocol.install(gate)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RefreshScopeOneProtocol.self]
+        let client = TransactionHistoryClient(session: URLSession(configuration: configuration), pause: { _ in })
+        let address = "kaspa:qhistorycoalescing"
+        let profile = WalletProfile(name: "History", kpub: "history-coalescing", receiveAddresses: [address],
+            requiresInitialHistorySync: true)
+        XCTAssertTrue(fixture.wallet.add(profile))
+        let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true }, historyClient: client)
+        defer { service.reset(); RefreshScopeOneProtocol.install(nil); fixture.cleanup() }
+        let engine = KasSignerEngine()
+        var initialFinished = false
+        let initial = Task {
+            let result = await service.refresh(.init(reason: .historyScreen, work: [.transactionHistory],
+                forceTransactionHistory: true, keepTransactionProgressThroughReconciliation: true),
+                profile: profile, walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
+            initialFinished = true
+            return result
+        }
+        try await waitUntil { gate.count == 1 }
+        let shared = Task { await service.refresh(.init(reason: .historyScreen, work: [.transactionHistory],
+            forceTransactionHistory: true, keepTransactionProgressThroughReconciliation: true),
+            profile: profile, walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
+        var expanded = profile
+        let additionalAddress = "kaspa:qadditionalhistory"
+        expanded.receiveAddresses.append(additionalAddress)
+        let expandedProfile = expanded
+        let manual = Task { await service.refresh(.init(reason: .manual, work: [.transactionHistory],
+            forceTransactionHistory: true, keepTransactionProgressThroughReconciliation: true),
+            profile: expandedProfile, walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
+        let olderProfileRequest = Task { await service.refresh(.init(reason: .manual, work: [.transactionHistory],
+            forceTransactionHistory: true, keepTransactionProgressThroughReconciliation: true),
+            profile: profile, walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(gate.count, 1)
+        try gate.respond(0, json: [["address": address, "active": false]])
+        try await waitUntil { gate.count == 2 && initialFinished }
+        let sharedResult = await shared.value
+        XCTAssertEqual(sharedResult[.transactionHistory], .completed)
+        service.completeTransactionHistoryReconciliation(profileID: profile.id, walletStore: fixture.wallet)
+        XCTAssertTrue(fixture.wallet.selectedProfile?.requiresInitialHistorySync == true)
+        let body = TestnetActivityFixtureProtocol.body(gate.request(at: 1))
+        let request = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: [String]])
+        XCTAssertEqual(Set(request["addresses"] ?? []), [address, additionalAddress],
+            "Merging an older request must retain the stronger pending address coverage")
+        try gate.respond(1, json: [["address": address, "active": false], ["address": additionalAddress, "active": false]])
+        _ = await initial.value
+        let result = await manual.value
+        XCTAssertEqual(result[.transactionHistory], .completed)
+        let olderResult = await olderProfileRequest.value
+        XCTAssertEqual(olderResult[.transactionHistory], .completed)
+        XCTAssertFalse(fixture.wallet.selectedProfile?.requiresInitialHistorySync == true,
+            "Completion requested during a follow-up must finish after that follow-up drains")
+        XCTAssertEqual(gate.count, 2)
     }
 }
 

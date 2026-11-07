@@ -77,7 +77,12 @@ struct ActivityView: View {
             .task(id: walletStore.selectedProfileID) {
                 guard let profileID = walletStore.selectedProfileID else { return }
                 walletStore.reloadCachedTransactions(profileID: profileID)
-                await syncService.refreshVirtualBlueScore(force: false)
+                if let profile = walletStore.selectedProfile {
+                    await syncService.refresh(
+                        .init(reason: .historyScreen, work: [.confirmationScore], force: false),
+                        profile: profile, walletStore: walletStore, engine: engine, preferences: preferences
+                    )
+                }
                 if let profile = walletStore.selectedProfile {
                     await syncService.reconcilePendingTransactions(profile: profile, walletStore: walletStore)
                 }
@@ -313,21 +318,14 @@ struct ActivityView: View {
         walletStore.reloadCachedTransactions(profileID: profileID)
 
         if force {
-            while syncService.state == .syncing {
-                try? await Task.sleep(for: .milliseconds(150))
-                guard !Task.isCancelled,
-                      walletStore.selectedProfileID == profileID else { return }
-            }
-
             let previousUTXOs = syncService.snapshot?.utxos ?? []
             let previousOutpoints = Set(previousUTXOs.map(\.id))
             await syncService.refresh(
+                .init(reason: .manual, work: [.wallet]),
                 profile: profile,
                 walletStore: walletStore,
                 engine: engine,
-                preferences: preferences,
-                force: true,
-                includeTransactionHistory: false
+                preferences: preferences
             )
 
             guard !Task.isCancelled,
@@ -379,14 +377,20 @@ struct ActivityView: View {
             )
         }
 
-        await syncService.refreshTransactionHistory(
+        await syncService.refresh(
+            .init(reason: force ? .manual : .historyScreen, work: [.transactionHistory],
+                  forceTransactionHistory: force),
             profile: profile,
             walletStore: walletStore,
-            force: force
+            engine: engine,
+            preferences: preferences
         )
         guard !Task.isCancelled,
               walletStore.selectedProfileID == profileID else { return }
-        await syncService.refreshVirtualBlueScore(force: force)
+        await syncService.refresh(
+            .init(reason: force ? .manual : .historyScreen, work: [.confirmationScore], force: force),
+            profile: profile, walletStore: walletStore, engine: engine, preferences: preferences
+        )
         walletStore.reloadCachedTransactions(profileID: profileID)
         syncService.completeTransactionHistoryReconciliation(
             profileID: profileID,

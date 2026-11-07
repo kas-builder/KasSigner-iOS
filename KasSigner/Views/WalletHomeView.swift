@@ -932,12 +932,12 @@ struct WalletHomeView: View {
                         if syncService.historicalDiscoveryError != nil {
                             Button("Retry check") {
                                 Task {
-                                    await syncService.checkHistoricalAddressesIfNeeded(
+                                    await syncService.refresh(
+                                        .init(reason: .manual, work: [.historicalAddresses]),
                                         profile: profile,
                                         walletStore: walletStore,
                                         engine: engine,
-                                        preferences: preferences,
-                                        force: true
+                                        preferences: preferences
                                     )
                                 }
                             }
@@ -1577,19 +1577,19 @@ struct WalletHomeView: View {
         guard let profile = walletStore.selectedProfile else { return }
         if !force, syncService.snapshot != nil { return }
         await syncService.refresh(
+            .init(reason: force ? .manual : .activation),
             profile: profile,
             walletStore: walletStore,
             engine: engine,
-            preferences: preferences,
-            force: true
+            preferences: preferences
         )
         if force {
-            await syncService.checkHistoricalAddressesIfNeeded(
+            await syncService.refresh(
+                .init(reason: .manual, work: [.historicalAddresses]),
                 profile: profile,
                 walletStore: walletStore,
                 engine: engine,
-                preferences: preferences,
-                force: true
+                preferences: preferences
             )
         }
     }
@@ -1674,12 +1674,11 @@ private struct ProtectedVaultSetupDraftResumeView: View {
         isValidating = true
         validationError = nil
         await syncService.refresh(
+            .init(reason: .transactionValidation, work: [.wallet]),
             profile: profile,
             walletStore: walletStore,
             engine: engine,
-            preferences: preferences,
-            force: true,
-            includeTransactionHistory: false
+            preferences: preferences
         )
         guard case .connected = syncService.state,
               let currentUTXOs = syncService.snapshot?.utxos else {
@@ -2025,12 +2024,11 @@ private struct TimeLockedVaultSetupDraftResumeView: View {
         isValidating = true
         validationError = nil
         await syncService.refresh(
+            .init(reason: .transactionValidation, work: [.wallet]),
             profile: profile,
             walletStore: walletStore,
             engine: engine,
-            preferences: preferences,
-            force: true,
-            includeTransactionHistory: false
+            preferences: preferences
         )
         guard case .connected = syncService.state,
               let currentUTXOs = syncService.snapshot?.utxos else {
@@ -3399,12 +3397,11 @@ private struct TimeLockedRuleReviewView: View {
         }
 
         await syncService.refresh(
+            .init(reason: .transactionValidation, work: [.wallet]),
             profile: profile,
             walletStore: walletStore,
             engine: engine,
-            preferences: preferences,
-            force: true,
-            includeTransactionHistory: false
+            preferences: preferences
         )
         if syncService.state == .connected,
            let currentUTXOs = syncService.snapshot?.utxos {

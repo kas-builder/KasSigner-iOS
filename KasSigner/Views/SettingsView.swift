@@ -449,11 +449,11 @@ struct SettingsView: View {
     private func refreshSelectedAccount() async {
         guard let profile = walletStore.selectedProfile else { return }
         await syncService.refresh(
+            .init(reason: .nodeSettingsChanged),
             profile: profile,
             walletStore: walletStore,
             engine: engine,
-            preferences: preferences,
-            force: true
+            preferences: preferences
         )
     }
 
