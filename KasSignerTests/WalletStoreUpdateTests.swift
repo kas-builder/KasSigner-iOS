@@ -1996,3 +1996,213 @@ final class FinalCompatibilityFixTests: XCTestCase {
         }
     }
 }
+
+@MainActor
+private final class RefreshScopeOneFixture {
+    let root = FileManager.default.temporaryDirectory.appending(path: "RefreshSafety-\(UUID().uuidString)")
+    let suite = "RefreshSafety-\(UUID().uuidString)"
+    let defaults: UserDefaults
+    let wallet: WalletStore
+    let preferences: AppPreferences
+
+    init() {
+        defaults = UserDefaults(suiteName: suite)!
+        let storage = ProtectedWalletStorage(directoryURL: root)
+        wallet = WalletStore(protectedStorage: storage, defaults: defaults,
+            transactionCacheDirectoryURL: root.appending(path: "history"), removeTestnetSeed: { _ in })
+        preferences = AppPreferences(defaults: defaults, storage: storage)
+    }
+
+    func cleanup() {
+        defaults.removePersistentDomain(forName: suite)
+        try? FileManager.default.removeItem(at: root)
+    }
+}
+
+private final class RefreshScopeOneGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requests: [RefreshScopeOneProtocol] = []
+    var count: Int { lock.withLock { requests.count } }
+    func append(_ request: RefreshScopeOneProtocol) { lock.withLock { requests.append(request) } }
+    func respond(_ index: Int, json: [String: Any]) throws {
+        let request = lock.withLock { requests[index] }
+        let data = try JSONSerialization.data(withJSONObject: json)
+        let response = HTTPURLResponse(url: request.request.url!, statusCode: 200,
+            httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+        request.client?.urlProtocol(request, didReceive: response, cacheStoragePolicy: .notAllowed)
+        request.client?.urlProtocol(request, didLoad: data)
+        request.client?.urlProtocolDidFinishLoading(request)
+    }
+}
+
+private final class RefreshScopeOneProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var gate: RefreshScopeOneGate?
+    static func install(_ gate: RefreshScopeOneGate?) { lock.withLock { self.gate = gate } }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        guard let gate = Self.lock.withLock({ Self.gate }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse)); return
+        }
+        gate.append(self)
+    }
+    override func stopLoading() {}
+}
+
+final class RefreshContextSafetyTests: XCTestCase {
+    @MainActor
+    private func waitForRequests(_ count: Int, gate: RefreshScopeOneGate) async throws {
+        for _ in 0..<200 {
+            if gate.count >= count { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("Expected \(count) held requests, received \(gate.count)")
+        throw URLError(.timedOut)
+    }
+
+    private func client() -> TransactionHistoryClient {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [RefreshScopeOneProtocol.self]
+        return TransactionHistoryClient(session: URLSession(configuration: config), pause: { _ in })
+    }
+
+    @MainActor
+    func testOldContextIsRejectedAfterSwitchingAwayAndBackOnBothNetworks() throws {
+        for network in KaspaNetwork.allCases {
+            let fixture = RefreshScopeOneFixture()
+            defer { fixture.cleanup() }
+            fixture.preferences.network = network
+            fixture.wallet.activateNetwork(network)
+            let a = WalletProfile(name: "A", kpub: "kpub-refresh-a", network: network.rawValue)
+            let b = WalletProfile(name: "B", kpub: "kpub-refresh-b", network: network.rawValue)
+            XCTAssertTrue(fixture.wallet.add(a))
+            XCTAssertTrue(fixture.wallet.add(b))
+            fixture.wallet.selectedProfileID = a.id
+            let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true })
+            service.preload(profile: a)
+            let old = try XCTUnwrap(service.refreshContext(profile: a, preferences: fixture.preferences))
+            XCTAssertTrue(service.isCurrent(old, walletStore: fixture.wallet, preferences: fixture.preferences))
+            fixture.wallet.selectedProfileID = b.id
+            XCTAssertFalse(service.isCurrent(old, walletStore: fixture.wallet, preferences: fixture.preferences))
+            service.preload(profile: b)
+            fixture.wallet.selectedProfileID = a.id
+            service.preload(profile: a)
+            XCTAssertFalse(service.isCurrent(old, walletStore: fixture.wallet, preferences: fixture.preferences))
+            let fresh = try XCTUnwrap(service.refreshContext(profile: a, preferences: fixture.preferences))
+            XCTAssertTrue(service.isCurrent(fresh, walletStore: fixture.wallet, preferences: fixture.preferences))
+        }
+    }
+
+    @MainActor
+    func testNodeConfigurationChangeAndCancellationInvalidateContext() async throws {
+        let fixture = RefreshScopeOneFixture()
+        defer { fixture.cleanup() }
+        let profile = WalletProfile(name: "A", kpub: "kpub-refresh-node")
+        XCTAssertTrue(fixture.wallet.add(profile))
+        let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true })
+        service.preload(profile: profile)
+        let context = try XCTUnwrap(service.refreshContext(profile: profile, preferences: fixture.preferences))
+        fixture.preferences.nodeMode = .custom
+        fixture.preferences.customNodeURL = "wss://node.invalid"
+        XCTAssertFalse(service.isCurrent(context, walletStore: fixture.wallet, preferences: fixture.preferences))
+        service.preload(profile: profile, invalidateCurrent: true)
+        let new = try XCTUnwrap(service.refreshContext(profile: profile, preferences: fixture.preferences))
+        let canceled = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(60))
+            return service.isCurrent(new, walletStore: fixture.wallet, preferences: fixture.preferences)
+        }
+        canceled.cancel()
+        let canceledResult = await canceled.value
+        XCTAssertFalse(canceledResult)
+    }
+
+    @MainActor
+    func testLateScoreResponseCannotCommitOrClearReplacementRun() async throws {
+        let fixture = RefreshScopeOneFixture()
+        let gate = RefreshScopeOneGate()
+        RefreshScopeOneProtocol.install(gate)
+        defer { RefreshScopeOneProtocol.install(nil); fixture.cleanup() }
+        let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true }, historyClient: client())
+        let a = WalletProfile(name: "A", kpub: "kpub-refresh-score-a")
+        let b = WalletProfile(name: "B", kpub: "kpub-refresh-score-b", network: "testnet-10")
+        service.preload(profile: a)
+        let old = Task { await service.refreshVirtualBlueScore(force: true) }
+        try await waitForRequests(1, gate: gate)
+        service.preload(profile: b)
+        let fresh = Task { await service.refreshVirtualBlueScore(force: true) }
+        try await waitForRequests(2, gate: gate)
+        try gate.respond(0, json: ["blueScore": 1000])
+        await old.value
+        XCTAssertNil(service.virtualBlueScore)
+        await service.refreshVirtualBlueScore(force: true)
+        XCTAssertEqual(gate.count, 2, "Old cleanup must not clear the new in-flight request")
+        try gate.respond(1, json: ["blueScore": 9])
+        await fresh.value
+        XCTAssertEqual(service.virtualBlueScore, 9)
+    }
+
+    @MainActor
+    func testLatePendingResponseCannotCommitOrClearReplacementAfterSwitchBack() async throws {
+        let fixture = RefreshScopeOneFixture()
+        let gate = RefreshScopeOneGate()
+        RefreshScopeOneProtocol.install(gate)
+        defer { RefreshScopeOneProtocol.install(nil); fixture.cleanup() }
+        let address = "kaspa:qrefreshfixture"
+        let a = WalletProfile(name: "A", kpub: "kpub-refresh-pending-a", receiveAddresses: [address])
+        let b = WalletProfile(name: "B", kpub: "kpub-refresh-pending-b")
+        XCTAssertTrue(fixture.wallet.add(a)); XCTAssertTrue(fixture.wallet.add(b))
+        fixture.wallet.selectedProfileID = a.id
+        let id = String(repeating: "a", count: 64)
+        XCTAssertTrue(fixture.wallet.recordBroadcastedTransaction(profileID: a.id, transactionID: id,
+            destination: "kaspa:external", amountSompi: 10, feeSompi: 1, committedChangeIndices: []))
+        let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true }, historyClient: client())
+        service.preload(profile: a)
+        let old = Task { await service.reconcilePendingTransactions(profile: a, walletStore: fixture.wallet) }
+        try await waitForRequests(1, gate: gate)
+        fixture.wallet.selectedProfileID = b.id; service.preload(profile: b)
+        fixture.wallet.selectedProfileID = a.id; service.preload(profile: a)
+        let fresh = Task { await service.reconcilePendingTransactions(profile: a, walletStore: fixture.wallet) }
+        try await waitForRequests(2, gate: gate)
+        func response(_ score: Int) -> [String: Any] {
+            ["transaction_id": id, "block_time": 1_700_000_000_000,
+             "is_accepted": true, "accepting_block_blue_score": score, "inputs": [],
+             "outputs": [["amount": 100, "script_public_key_address": address]]]
+        }
+        try gate.respond(0, json: response(100))
+        await old.value
+        XCTAssertNil(fixture.wallet.transactions.first { $0.transactionID == id }?.acceptingBlockBlueScore)
+        await service.reconcilePendingTransactions(profile: a, walletStore: fixture.wallet)
+        XCTAssertEqual(gate.count, 2, "Old resolver cleanup must not clear the replacement resolver")
+        try gate.respond(1, json: response(200))
+        await fresh.value
+        XCTAssertEqual(fixture.wallet.transactions.first { $0.transactionID == id }?.acceptingBlockBlueScore, 200)
+    }
+}
+
+extension RefreshContextSafetyTests {
+    @MainActor
+    func testTransactionIDLookupCannotCommitAfterWalletSwitchBack() async throws {
+        let fixture = RefreshScopeOneFixture()
+        let gate = RefreshScopeOneGate()
+        RefreshScopeOneProtocol.install(gate)
+        defer { RefreshScopeOneProtocol.install(nil); fixture.cleanup() }
+        let address = "kaspa:qrefreshfixture"
+        let a = WalletProfile(name: "A", kpub: "kpub-refresh-id-a", receiveAddresses: [address])
+        let b = WalletProfile(name: "B", kpub: "kpub-refresh-id-b")
+        XCTAssertTrue(fixture.wallet.add(a)); XCTAssertTrue(fixture.wallet.add(b))
+        fixture.wallet.selectedProfileID = a.id
+        let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true }, historyClient: client())
+        service.preload(profile: a)
+        let id = String(repeating: "c", count: 64)
+        let lookup = Task { await service.reconcileTransactionIDs([id], profile: a, walletStore: fixture.wallet) }
+        try await waitForRequests(1, gate: gate)
+        fixture.wallet.selectedProfileID = b.id; service.preload(profile: b)
+        fixture.wallet.selectedProfileID = a.id; service.preload(profile: a)
+        try gate.respond(0, json: ["transaction_id": id, "block_time": 1_700_000_000_000,
+            "is_accepted": true, "accepting_block_blue_score": 100, "inputs": [],
+            "outputs": [["amount": 100, "script_public_key_address": address]]])
+        await lookup.value
+        XCTAssertFalse(fixture.wallet.transactions.contains { $0.transactionID == id })
+    }
+}

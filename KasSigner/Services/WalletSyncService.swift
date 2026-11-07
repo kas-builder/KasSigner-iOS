@@ -1224,6 +1224,43 @@ final class WalletSyncService: ObservableObject {
         }
     }
 
+    struct NodeContext: Equatable {
+        let network: KaspaNetwork
+        let mode: NodeConnectionMode
+        let customURL: String
+
+        @MainActor init(_ preferences: AppPreferences) {
+            network = preferences.network
+            mode = preferences.activeNodeMode
+            customURL = preferences.activeCustomNodeURL
+        }
+    }
+
+    struct RefreshContext: Equatable {
+        let profileID: UUID
+        let generation: UInt64
+        let node: NodeContext
+    }
+
+    func refreshContext(profile: WalletProfile, preferences: AppPreferences) -> RefreshContext? {
+        guard activeProfileID == profile.id, profile.network.lowercased() == preferences.network.rawValue else { return nil }
+        return RefreshContext(profileID: profile.id, generation: activeProfileGeneration, node: NodeContext(preferences))
+    }
+
+    func isCurrent(_ context: RefreshContext, walletStore: WalletStore, preferences: AppPreferences) -> Bool {
+        !Task.isCancelled && activeProfileID == context.profileID
+            && activeProfileGeneration == context.generation
+            && walletStore.selectedProfileID == context.profileID
+            && activeNetwork == context.node.network
+            && NodeContext(preferences) == context.node
+    }
+
+    private func isReconciliationCurrent(_ profileID: UUID, generation: UInt64, walletStore: WalletStore) -> Bool {
+        !Task.isCancelled && activeProfileID == profileID && activeProfileGeneration == generation
+            && walletStore.selectedProfileID == profileID
+            && walletStore.profiles.contains(where: { $0.id == profileID })
+    }
+
     @Published private(set) var state: State = .idle
     @Published private(set) var snapshot: WalletSyncPayload?
     @Published private(set) var feeEstimate: FeeEstimate?
@@ -1243,7 +1280,7 @@ final class WalletSyncService: ObservableObject {
 
     var snapshotProfileID: UUID? { snapshot == nil ? nil : activeProfileID }
     private var activeProfileID: UUID?
-    private var activeProfileGeneration: UInt64 = 0
+    @Published private(set) var activeProfileGeneration: UInt64 = 0
     private var lastRefreshAttempt: Date?
     private var lastTransactionHistoryAttempt: [UUID: Date] = [:]
     private var transactionHistoryProfilesInFlight: [UUID: UInt64] = [:]
@@ -1283,7 +1320,7 @@ final class WalletSyncService: ObservableObject {
         task: Task<Void, Never>
     )?
     private var lastHistoricalDiscoveryAttempt: [UUID: Date] = [:]
-    private var virtualBlueScoreRefreshInFlight = false
+    private var virtualBlueScoreRefreshID: UUID?
     private var lastVirtualBlueScoreAttempt: Date?
     private var latestObservedVirtualBlueScore: UInt64?
     private var activeNetwork: KaspaNetwork = .mainnet
@@ -1296,13 +1333,15 @@ final class WalletSyncService: ObservableObject {
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "org.kassigner.KasSigner.network-monitor")
 
-    func preload(profile: WalletProfile?) {
-        guard activeProfileID != profile?.id || (profile == nil && snapshot != nil) else { return }
+    func preload(profile: WalletProfile?, invalidateCurrent: Bool = false) {
+        guard invalidateCurrent || activeProfileID != profile?.id || (profile == nil && snapshot != nil) else { return }
 
         if initialDiscoveryCheckpoint?.profile.id != profile?.id {
             initialDiscoveryCheckpoint = nil
         }
         activeProfileGeneration &+= 1
+        virtualBlueScoreRefreshID = nil
+        confirmationResolutionInFlight.removeAll()
         refreshRun?.task.cancel()
         refreshRun = nil
         queuedRefresh = nil
@@ -1455,6 +1494,8 @@ final class WalletSyncService: ObservableObject {
                         includeTransactionHistory: true,
                         forceTransactionHistory: true
                     )
+                    guard !Task.isCancelled, self.activeProfileID == profile.id,
+                          self.activeProfileGeneration == generation else { return }
                     if case .failed = self.state {
                         self.historicalDiscoveryError = "New addresses were found, but current UTXOs could not be refreshed. Reconnect and try again."
                     }
@@ -1472,30 +1513,27 @@ final class WalletSyncService: ObservableObject {
     }
 
     func refreshVirtualBlueScore(force: Bool = false) async {
-        guard isNetworkAvailable else { return }
-        if virtualBlueScoreRefreshInFlight { return }
-        if !force,
-           let lastVirtualBlueScoreAttempt,
-           Date().timeIntervalSince(lastVirtualBlueScoreAttempt) < 0.20 {
-            return
-        }
-
-        lastVirtualBlueScoreAttempt = Date()
-        virtualBlueScoreRefreshInFlight = true
-
+        guard isNetworkAvailable, !Task.isCancelled else { return }
+        if virtualBlueScoreRefreshID != nil { return }
+        if !force, let lastVirtualBlueScoreAttempt,
+           Date().timeIntervalSince(lastVirtualBlueScoreAttempt) < 0.20 { return }
+        let runID = UUID()
+        let generation = activeProfileGeneration
+        let requestedProfile = activeProfileID
         let requestedNetwork = activeNetwork
+        lastVirtualBlueScoreAttempt = Date()
+        virtualBlueScoreRefreshID = runID
+        defer {
+            if virtualBlueScoreRefreshID == runID { virtualBlueScoreRefreshID = nil }
+        }
         do {
             let fetchedScore = try await transactionHistoryClient.virtualBlueScore(network: requestedNetwork)
-            guard activeNetwork == requestedNetwork else {
-                virtualBlueScoreRefreshInFlight = false
-                return
-            }
+            guard !Task.isCancelled, activeProfileGeneration == generation,
+                  activeProfileID == requestedProfile, activeNetwork == requestedNetwork else { return }
             rememberVirtualBlueScore(fetchedScore)
         } catch {
             // Keep the last node-driven score when a transient request fails.
         }
-
-        virtualBlueScoreRefreshInFlight = false
     }
 
     func rememberVirtualBlueScore(_ score: UInt64) {
@@ -1592,6 +1630,7 @@ final class WalletSyncService: ObservableObject {
         addressDiscoveryPolicy: AddressDiscoveryPolicy = .lightweight,
         onWalletReady: (() -> Void)? = nil
     ) async {
+        guard !Task.isCancelled, walletStore.selectedProfileID == profile.id else { return }
         if activeProfileID != profile.id {
             preload(profile: profile)
         }
@@ -1664,6 +1703,9 @@ final class WalletSyncService: ObservableObject {
                         current.onWalletReady.forEach { $0() }
                     }
                 )
+                // An obsolete run must not consume its replacement's queue.
+                guard !Task.isCancelled, self.activeProfileID == profile.id,
+                      self.activeProfileGeneration == generation else { return }
                 nextRequest = self.queuedRefresh
                 self.queuedRefresh = nil
             }
@@ -1692,7 +1734,8 @@ final class WalletSyncService: ObservableObject {
         preferences: AppPreferences
     ) async {
         guard let profile = walletStore.profiles.first(where: { $0.id == profileID }),
-              walletStore.selectedProfileID == profileID else { return }
+              walletStore.selectedProfileID == profileID,
+              let context = refreshContext(profile: profile, preferences: preferences) else { return }
         await refresh(
             profile: profile,
             walletStore: walletStore,
@@ -1701,14 +1744,17 @@ final class WalletSyncService: ObservableObject {
             force: true,
             includeTransactionHistory: false
         )
+        guard isCurrent(context, walletStore: walletStore, preferences: preferences) else { return }
         await reconcilePendingTransactions(
             profile: walletStore.profiles.first(where: { $0.id == profileID }) ?? profile,
             walletStore: walletStore
         )
+        guard isCurrent(context, walletStore: walletStore, preferences: preferences) else { return }
         await protectedVaultStore.refreshAllOnChain(
             profileID: profileID,
             engine: engine,
-            preferences: preferences
+            preferences: preferences,
+            isCurrent: { self.isCurrent(context, walletStore: walletStore, preferences: preferences) }
         )
     }
 
@@ -1838,13 +1884,13 @@ final class WalletSyncService: ObservableObject {
                 engine: engine,
                 preferences: preferences
             )
+            guard !Task.isCancelled, walletStore.selectedProfileID == profile.id,
+                  activeProfileID == profile.id, activeProfileGeneration == profileGeneration else { return }
             if beganWithInitialDiscovery {
                 initialDiscoveryCheckpoint = InitialDiscoveryCheckpoint(
                     profile: discoveredProfile
                 )
             }
-            guard activeProfileID == profile.id,
-                  activeProfileGeneration == profileGeneration else { return }
             if discoveredProfile != profile {
                 if !beganWithInitialDiscovery {
                     walletStore.update(discoveredProfile)
@@ -1897,15 +1943,18 @@ final class WalletSyncService: ObservableObject {
             onWalletReady?()
 
             do {
-                feeEstimate = try await engine.getFeeEstimate(
+                let fetchedFee = try await engine.getFeeEstimate(
                     nodeConfiguration: preferences.nodeConfiguration
                 )
+                guard !Task.isCancelled, walletStore.selectedProfileID == profile.id,
+                      activeProfileID == profile.id, activeProfileGeneration == profileGeneration else { return }
+                feeEstimate = fetchedFee
             } catch {
                 // Preserve the last valid estimate if a refresh temporarily fails.
             }
 
-            guard activeProfileID == profile.id,
-                  activeProfileGeneration == profileGeneration else { return }
+            guard !Task.isCancelled, walletStore.selectedProfileID == profile.id,
+                  activeProfileID == profile.id, activeProfileGeneration == profileGeneration else { return }
 
             if shouldRefreshTransactionHistory {
                 if completedProfile.requiresInitialHistorySync {
@@ -1927,8 +1976,8 @@ final class WalletSyncService: ObservableObject {
                 }
             }
         } catch {
-            guard activeProfileID == profile.id,
-                  activeProfileGeneration == profileGeneration else { return }
+            guard !Task.isCancelled, walletStore.selectedProfileID == profile.id,
+                  activeProfileID == profile.id, activeProfileGeneration == profileGeneration else { return }
             state = .failed(friendlyMessage(for: error, preferences: preferences))
             if profile.requiresInitialDiscovery {
                 initialDiscoveryProgress = nil
@@ -2019,6 +2068,8 @@ final class WalletSyncService: ObservableObject {
                     force: current.force,
                     keepProgressVisible: current.keepProgressVisible
                 )
+                guard !Task.isCancelled, self.activeProfileID == profile.id,
+                      self.activeProfileGeneration == generation else { return }
                 // A completed initial load already satisfies requests that
                 // arrived while its cards were still hidden for reconciliation.
                 if self.initialHistoryReadyToRevealProfileID == profile.id {
@@ -2267,20 +2318,25 @@ final class WalletSyncService: ObservableObject {
     }
 
     private var confirmationResolutionOffsets: [UUID: Int] = [:]
-    private var confirmationResolutionInFlight = Set<UUID>()
+    private var confirmationResolutionInFlight: [UUID: UUID] = [:]
 
     func reconcilePendingTransactions(
         profile: WalletProfile,
         walletStore: WalletStore
     ) async {
         guard !Task.isCancelled, walletStore.selectedProfileID == profile.id,
-              !confirmationResolutionInFlight.contains(profile.id) else { return }
+              confirmationResolutionInFlight[profile.id] == nil else { return }
         let pending = walletStore.pendingTransactions.filter {
             $0.profileID == profile.id && $0.requiresAcceptanceResolution
         }.sorted { $0.transactionID < $1.transactionID }
         guard !pending.isEmpty else { return }
-        confirmationResolutionInFlight.insert(profile.id)
-        defer { confirmationResolutionInFlight.remove(profile.id) }
+        let runID = UUID()
+        confirmationResolutionInFlight[profile.id] = runID
+        defer {
+            if confirmationResolutionInFlight[profile.id] == runID {
+                confirmationResolutionInFlight.removeValue(forKey: profile.id)
+            }
+        }
         let generation = activeProfileGeneration
         let start = (confirmationResolutionOffsets[profile.id] ?? 0) % pending.count
         let batch = (0..<min(8, pending.count)).map { pending[(start + $0) % pending.count] }
@@ -2293,6 +2349,7 @@ final class WalletSyncService: ObservableObject {
             do {
                 if let indexed = try await transactionHistoryClient.transaction(id: transaction.transactionID, for: profile,
                                                                                bypassCache: true) {
+                    guard isReconciliationCurrent(profile.id, generation: generation, walletStore: walletStore) else { return }
                     let existing = walletStore.transactions.first {
                         $0.profileID == profile.id && $0.transactionID.lowercased() == indexed.transactionID.lowercased()
                     }
@@ -2332,6 +2389,9 @@ final class WalletSyncService: ObservableObject {
         profile: WalletProfile,
         walletStore: WalletStore
     ) async {
+        let generation = activeProfileGeneration
+        guard isReconciliationCurrent(profile.id, generation: generation, walletStore: walletStore) else { return }
+
         let unresolved = Array(Set(transactionIDs.map { $0.lowercased() })).prefix(16)
         var unresolvedIDs = Array(unresolved)
         var resolved: [WalletTransaction] = []
@@ -2343,13 +2403,16 @@ final class WalletSyncService: ObservableObject {
                 guard !Task.isCancelled else { return }
             }
 
+            guard isReconciliationCurrent(profile.id, generation: generation, walletStore: walletStore) else { return }
             var stillUnresolved: [String] = []
             for transactionID in unresolvedIDs {
+                guard isReconciliationCurrent(profile.id, generation: generation, walletStore: walletStore) else { return }
                 do {
                     if let indexed = try await transactionHistoryClient.transaction(
                         id: transactionID,
                         for: profile
                     ) {
+                        guard isReconciliationCurrent(profile.id, generation: generation, walletStore: walletStore) else { return }
                         if indexed.reportedAcceptance == false || indexed.status == .confirmed || indexed.acceptingBlockBlueScore != nil {
                             resolved.append(indexed)
                         } else {
@@ -2365,7 +2428,8 @@ final class WalletSyncService: ObservableObject {
             unresolvedIDs = stillUnresolved
         }
 
-        guard !resolved.isEmpty else { return }
+        guard isReconciliationCurrent(profile.id, generation: generation, walletStore: walletStore),
+              !resolved.isEmpty else { return }
         walletStore.mergeResolvedTransactions(resolved, profileID: profile.id)
     }
 
@@ -2375,6 +2439,9 @@ final class WalletSyncService: ObservableObject {
         profile: WalletProfile,
         walletStore: WalletStore
     ) async {
+        let generation = activeProfileGeneration
+        guard isReconciliationCurrent(profile.id, generation: generation, walletStore: walletStore) else { return }
+
         var request = outgoingReconciliationRequest(for: profile.id)
         request.outpointIDs.formUnion(removedOutpointIDs)
         request.addresses.formUnion(addresses)
@@ -2390,12 +2457,14 @@ final class WalletSyncService: ObservableObject {
                 guard !Task.isCancelled else { return }
             }
 
+            guard isReconciliationCurrent(profile.id, generation: generation, walletStore: walletStore) else { return }
             do {
                 let transactions = try await transactionHistoryClient.recentTransactions(
                     for: Array(request.addresses),
                     spending: request.outpointIDs,
                     profile: profile
                 )
+                guard isReconciliationCurrent(profile.id, generation: generation, walletStore: walletStore) else { return }
                 guard !transactions.isEmpty else { continue }
                 walletStore.mergeResolvedTransactions(
                     transactions,
@@ -2414,6 +2483,9 @@ final class WalletSyncService: ObservableObject {
         profile: WalletProfile,
         walletStore: WalletStore
     ) async {
+        let generation = activeProfileGeneration
+        guard isReconciliationCurrent(profile.id, generation: generation, walletStore: walletStore) else { return }
+
         let existingIDs = Set(walletStore.transactions.lazy
             .filter { $0.profileID == profile.id }
             .map { $0.transactionID.lowercased() })
@@ -2432,6 +2504,7 @@ final class WalletSyncService: ObservableObject {
                 ids: candidateIDs,
                 for: profile
             )
+            guard isReconciliationCurrent(profile.id, generation: generation, walletStore: walletStore) else { return }
             walletStore.mergeResolvedTransactions(related, profileID: profile.id)
         } catch {
             // This is a repair path. Normal node-driven refresh remains active
@@ -2493,6 +2566,9 @@ final class WalletSyncService: ObservableObject {
         profile: WalletProfile,
         engine: KasSignerEngine
     ) async throws -> WalletProfile {
+        let generation = activeProfileGeneration
+        try Task.checkCancellation()
+        guard activeProfileID == profile.id else { throw CancellationError() }
         initialDiscoveryError = nil
         discoveryNotice = nil
         if profile.requiresInitialDiscovery { initialDiscoveryCheckpoint = nil }
@@ -2505,10 +2581,14 @@ final class WalletSyncService: ObservableObject {
                 return try await self.transactionHistoryClient.activeAddresses(in: addresses, network: network)
             },
             progress: { progress in
+                guard !Task.isCancelled, self.activeProfileID == profile.id,
+                      self.activeProfileGeneration == generation else { return }
                 self.initialDiscoveryProgress = progress
                 self.initialDiscoveryStage = progress.fraction < 0.4 ? "Deriving wallet addresses" : "Scanning address history"
             }
         )
+        try Task.checkCancellation()
+        guard activeProfileID == profile.id, activeProfileGeneration == generation else { throw CancellationError() }
         if result.plan.reachedSafetyLimit {
             discoveryNotice = "This account has reached the supported 512-address discovery range. Existing discovered addresses remain usable, but KasSigner cannot safely prepare a full 50-address buffer beyond this point."
         }
@@ -2639,6 +2719,15 @@ final class WalletSyncService: ObservableObject {
         // Testnet hot wallets only need enough prederived change addresses for
         // the largest send type. Avoid expanding every account to the mainnet
         // discovery buffer before its first network refresh can complete.
+        let generation = activeProfileGeneration
+        let nodeContext = NodeContext(preferences)
+        let nodeConfiguration = preferences.nodeConfiguration
+        func ensureCurrent() throws {
+            try Task.checkCancellation()
+            guard isReconciliationCurrent(profile.id, generation: generation, walletStore: walletStore),
+                  NodeContext(preferences) == nodeContext else { throw CancellationError() }
+        }
+        try ensureCurrent()
         let freshAddressBuffer = profile.network == KaspaNetwork.testnet10.rawValue ? 8 : 50
         let maximumAddressesPerChain = 512
         var current = profile
@@ -2648,9 +2737,10 @@ final class WalletSyncService: ObservableObject {
 
             let result = try await engine.syncWallet(
                 current,
-                nodeConfiguration: preferences.nodeConfiguration
+                nodeConfiguration: nodeConfiguration
             )
 
+            try ensureCurrent()
             if let lastFundedReceive = result.balance.fundedReceiveIndices.max() {
                 current.nextReceiveIndex = max(
                     current.nextReceiveIndex,
@@ -2690,6 +2780,7 @@ final class WalletSyncService: ObservableObject {
                 receiveCount: receiveCount,
                 changeCount: changeCount
             )
+            try ensureCurrent()
             current.receiveAddresses = derived.receiveAddresses
             current.changeAddresses = derived.changeAddresses
             if !profile.requiresInitialDiscovery {
@@ -2711,6 +2802,8 @@ final class WalletSyncService: ObservableObject {
 
     func reset() {
         activeProfileGeneration &+= 1
+        virtualBlueScoreRefreshID = nil
+        confirmationResolutionInFlight.removeAll()
         refreshRun?.task.cancel()
         refreshRun = nil
         queuedRefresh = nil

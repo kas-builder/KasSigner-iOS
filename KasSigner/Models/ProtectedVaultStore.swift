@@ -1671,11 +1671,16 @@ final class ProtectedVaultStore: ObservableObject {
     func refreshOnChain(
         id: UUID,
         engine: KasSignerEngine,
-        preferences: AppPreferences
+        preferences: AppPreferences,
+        isCurrent: () -> Bool = { true }
     ) async throws -> [WalletUTXO] {
         guard let vault = vaults.first(where: { $0.id == id }),
               let address = vault.vaultAddress else { return [] }
 
+        try Task.checkCancellation()
+        guard isCurrent() else { throw CancellationError() }
+        let nodeConfiguration = preferences.nodeConfiguration
+        let nodeContext = WalletSyncService.NodeContext(preferences)
         let now = Date()
         let network = preferences.network.title
         let nodeLabel = ProtectedVaultNodeLabel.make(preferences: preferences)
@@ -1686,15 +1691,19 @@ final class ProtectedVaultStore: ObservableObject {
         do {
             let result = try await engine.syncAddress(
                 address,
-                nodeConfiguration: preferences.nodeConfiguration
+                nodeConfiguration: nodeConfiguration
             )
+            try Task.checkCancellation()
+            guard isCurrent(), WalletSyncService.NodeContext(preferences) == nodeContext else { throw CancellationError() }
             var pendingResults: [(ProtectedVault.PendingWithdrawal, [WalletUTXO])] = []
             if preferences.network == .testnet10 {
                 for pending in vault.pendingWithdrawals where pending.completedAt == nil {
                     let pendingResult = try await engine.syncAddress(
                         pending.pendingAddress,
-                        nodeConfiguration: preferences.nodeConfiguration
+                        nodeConfiguration: nodeConfiguration
                     )
+                    try Task.checkCancellation()
+                    guard isCurrent(), WalletSyncService.NodeContext(preferences) == nodeContext else { throw CancellationError() }
                     pendingResults.append((pending, pendingResult.utxos))
                 }
             }
@@ -1738,6 +1747,9 @@ final class ProtectedVaultStore: ObservableObject {
             }
             return result.utxos
         } catch {
+            guard !Task.isCancelled, isCurrent(), WalletSyncService.NodeContext(preferences) == nodeContext else {
+                throw CancellationError()
+            }
             var failedState = refreshState(for: id)
             failedState.fail(message: Self.refreshFailureMessage())
             setRefreshState(failedState, for: id)
@@ -1754,14 +1766,17 @@ final class ProtectedVaultStore: ObservableObject {
     func refreshAllOnChain(
         profileID: UUID,
         engine: KasSignerEngine,
-        preferences: AppPreferences
+        preferences: AppPreferences,
+        isCurrent: () -> Bool = { true }
     ) async {
         for vault in vaults(for: profileID) {
+            guard !Task.isCancelled, isCurrent() else { return }
             do {
                 _ = try await refreshOnChain(
                     id: vault.id,
                     engine: engine,
-                    preferences: preferences
+                    preferences: preferences,
+                    isCurrent: isCurrent
                 )
             } catch {
                 // A failed lookup is retried on the next node event or activation.
