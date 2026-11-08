@@ -2381,6 +2381,12 @@ private final class RefreshWalletGate {
             pending[index] = nil
         }
     }
+
+    func fail(_ index: Int) {
+        let continuation = pending[index]
+        pending[index] = nil
+        continuation?.resume(throwing: URLError(.notConnectedToInternet))
+    }
 }
 
 @MainActor
@@ -2703,6 +2709,514 @@ final class RefreshCoalescingTests: XCTestCase {
         XCTAssertFalse(fixture.wallet.selectedProfile?.requiresInitialHistorySync == true,
             "Completion requested during a follow-up must finish after that follow-up drains")
         XCTAssertEqual(gate.count, 2)
+    }
+}
+
+extension RefreshCoalescingTests {
+    func testReturningToWalletFetchesThreeMissingOutgoingTransactionsOnBothNetworks() async throws {
+        defer { TestnetActivityFixtureProtocol.install(nil) }
+        for network in KaspaNetwork.allCases {
+            let fixture = RefreshScopeOneFixture(), gate = RefreshWalletGate()
+            fixture.preferences.network = network
+            fixture.wallet.activateNetwork(network)
+            let a = profile(network)
+            let b = WalletProfile(name: "B", kpub: "targeted-history-b", network: network.rawValue,
+                receiveAddresses: a.receiveAddresses, changeAddresses: a.changeAddresses)
+            XCTAssertTrue(fixture.wallet.add(a)); XCTAssertTrue(fixture.wallet.add(b))
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [TestnetActivityFixtureProtocol.self]
+            let client = TransactionHistoryClient(session: URLSession(configuration: configuration), pause: { _ in })
+            let service = service(fixture, gate: gate, historyClient: client)
+            defer {
+                service.reset(); gate.releasePending()
+                for wallet in [a, b] {
+                    WalletSnapshotCache.shared.remove(profileID: wallet.id)
+                }
+                fixture.cleanup()
+            }
+            var policy = WalletSyncService.ActivationRefreshPolicy()
+            let engine = KasSignerEngine()
+            let address = a.receiveAddresses[0]
+            let ids = (1...3).map { String(repeating: String($0), count: 64) }
+            let rows: [[String: Any]] = ids.enumerated().map { index, id in
+                ["transaction_id": id, "block_time": 1_700_000_000_000 + index * 1000,
+                 "is_accepted": true, "accepting_block_blue_score": 100 + index,
+                 "inputs": [["previous_outpoint_hash": "source", "previous_outpoint_index": 0,
+                             "previous_outpoint_address": address, "previous_outpoint_amount": 1000]],
+                 "outputs": [["amount": 900, "script_public_key_address": network.addressPrefix + "external"]]]
+            }
+            let rowData = try JSONSerialization.data(withJSONObject: rows)
+            for (index, selected) in [a, b, a].enumerated() {
+                fixture.wallet.selectedProfileID = selected.id
+                service.preload(profile: selected)
+                let context = try XCTUnwrap(service.refreshContext(profile: selected, preferences: fixture.preferences))
+                let request = policy.request(profile: selected, context: context)
+                XCTAssertTrue(request.forceTransactionHistory)
+                XCTAssertTrue(request.work.contains(.transactionHistory))
+                if index == 0 {
+                    let repeated = policy.request(profile: selected, context: context)
+                    XCTAssertFalse(repeated.forceTransactionHistory)
+                    XCTAssertTrue(repeated.work.contains(.transactionHistory), "Foreground activation must still request history")
+                }
+                let hasNewHistory = index == 2
+                TestnetActivityFixtureProtocol.install { request in
+                    if request.url?.path == "/addresses/active" {
+                        let body = try JSONSerialization.jsonObject(with: TestnetActivityFixtureProtocol.body(request)) as! [String: [String]]
+                        let activity = (body["addresses"] ?? []).map {
+                            ["address": $0, "active": hasNewHistory && $0 == address] as [String: Any]
+                        }
+                        return (200, try JSONSerialization.data(withJSONObject: activity))
+                    }
+                    return (200, rowData)
+                }
+                let visit = Task { await service.refresh(request, profile: selected,
+                    walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
+                try await waitUntil { gate.count == index + 1 }
+                gate.respond(index)
+                let result = await visit.value
+                XCTAssertEqual(result[.wallet], .completed)
+                // Includes asynchronous graph-cache persistence as well as the
+                // mocked indexer response; allow disk work under build load.
+                for _ in 0..<500 {
+                    if service.transactionHistoryUpdatedAt != nil || service.transactionHistoryError != nil { break }
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                XCTAssertNil(service.transactionHistoryError, "History failed for \(network) visit \(index)")
+                _ = try XCTUnwrap(service.transactionHistoryUpdatedAt,
+                    "History did not update for \(network) visit \(index): outcome=\(result[.transactionHistory]), refreshing=\(service.isRefreshingTransactionHistory), state=\(service.state), contextCurrent=\(service.isCurrent(context, walletStore: fixture.wallet, preferences: fixture.preferences))")
+            }
+            XCTAssertEqual(Set(fixture.wallet.transactions.filter { $0.profileID == a.id }.map(\.transactionID)), Set(ids))
+        }
+    }
+
+    func testCanceledHistoryCanRestartImmediatelyAfterSwitchBackOnBothNetworks() async throws {
+        for network in KaspaNetwork.allCases {
+            let fixture = RefreshScopeOneFixture(), gate = RefreshScopeOneGate()
+            RefreshScopeOneProtocol.install(gate)
+            fixture.preferences.network = network
+            fixture.wallet.activateNetwork(network)
+            let address = network.addressPrefix + "cancel-history"
+            let a = WalletProfile(name: "A", kpub: "cancel-history-a", network: network.rawValue, receiveAddresses: [address])
+            let b = WalletProfile(name: "B", kpub: "cancel-history-b", network: network.rawValue)
+            XCTAssertTrue(fixture.wallet.add(a)); XCTAssertTrue(fixture.wallet.add(b))
+            fixture.wallet.selectedProfileID = a.id
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [RefreshScopeOneProtocol.self]
+            let client = TransactionHistoryClient(session: URLSession(configuration: configuration), pause: { _ in })
+            let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true }, historyClient: client)
+            defer { service.reset(); RefreshScopeOneProtocol.install(nil); fixture.cleanup() }
+            let engine = KasSignerEngine()
+            let request = WalletSyncService.RefreshRequest(reason: .historyScreen, work: [.transactionHistory], force: false)
+            let old = Task { await service.refresh(request, profile: a,
+                walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
+            try await waitUntil { gate.count == 1 }
+            fixture.wallet.selectedProfileID = b.id; service.preload(profile: b)
+            fixture.wallet.selectedProfileID = a.id; service.preload(profile: a)
+            let fresh = Task { await service.refresh(request, profile: a,
+                walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
+            try await waitUntil { gate.count == 2 }
+            try gate.respond(0, json: [["address": address, "active": false]])
+            try gate.respond(1, json: [["address": address, "active": false]])
+            let oldResult = await old.value
+            let freshResult = await fresh.value
+            XCTAssertEqual(oldResult[.transactionHistory], .obsolete)
+            XCTAssertEqual(freshResult[.transactionHistory], .completed)
+            let repeated = await service.refresh(request, profile: a,
+                walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
+            XCTAssertEqual(repeated[.transactionHistory], .unchanged,
+                "Old cleanup must not remove the replacement request's successful cooldown")
+            XCTAssertEqual(gate.count, 2)
+        }
+    }
+
+    func testTransportCanceledHistoryDoesNotStartCooldown() async throws {
+        let fixture = RefreshScopeOneFixture()
+        let address = "kaspa:transport-cancel"
+        let a = WalletProfile(name: "A", kpub: "transport-cancel-a", receiveAddresses: [address])
+        XCTAssertTrue(fixture.wallet.add(a))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [TestnetActivityFixtureProtocol.self]
+        let client = TransactionHistoryClient(session: URLSession(configuration: configuration), pause: { _ in })
+        let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true }, historyClient: client)
+        defer { service.reset(); TestnetActivityFixtureProtocol.install(nil); fixture.cleanup() }
+        let request = WalletSyncService.RefreshRequest(reason: .historyScreen, work: [.transactionHistory], force: false)
+        let engine = KasSignerEngine()
+        TestnetActivityFixtureProtocol.install { _ in throw URLError(.cancelled) }
+        let canceled = await service.refresh(request, profile: a,
+            walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
+        XCTAssertEqual(canceled[.transactionHistory], .obsolete)
+        TestnetActivityFixtureProtocol.install { _ in
+            (200, try JSONSerialization.data(withJSONObject: [["address": address, "active": false]]))
+        }
+        let retried = await service.refresh(request, profile: a,
+            walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
+        XCTAssertEqual(retried[.transactionHistory], .completed)
+    }
+
+    func testCompletedSnapshotCanReconcileWhileFollowUpIsSyncingOnBothNetworks() async throws {
+        for network in KaspaNetwork.allCases {
+            let fixture = RefreshScopeOneFixture(), gate = RefreshWalletGate()
+            fixture.preferences.network = network
+            fixture.wallet.activateNetwork(network)
+            let a = profile(network)
+            XCTAssertTrue(fixture.wallet.add(a))
+            let service = service(fixture, gate: gate)
+            defer { service.reset(); gate.releasePending(); WalletSnapshotCache.shared.remove(profileID: a.id); fixture.cleanup() }
+            let engine = KasSignerEngine()
+            let first = Task { await service.refresh(.init(reason: .activation, work: [.wallet]), profile: a,
+                walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
+            try await waitUntil { gate.count == 1 }
+            let next = Task { await service.refresh(.init(reason: .liveNotification, work: [.wallet]), profile: a,
+                walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
+            try await Task.sleep(for: .milliseconds(20))
+            gate.respond(0, amount: 10)
+            try await waitUntil { gate.count == 2 }
+            let result = await first.value
+            XCTAssertEqual(service.state, .syncing)
+            let completed = try XCTUnwrap(service.completedWalletSnapshot(from: result,
+                walletStore: fixture.wallet, preferences: fixture.preferences))
+            fixture.wallet.recordObservedUTXOTransactions(profileID: a.id, addedUTXOs: completed.utxos)
+            XCTAssertTrue(fixture.wallet.transactions.contains { $0.transactionID == "refresh-pass-0" })
+            gate.respond(1, amount: 20)
+            _ = await next.value
+            XCTAssertEqual(service.snapshot?.balance.totalSompi, 20)
+            XCTAssertEqual(service.completedWalletSnapshot(from: result,
+                walletStore: fixture.wallet, preferences: fixture.preferences)?.balance.totalSompi, 10)
+            service.preload(profile: a, invalidateCurrent: true)
+            XCTAssertNil(service.completedWalletSnapshot(from: result,
+                walletStore: fixture.wallet, preferences: fixture.preferences))
+        }
+    }
+
+    func testFailedRefreshCannotReconcileUsingOldCachedSnapshot() async throws {
+        let fixture = RefreshScopeOneFixture(), gate = RefreshWalletGate()
+        let a = profile(.mainnet)
+        XCTAssertTrue(fixture.wallet.add(a))
+        let service = service(fixture, gate: gate)
+        defer { service.reset(); gate.releasePending(); WalletSnapshotCache.shared.remove(profileID: a.id); fixture.cleanup() }
+        let engine = KasSignerEngine()
+        let first = Task { await service.refresh(.init(reason: .activation, work: [.wallet]), profile: a,
+            walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
+        try await waitUntil { gate.count == 1 }
+        gate.respond(0)
+        _ = await first.value
+        let next = Task { await service.refresh(.init(reason: .manual, work: [.wallet]), profile: a,
+            walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
+        try await waitUntil { gate.count == 2 }
+        gate.fail(1)
+        let failed = await next.value
+        guard case .failed = failed[.wallet] else { XCTFail("Expected the node failure"); return }
+        XCTAssertNotNil(service.snapshot, "Cached display data should remain available")
+        XCTAssertNil(service.completedWalletSnapshot(from: failed,
+            walletStore: fixture.wallet, preferences: fixture.preferences))
+    }
+}
+
+@MainActor
+private final class RPCPauseGate {
+    private var pending: [CheckedContinuation<Void, Error>?] = []
+    var count: Int { pending.count }
+    func pause() async throws { try await withCheckedThrowingContinuation { pending.append($0) } }
+    func release(_ index: Int) {
+        let continuation = pending[index]; pending[index] = nil
+        continuation?.resume()
+    }
+    func releaseAll() {
+        for index in pending.indices { release(index) }
+    }
+}
+
+private final class RPCSocketFixture: LiveRPCSocket, @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: CheckedContinuation<URLSessionWebSocketTask.Message, Error>?
+    private var messages: [Result<URLSessionWebSocketTask.Message, Error>] = []
+    private var sent: [URLSessionWebSocketTask.Message] = []
+    private var stopped = false
+    var sentCount: Int { lock.withLock { sent.count } }
+    var isStopped: Bool { lock.withLock { stopped } }
+    func resume() {}
+    func send(_ message: URLSessionWebSocketTask.Message) async throws {
+        try lock.withLock {
+            if stopped { throw URLError(.cancelled) }
+            sent.append(message)
+        }
+    }
+    func receive() async throws -> URLSessionWebSocketTask.Message {
+        try await withCheckedThrowingContinuation { continuation in
+            let immediate: Result<URLSessionWebSocketTask.Message, Error>? = lock.withLock {
+                if stopped { return .failure(URLError(.cancelled)) }
+                if !messages.isEmpty { return messages.removeFirst() }
+                pending = continuation
+                return nil
+            }
+            if let immediate { continuation.resume(with: immediate) }
+        }
+    }
+    func push(_ message: Result<URLSessionWebSocketTask.Message, Error>) {
+        let continuation: CheckedContinuation<URLSessionWebSocketTask.Message, Error>? = lock.withLock {
+            guard !stopped else { return nil }
+            let continuation = pending
+            pending = nil
+            if continuation == nil { messages.append(message) }
+            return continuation
+        }
+        continuation?.resume(with: message)
+    }
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        let continuation = lock.withLock {
+            stopped = true
+            let continuation = pending; pending = nil; messages.removeAll()
+            return continuation
+        }
+        continuation?.resume(throwing: URLError(.cancelled))
+    }
+}
+
+@MainActor
+private final class RPCSocketFactory {
+    private(set) var sockets: [RPCSocketFixture] = []
+    func make(_ url: URL) -> any LiveRPCSocket {
+        let socket = RPCSocketFixture(); sockets.append(socket); return socket
+    }
+}
+
+@MainActor
+final class LiveRPCNotificationTests: XCTestCase {
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        for _ in 0..<200 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("RPC event was not delivered")
+        throw URLError(.timedOut)
+    }
+
+    private func frame(id: UInt64? = nil, kind: UInt8 = 0xff, op: UInt8? = 64,
+                       payload: [UInt8] = [0]) -> Data {
+        var data = Data([id == nil ? 0 : 1])
+        if let id { var little = id.littleEndian; withUnsafeBytes(of: &little) { data.append(contentsOf: $0) } }
+        data.append(kind); data.append(op == nil ? 0 : 1)
+        if let op { data.append(op) }
+        data.append(contentsOf: payload)
+        return data
+    }
+    private func ack(_ id: UInt64) -> URLSessionWebSocketTask.Message { .data(frame(id: id, kind: 0, op: 3)) }
+    private func wallet(_ network: KaspaNetwork = .mainnet) -> WalletProfile {
+        WalletProfile(name: "RPC", kpub: "rpc-notification-fixture", network: network.rawValue,
+            receiveAddresses: [network.addressPrefix + "one"], changeAddresses: [network.addressPrefix + "two"])
+    }
+    private func service(_ factory: RPCSocketFactory, batch: RPCPauseGate, reconnect: RPCPauseGate) -> KaspaLiveRPCService {
+        KaspaLiveRPCService(makeSocket: { factory.make($0) }, subscriptionRequest: { _, id in Data([UInt8(id)]) },
+            notificationBatcher: RPCNotificationBatcher(pause: { try await batch.pause() }),
+            reconnectPause: { _ in try await reconnect.pause() })
+    }
+
+    func testBorshHeaderSeparatesAcknowledgementsEventsErrorsAndPayloadPatterns() {
+        XCTAssertEqual(KaspaLiveRPCService.classify(frame()), .walletChanged)
+        XCTAssertEqual(KaspaLiveRPCService.classify(frame(op: 67)), .walletChanged)
+        XCTAssertEqual(KaspaLiveRPCService.classify(frame(id: 5, kind: 0, op: 3,
+            payload: [0, 0xff, 1, 64, 1, 0, 4, 0])), .acknowledgement(5))
+        XCTAssertEqual(KaspaLiveRPCService.classify(frame(id: 8, kind: 0, op: 12)), .acknowledgement(8))
+        XCTAssertEqual(KaspaLiveRPCService.classify(frame(id: 8, kind: 0, op: 135)), .unrelated)
+        XCTAssertEqual(KaspaLiveRPCService.classify(frame(op: 61)), .unrelated)
+        XCTAssertEqual(KaspaLiveRPCService.classify(frame(op: 65)), .unrelated)
+        XCTAssertEqual(KaspaLiveRPCService.classify(frame(id: 1, kind: 1, op: nil)), .subscriptionError)
+        for bytes: [UInt8] in [[], [1], [0, 0xff], [0, 0xff, 2], [0, 0xff, 1, 64], [0, 0xfe, 0]] {
+            XCTAssertEqual(KaspaLiveRPCService.classify(Data(bytes)), .malformed)
+        }
+        XCTAssertEqual(KaspaLiveRPCService.classify(frame(id: 1)), .malformed)
+    }
+
+    func testTextAndBridgeHexFramesOnlyWakeForWalletChanges() {
+        XCTAssertEqual(KaspaLiveRPCService.classify(.string("{\"method\":\"utxosChangedNotification\",\"params\":{}}")), .walletChanged)
+        XCTAssertEqual(KaspaLiveRPCService.classify(.string("{\"id\":2,\"method\":\"subscribe\",\"params\":null}")), .acknowledgement(2))
+        XCTAssertEqual(KaspaLiveRPCService.classify(.string("{\"method\":\"sinkBlueScoreChangedNotification\",\"params\":{}}")), .unrelated)
+        XCTAssertEqual(KaspaLiveRPCService.classify(.string("{\"id\":2,\"error\":{}}")), .subscriptionError)
+        func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
+        XCTAssertTrue(KaspaLiveRPCService.containsWalletNotification([hex(frame())]))
+        XCTAssertTrue(KaspaLiveRPCService.containsWalletNotification(["0x" + hex(frame(op: 67))]))
+        XCTAssertFalse(KaspaLiveRPCService.containsWalletNotification([hex(frame(id: 1, kind: 0, op: 3)), hex(frame(op: 61))]))
+        XCTAssertFalse(KaspaLiveRPCService.containsWalletNotification(["00ff014", "not-hex", ""]))
+        XCTAssertFalse(KaspaLiveRPCService.containsWalletNotification([] as [String]))
+        XCTAssertFalse(KaspaLiveRPCService.containsWalletNotification(nil))
+    }
+
+    func testContinuousBurstCannotRestartDeliveryWindow() async throws {
+        let pause = RPCPauseGate()
+        let batcher = RPCNotificationBatcher(pause: { try await pause.pause() })
+        defer { batcher.cancel(); pause.releaseAll() }
+        var deliveries = 0
+        for _ in 0..<100 { batcher.enqueue { deliveries += 1 } }
+        try await waitUntil { pause.count == 1 }
+        for _ in 0..<100 { batcher.enqueue { deliveries += 1 } }
+        XCTAssertEqual(pause.count, 1)
+        pause.release(0)
+        try await waitUntil { deliveries == 1 }
+        batcher.enqueue { deliveries += 1 }
+        try await waitUntil { pause.count == 2 }
+        pause.release(1)
+        try await waitUntil { deliveries == 2 }
+    }
+
+    func testCanceledBatchCannotDeliverOrClearReplacementBatch() async throws {
+        let pause = RPCPauseGate()
+        let batcher = RPCNotificationBatcher(pause: { try await pause.pause() })
+        defer { batcher.cancel(); pause.releaseAll() }
+        var deliveries = 0
+        batcher.enqueue { deliveries += 100 }
+        try await waitUntil { pause.count == 1 }
+        batcher.cancel()
+        batcher.enqueue { deliveries += 1 }
+        try await waitUntil { pause.count == 2 }
+        pause.release(0)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(deliveries, 0)
+        batcher.enqueue { deliveries += 10 }
+        XCTAssertEqual(pause.count, 2)
+        pause.release(1)
+        try await waitUntil { deliveries == 1 }
+    }
+
+    func testSubscriptionsCatchUpOnceAndBatchRealEventsOnBothNetworks() async throws {
+        for network in KaspaNetwork.allCases {
+            let factory = RPCSocketFactory(), batch = RPCPauseGate(), reconnect = RPCPauseGate()
+            let service = service(factory, batch: batch, reconnect: reconnect)
+            defer { service.reset(); batch.releaseAll(); reconnect.releaseAll() }
+            await service.configure(profile: wallet(network), nodeURL: "wss://fixture.invalid", engine: KasSignerEngine())
+            XCTAssertEqual(factory.sockets.count, 2)
+            XCTAssertEqual(factory.sockets[0].sentCount, 2)
+            let socket = factory.sockets[0]
+            socket.push(.success(ack(1))); socket.push(.success(ack(99)))
+            try await Task.sleep(for: .milliseconds(20))
+            XCTAssertEqual(batch.count, 0)
+            socket.push(.success(ack(2)))
+            try await waitUntil { batch.count == 1 }
+            batch.release(0)
+            try await waitUntil { service.notificationVersion == 1 }
+            socket.push(.success(ack(2))); socket.push(.success(.data(frame(op: 65))))
+            try await Task.sleep(for: .milliseconds(20))
+            XCTAssertEqual(batch.count, 1)
+            for _ in 0..<50 { socket.push(.success(.data(frame()))) }
+            try await waitUntil { batch.count == 2 }
+            batch.release(1)
+            try await waitUntil { service.notificationVersion == 2 }
+        }
+    }
+
+    func testReconnectAndNetworkRecoveryPerformCatchUpForNewSubscriptionSets() async throws {
+        let factory = RPCSocketFactory(), batch = RPCPauseGate(), reconnect = RPCPauseGate()
+        let service = service(factory, batch: batch, reconnect: reconnect)
+        defer { service.reset(); batch.releaseAll(); reconnect.releaseAll() }
+        let engine = KasSignerEngine(), profile = wallet()
+        await service.configure(profile: profile, nodeURL: "wss://fixture.invalid", engine: engine)
+        factory.sockets[0].push(.failure(URLError(.networkConnectionLost)))
+        try await waitUntil { reconnect.count == 1 }
+        reconnect.release(0)
+        try await waitUntil { factory.sockets.count == 4 }
+        factory.sockets[2].push(.success(ack(1))); factory.sockets[2].push(.success(ack(2)))
+        try await waitUntil { batch.count == 1 }
+        batch.release(0)
+        try await waitUntil { service.notificationVersion == 1 }
+        await service.setNetworkAvailable(false, engine: engine)
+        XCTAssertTrue(factory.sockets[2].isStopped)
+        await service.setNetworkAvailable(true, engine: engine)
+        XCTAssertEqual(factory.sockets.count, 6)
+        factory.sockets[4].push(.success(ack(1))); factory.sockets[4].push(.success(ack(2)))
+        try await waitUntil { batch.count == 2 }
+        batch.release(1)
+        try await waitUntil { service.notificationVersion == 2 }
+    }
+
+    func testBackgroundAndAddressChangesCancelOldBatchesAndResubscribe() async throws {
+        let factory = RPCSocketFactory(), batch = RPCPauseGate(), reconnect = RPCPauseGate()
+        let service = service(factory, batch: batch, reconnect: reconnect)
+        defer { service.reset(); batch.releaseAll(); reconnect.releaseAll() }
+        let engine = KasSignerEngine()
+        var profile = wallet()
+        await service.configure(profile: profile, nodeURL: "wss://fixture.invalid", engine: engine)
+        factory.sockets[0].push(.success(.data(frame())))
+        try await waitUntil { batch.count == 1 }
+        await service.setRuntimeActive(false, engine: engine)
+        await service.setRuntimeActive(true, engine: engine)
+        batch.release(0)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(service.notificationVersion, 0)
+        factory.sockets[2].push(.success(ack(1))); factory.sockets[2].push(.success(ack(2)))
+        try await waitUntil { batch.count == 2 }
+        batch.release(1)
+        try await waitUntil { service.notificationVersion == 1 }
+        profile.receiveAddresses.append("kaspa:additional")
+        await service.configure(profile: profile, nodeURL: "wss://fixture.invalid", engine: engine)
+        XCTAssertEqual(factory.sockets.count, 6)
+        XCTAssertEqual(factory.sockets[4].sentCount, 3)
+        await service.configure(profile: profile, nodeURL: "wss://fixture.invalid", engine: engine)
+        XCTAssertEqual(factory.sockets.count, 6, "Unchanged configuration must retain its subscriptions")
+        for id: UInt64 in 1...3 { factory.sockets[4].push(.success(ack(id))) }
+        try await waitUntil { batch.count == 3 }
+        batch.release(2)
+        try await waitUntil { service.notificationVersion == 2 }
+    }
+
+    func testSupersededSubscriptionBuilderCannotSendOnOldSocket() async throws {
+        let factory = RPCSocketFactory(), batch = RPCPauseGate(), reconnect = RPCPauseGate(), builder = RPCPauseGate()
+        var builds = 0
+        let service = KaspaLiveRPCService(makeSocket: { factory.make($0) }, subscriptionRequest: { _, _ in
+            builds += 1
+            if builds == 1 { try await builder.pause() }
+            return Data([1])
+        }, notificationBatcher: RPCNotificationBatcher(pause: { try await batch.pause() }),
+        reconnectPause: { _ in try await reconnect.pause() })
+        defer { service.reset(); builder.releaseAll(); batch.releaseAll(); reconnect.releaseAll() }
+        let engine = KasSignerEngine(), oldProfile = wallet()
+        let old = Task { await service.configure(profile: oldProfile, nodeURL: "wss://old.invalid", engine: engine) }
+        try await waitUntil { builder.count == 1 }
+        let replacement = wallet(.testnet10)
+        await service.configure(profile: replacement, nodeURL: "wss://new.invalid", engine: engine)
+        XCTAssertEqual(factory.sockets.count, 3)
+        builder.release(0)
+        await old.value
+        XCTAssertEqual(factory.sockets[0].sentCount, 0)
+        XCTAssertTrue(factory.sockets[0].isStopped)
+        XCTAssertEqual(factory.sockets[1].sentCount, 2)
+        XCTAssertEqual(factory.sockets.count, 3)
+    }
+
+    func testCanceledSubscriptionStartupCanBeConfiguredAgain() async throws {
+        let factory = RPCSocketFactory(), batch = RPCPauseGate(), reconnect = RPCPauseGate(), builder = RPCPauseGate()
+        var builds = 0
+        let service = KaspaLiveRPCService(makeSocket: { factory.make($0) }, subscriptionRequest: { _, _ in
+            builds += 1
+            if builds == 1 { try await builder.pause() }
+            return Data([1])
+        }, notificationBatcher: RPCNotificationBatcher(pause: { try await batch.pause() }),
+        reconnectPause: { _ in try await reconnect.pause() })
+        defer { service.reset(); builder.releaseAll(); batch.releaseAll(); reconnect.releaseAll() }
+        let engine = KasSignerEngine(), profile = wallet()
+        let startup = Task { await service.configure(profile: profile, nodeURL: "wss://fixture.invalid", engine: engine) }
+        try await waitUntil { builder.count == 1 }
+        startup.cancel(); builder.release(0)
+        await startup.value
+        XCTAssertTrue(factory.sockets[0].isStopped)
+        XCTAssertEqual(service.state, .idle)
+        await service.configure(profile: profile, nodeURL: "wss://fixture.invalid", engine: engine)
+        XCTAssertEqual(factory.sockets.count, 3)
+        XCTAssertEqual(factory.sockets[1].sentCount, 2)
+    }
+
+    func testSubscriptionErrorsAndMalformedFramesReconnectWithoutWalletRefresh() async throws {
+        for bad in [frame(id: 1, kind: 1, op: nil), Data([0xff])] {
+            let factory = RPCSocketFactory(), batch = RPCPauseGate(), reconnect = RPCPauseGate()
+            let service = service(factory, batch: batch, reconnect: reconnect)
+            defer { service.reset(); batch.releaseAll(); reconnect.releaseAll() }
+            await service.configure(profile: wallet(), nodeURL: "wss://fixture.invalid", engine: KasSignerEngine())
+            factory.sockets[0].push(.success(.data(bad)))
+            try await waitUntil { reconnect.count == 1 }
+            XCTAssertEqual(service.notificationVersion, 0)
+            XCTAssertEqual(batch.count, 0)
+            XCTAssertTrue(factory.sockets[0].isStopped)
+            reconnect.release(0)
+            try await waitUntil { factory.sockets.count == 4 }
+        }
     }
 }
 

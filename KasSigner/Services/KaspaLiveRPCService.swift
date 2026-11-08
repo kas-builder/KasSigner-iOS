@@ -1,6 +1,51 @@
 import Foundation
 import Combine
 
+/// A fixed window measured from the first event. Further events never move its
+/// deadline, so continuous traffic cannot starve delivery.
+@MainActor
+final class RPCNotificationBatcher {
+    private var task: Task<Void, Never>?
+    private var runID: UUID?
+    private let pause: () async throws -> Void
+
+    init(pause: @escaping () async throws -> Void = { try await Task.sleep(for: .milliseconds(150)) }) {
+        self.pause = pause
+    }
+
+    func enqueue(_ deliver: @escaping () -> Void) {
+        guard task == nil else { return }
+        let id = UUID()
+        runID = id
+        task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.runID == id { self.task = nil; self.runID = nil }
+            }
+            do { try await self.pause() } catch { return }
+            guard !Task.isCancelled, self.runID == id else { return }
+            self.task = nil
+            self.runID = nil
+            deliver()
+        }
+    }
+
+    func cancel() {
+        runID = nil
+        task?.cancel()
+        task = nil
+    }
+}
+
+protocol LiveRPCSocket: AnyObject {
+    func resume()
+    func send(_ message: URLSessionWebSocketTask.Message) async throws
+    func receive() async throws -> URLSessionWebSocketTask.Message
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
+}
+
+extension URLSessionWebSocketTask: LiveRPCSocket {}
+
 @MainActor
 final class KaspaLiveRPCService: ObservableObject {
     enum State: Equatable {
@@ -22,17 +67,33 @@ final class KaspaLiveRPCService: ObservableObject {
         let addresses: [String]
     }
 
-    private var socket: URLSessionWebSocketTask?
-    private var blueScoreSocket: URLSessionWebSocketTask?
+    private var socket: (any LiveRPCSocket)?
+    private var blueScoreSocket: (any LiveRPCSocket)?
     private var receiveTask: Task<Void, Never>?
     private var blueScoreReceiveTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
-    private var notificationTask: Task<Void, Never>?
+    private let notificationBatcher: RPCNotificationBatcher
+    private let makeSocket: (URL) -> any LiveRPCSocket
+    private let subscriptionRequest: ((String, UInt64) async throws -> Data)?
+    private let reconnectPause: (Double) async throws -> Void
+    private var pendingSubscriptionIDs = Set<UInt64>()
     private var configuration: Configuration?
     private var generation = UUID()
     private var reconnectAttempt = 0
     private var runtimeActive = true
     private var networkAvailable = true
+
+    init(
+        makeSocket: @escaping (URL) -> any LiveRPCSocket = { URLSession.shared.webSocketTask(with: $0) },
+        subscriptionRequest: ((String, UInt64) async throws -> Data)? = nil,
+        notificationBatcher: RPCNotificationBatcher? = nil,
+        reconnectPause: @escaping (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
+    ) {
+        self.makeSocket = makeSocket
+        self.subscriptionRequest = subscriptionRequest
+        self.notificationBatcher = notificationBatcher ?? RPCNotificationBatcher()
+        self.reconnectPause = reconnectPause
+    }
 
     func configure(
         profile: WalletProfile,
@@ -108,8 +169,9 @@ final class KaspaLiveRPCService: ObservableObject {
         state = isReconnect ? .reconnecting : .connecting
 
         let connectionGeneration = generation
-        let socket = URLSession.shared.webSocketTask(with: configuration.nodeURL)
+        let socket = makeSocket(configuration.nodeURL)
         self.socket = socket
+        pendingSubscriptionIDs = Set(configuration.addresses.indices.map { UInt64($0 + 1) })
         debugLog(
             "\(isReconnect ? "Reconnecting" : "Connecting") to "
                 + configuration.nodeURL.absoluteString
@@ -121,10 +183,14 @@ final class KaspaLiveRPCService: ObservableObject {
                 try Task.checkCancellation()
                 guard generation == connectionGeneration else { return }
 
-                let request = try await engine.buildUTXOSubscriptionRequest(
-                    address: address,
-                    requestID: UInt64(offset + 1)
-                )
+                let request: Data
+                if let subscriptionRequest {
+                    request = try await subscriptionRequest(address, UInt64(offset + 1))
+                } else {
+                    request = try await engine.buildUTXOSubscriptionRequest(address: address, requestID: UInt64(offset + 1))
+                }
+                try Task.checkCancellation()
+                guard generation == connectionGeneration else { return }
                 try await socket.send(.data(request))
                 debugLog(
                     "Sent subscription \(offset + 1)/"
@@ -132,8 +198,8 @@ final class KaspaLiveRPCService: ObservableObject {
                 )
             }
 
+            try Task.checkCancellation()
             guard generation == connectionGeneration else { return }
-            reconnectAttempt = 0
             state = .connected
             debugLog("Native RPC stream connected and subscriptions sent")
             startReceiving(
@@ -146,6 +212,10 @@ final class KaspaLiveRPCService: ObservableObject {
                 generation: connectionGeneration
             )
         } catch is CancellationError {
+            if generation == connectionGeneration {
+                disconnect(preservingConfiguration: true)
+                state = .idle
+            }
             return
         } catch {
             guard generation == connectionGeneration else { return }
@@ -154,7 +224,7 @@ final class KaspaLiveRPCService: ObservableObject {
     }
 
     private func startReceiving(
-        from socket: URLSessionWebSocketTask,
+        from socket: any LiveRPCSocket,
         generation connectionGeneration: UUID,
         engine: KasSignerEngine
     ) {
@@ -175,7 +245,24 @@ final class KaspaLiveRPCService: ObservableObject {
                     @unknown default:
                         self.debugLog("Received unknown RPC frame")
                     }
-                    self.scheduleNotification()
+                    let frame = Self.classify(message)
+                    switch frame {
+                    case .walletChanged:
+                        self.scheduleNotification()
+                    case .acknowledgement(let id):
+                        if self.pendingSubscriptionIDs.remove(id) != nil,
+                           self.pendingSubscriptionIDs.isEmpty {
+                            self.reconnectAttempt = 0
+                            // One catch-up after the server registered all
+                            // addresses closes the query-to-subscription gap.
+                            self.scheduleNotification()
+                        }
+                    case .subscriptionError, .malformed:
+                        self.handleDisconnect(LiveRPCError.invalidSubscriptionResponse, engine: engine)
+                        return
+                    case .unrelated:
+                        break
+                    }
                 }
             } catch is CancellationError {
                 return
@@ -201,8 +288,9 @@ final class KaspaLiveRPCService: ObservableObject {
             "RPC stream failed: \(error.localizedDescription); retrying in \(delay)s"
         )
 
+        let pause = reconnectPause
         reconnectTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(delay))
+            do { try await pause(delay) } catch { return }
             guard let self,
                   !Task.isCancelled,
                   self.runtimeActive,
@@ -219,7 +307,7 @@ final class KaspaLiveRPCService: ObservableObject {
         blueScoreReceiveTask?.cancel()
         blueScoreSocket?.cancel(with: .goingAway, reason: nil)
 
-        let socket = URLSession.shared.webSocketTask(with: nodeURL)
+        let socket = makeSocket(nodeURL)
         blueScoreSocket = socket
         socket.resume()
 
@@ -256,10 +344,9 @@ final class KaspaLiveRPCService: ObservableObject {
     }
 
     private func scheduleNotification() {
-        notificationTask?.cancel()
-        notificationTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(150))
-            guard let self, !Task.isCancelled else { return }
+        let connectionGeneration = generation
+        notificationBatcher.enqueue { [weak self] in
+            guard let self, self.generation == connectionGeneration else { return }
             self.notificationVersion &+= 1
         }
     }
@@ -277,8 +364,8 @@ final class KaspaLiveRPCService: ObservableObject {
         blueScoreReceiveTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
-        notificationTask?.cancel()
-        notificationTask = nil
+        notificationBatcher.cancel()
+        pendingSubscriptionIDs.removeAll()
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
         blueScoreSocket?.cancel(with: .goingAway, reason: nil)
@@ -288,6 +375,95 @@ final class KaspaLiveRPCService: ObservableObject {
             configuration = nil
             sinkBlueScore = nil
             sinkBlueScorePublisher.send(nil)
+        }
+    }
+
+    enum Frame: Equatable {
+        case walletChanged
+        case acknowledgement(UInt64)
+        case unrelated
+        case subscriptionError
+        case malformed
+    }
+
+    private enum LiveRPCError: LocalizedError {
+        case invalidSubscriptionResponse
+        var errorDescription: String? { "The Kaspa node returned an invalid subscription response." }
+    }
+
+    static func classify(_ message: URLSessionWebSocketTask.Message) -> Frame {
+        switch message {
+        case .data(let data): return classify(data)
+        case .string(let text):
+            guard let data = text.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return .malformed }
+            if let error = object["error"], !(error is NSNull) { return .subscriptionError }
+            if let id = object["id"] as? NSNumber {
+                let method = object["method"] as? String
+                return method == "subscribe" || method == "notifyUtxosChanged"
+                    ? .acknowledgement(id.uint64Value) : .unrelated
+            }
+            guard object["id"] == nil || object["id"] is NSNull,
+                  object["params"] != nil else { return .unrelated }
+            return ["utxosChangedNotification", "pruningPointUtxoSetOverrideNotification"]
+                .contains(object["method"] as? String ?? "") ? .walletChanged : .unrelated
+        @unknown default: return .malformed
+        }
+    }
+
+    static func classify(_ data: Data) -> Frame {
+        // https://github.com/workflow-rs/workflow-rs/blob/master/rpc/src/messages.rs
+        // Option<u64> id, u8 kind,
+        // Option<RpcApiOps> op. Never scan payload bytes for header patterns.
+        // https://github.com/kaspanet/rusty-kaspa/blob/master/rpc/core/src/api/ops.rs
+        // UtxosChangedNotification = 64,
+        // PruningPointUtxoSetOverrideNotification = 67; subscription ops 3/12.
+        let bytes = [UInt8](data.prefix(13))
+        guard let idTag = bytes.first, idTag <= 1 else { return .malformed }
+        var offset = 1
+        var id: UInt64?
+        if idTag == 1 {
+            guard bytes.count >= offset + 8 else { return .malformed }
+            id = UInt64(littleEndianBytes: bytes, at: offset)
+            offset += 8
+        }
+        guard bytes.count > offset + 1 else { return .malformed }
+        let kind = bytes[offset]
+        let opTag = bytes[offset + 1]
+        offset += 2
+        guard opTag <= 1 else { return .malformed }
+        var op: UInt8?
+        if opTag == 1 {
+            guard bytes.count > offset else { return .malformed }
+            op = bytes[offset]
+            offset += 1
+        }
+        switch kind {
+        case 0:
+            if let id, op == 3 || op == 12 { return .acknowledgement(id) }
+            return .unrelated
+        case 1: return .subscriptionError
+        case 0xff:
+            guard id == nil, let op, data.count > offset else { return .malformed }
+            return op == 64 || op == 67 ? .walletChanged : .unrelated
+        default: return .malformed
+        }
+    }
+
+    static func containsWalletNotification(_ notifications: Any?) -> Bool {
+        guard let frames = notifications as? [String] else { return false }
+        // The bundled rpc_session_take_notifications export returns hex frames.
+        // Only a header and one payload byte are needed to classify an event.
+        return frames.contains { frame in
+            let hex = frame.hasPrefix("0x") ? frame.dropFirst(2) : frame[...]
+            guard !hex.isEmpty, hex.count.isMultiple(of: 2) else { return false }
+            let prefix = Array(hex.prefix(26))
+            var data = Data()
+            for index in stride(from: 0, to: prefix.count, by: 2) {
+                guard let byte = UInt8(String(prefix[index...index + 1]), radix: 16) else { return false }
+                data.append(byte)
+            }
+            return classify(data) == .walletChanged
         }
     }
 

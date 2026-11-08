@@ -308,10 +308,10 @@ struct RootView: View {
     @State private var selectedTab: Tab = .wallet
     @State private var showingAddWallet = false
     @State private var notificationRefreshTask: Task<Void, Never>?
-    @State private var notificationRefreshRequested = false
+    @State private var notificationRefreshReasons = Set<WalletSyncService.RefreshReason>()
     @State private var notificationRefreshID: UUID?
     @State private var notificationRefreshContext: WalletSyncService.RefreshContext?
-    @State private var automaticallyRefreshedHistoryProfileID: UUID?
+    @State private var activationRefreshPolicy = WalletSyncService.ActivationRefreshPolicy()
 
     private var tabs: some View {
         TabView(selection: $selectedTab) {
@@ -590,11 +590,6 @@ struct RootView: View {
                 )
             }
         }
-        .onChange(of: syncService.transactionHistoryUpdatedAt) { _, updatedAt in
-            guard updatedAt != nil,
-                  let profileID = walletStore.selectedProfileID else { return }
-            automaticallyRefreshedHistoryProfileID = profileID
-        }
         .onChange(of: syncService.isNetworkAvailable) { wasAvailable, isAvailable in
             Task {
                 await liveRPCService.setNetworkAvailable(
@@ -739,9 +734,7 @@ struct RootView: View {
 
     private func selectWallet(_ profile: WalletProfile) {
         let isChangingAccount = walletStore.selectedProfileID != profile.id
-        notificationRefreshTask?.cancel()
-        notificationRefreshTask = nil
-        notificationRefreshRequested = false
+        cancelNotificationRefresh()
         walletStore.selectedProfileID = profile.id
         walletStore.reloadCachedTransactions(profileID: profile.id)
         syncService.preload(profile: profile)
@@ -768,10 +761,6 @@ struct RootView: View {
               let context = syncService.refreshContext(profile: profile, preferences: preferences) else { return }
         let isInitialImportedWalletSync = profile.requiresInitialDiscovery
             || profile.requiresInitialHistorySync
-        let shouldAutomaticallyRefreshHistory =
-            profile.requiresInitialHistorySync
-                || automaticallyRefreshedHistoryProfileID != profile.id
-        let historyUpdatedAtBeforeRefresh = syncService.transactionHistoryUpdatedAt
         var completedReconciliation = false
 
         defer {
@@ -792,11 +781,8 @@ struct RootView: View {
 
         let previousUTXOs = syncService.snapshot?.utxos ?? []
         let previousOutpoints = Set(previousUTXOs.map(\.id))
-        await syncService.refresh(
-            .init(reason: .activation,
-                  work: shouldAutomaticallyRefreshHistory ? [.wallet, .transactionHistory] : [.wallet],
-                  force: false, keepTransactionProgressThroughReconciliation: isInitialImportedWalletSync,
-                  addressDiscoveryPolicy: profile.requiresInitialDiscovery ? .comprehensive : .lightweight),
+        let refreshResult = await syncService.refresh(
+            activationRefreshPolicy.request(profile: profile, context: context),
             profile: profile,
             walletStore: walletStore,
             engine: engine,
@@ -808,19 +794,14 @@ struct RootView: View {
         )
         guard isRefreshCurrent(context) else { return }
         if walletStore.selectedProfileID == profile.id {
-            switch syncService.state {
-            case .connected:
-                accountSwitchPresentation.complete()
+            switch refreshResult[.wallet] {
+            case .completed, .unchanged:
+                if refreshResult.walletSnapshot != nil { accountSwitchPresentation.complete() }
             case .failed(let message):
                 accountSwitchPresentation.fail(message)
-            case .idle, .syncing:
+            default:
                 break
             }
-        }
-
-        if shouldAutomaticallyRefreshHistory,
-           syncService.transactionHistoryUpdatedAt != historyUpdatedAtBeforeRefresh {
-            automaticallyRefreshedHistoryProfileID = profile.id
         }
 
         if !isInitialImportedWalletSync,
@@ -837,10 +818,11 @@ struct RootView: View {
             }
         }
 
-        guard isRefreshCurrent(context), syncService.state == .connected,
-              syncService.snapshotProfileID == profile.id else { return }
+        guard isRefreshCurrent(context),
+              let completedSnapshot = syncService.completedWalletSnapshot(from: refreshResult,
+                  walletStore: walletStore, preferences: preferences) else { return }
 
-        let currentUTXOs = syncService.snapshot?.utxos ?? []
+        let currentUTXOs = completedSnapshot.utxos
         let currentOutpoints = Set(currentUTXOs.map(\.id))
         let removedOutpoints = previousOutpoints.subtracting(currentOutpoints)
         let addedUTXOs = currentUTXOs.filter {
@@ -956,7 +938,7 @@ struct RootView: View {
         notificationRefreshTask = nil
         notificationRefreshID = nil
         notificationRefreshContext = nil
-        notificationRefreshRequested = false
+        notificationRefreshReasons.removeAll()
     }
 
     private func scheduleNotificationRefresh(reason: WalletSyncService.RefreshReason = .liveNotification) {
@@ -964,7 +946,7 @@ struct RootView: View {
               !profile.requiresInitialHistorySync,
               let context = syncService.refreshContext(profile: profile, preferences: preferences) else { return }
         if notificationRefreshContext != context { cancelNotificationRefresh() }
-        notificationRefreshRequested = true
+        notificationRefreshReasons.insert(reason)
         guard notificationRefreshTask == nil else { return }
         let runID = UUID()
         notificationRefreshID = runID
@@ -976,15 +958,16 @@ struct RootView: View {
                     notificationRefreshTask = nil
                     notificationRefreshID = nil
                     notificationRefreshContext = nil
-                    notificationRefreshRequested = false
+                    notificationRefreshReasons.removeAll()
                 }
             }
             while isRefreshCurrent(context), notificationRefreshID == runID {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard isRefreshCurrent(context), notificationRefreshID == runID else { return }
-                notificationRefreshRequested = false
-                await performNotificationRefresh(context: context, reason: reason)
-                guard isRefreshCurrent(context), notificationRefreshRequested else { return }
+                let batchReason = notificationRefreshReasons.first(where: \.needsFreshPass) ?? .scheduled
+                notificationRefreshReasons.removeAll()
+                await performNotificationRefresh(context: context, reason: batchReason)
+                guard isRefreshCurrent(context), !notificationRefreshReasons.isEmpty else { return }
             }
         }
     }
@@ -1007,16 +990,17 @@ struct RootView: View {
         let previousUTXOs = syncService.snapshot?.utxos ?? []
         let previousOutpoints = Set(previousUTXOs.map(\.id))
 
-        await syncService.refresh(
+        let refreshResult = await syncService.refresh(
             .init(reason: reason, work: [.wallet]),
             profile: profile,
             walletStore: walletStore,
             engine: engine,
             preferences: preferences
         )
-        guard isRefreshCurrent(context), syncService.state == .connected,
-              syncService.snapshotProfileID == profileID else { return }
-        let currentUTXOs = syncService.snapshot?.utxos ?? []
+        guard isRefreshCurrent(context),
+              let completedSnapshot = syncService.completedWalletSnapshot(from: refreshResult,
+                  walletStore: walletStore, preferences: preferences) else { return }
+        let currentUTXOs = completedSnapshot.utxos
         let currentOutpoints = Set(currentUTXOs.map(\.id))
         let removedOutpoints = previousOutpoints.subtracting(currentOutpoints)
         let addedUTXOs = currentUTXOs.filter {

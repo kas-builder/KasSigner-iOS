@@ -320,7 +320,7 @@ struct ActivityView: View {
         if force {
             let previousUTXOs = syncService.snapshot?.utxos ?? []
             let previousOutpoints = Set(previousUTXOs.map(\.id))
-            await syncService.refresh(
+            let refreshResult = await syncService.refresh(
                 .init(reason: .manual, work: [.wallet]),
                 profile: profile,
                 walletStore: walletStore,
@@ -329,9 +329,11 @@ struct ActivityView: View {
             )
 
             guard !Task.isCancelled,
-                  walletStore.selectedProfileID == profileID else { return }
+                  walletStore.selectedProfileID == profileID,
+                  let completedSnapshot = syncService.completedWalletSnapshot(from: refreshResult,
+                      walletStore: walletStore, preferences: preferences) else { return }
 
-            let currentUTXOs = syncService.snapshot?.utxos ?? []
+            let currentUTXOs = completedSnapshot.utxos
             let currentOutpoints = Set(currentUTXOs.map(\.id))
             let removedOutpoints = previousOutpoints.subtracting(currentOutpoints)
             let addedUTXOs = currentUTXOs.filter {

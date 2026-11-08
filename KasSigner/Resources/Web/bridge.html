@@ -201,34 +201,7 @@
       );
     }
 
-    let liveNodeURL = "";
-    let liveNodeConfig = { mode: "automatic", customURL: "" };
-    let liveAddresses = [];
-    let liveSubscriptionConfirmed = false;
-    let reconnectInFlight = false;
-    let liveNodeNeedsFailover = false;
-    let reconnectFailureCount = 0;
-    let reconnectNotBefore = 0;
-    var runtimeActive = true;
     var notificationPollTimer = null;
-    var reconnectTimer = null;
-
-    function readSessionStatus() {
-      try {
-        return JSON.parse(module.rpc_session_status());
-      } catch {
-        return null;
-      }
-    }
-
-    function sessionIsReusableFor(nodeURL) {
-      const status = readSessionStatus();
-      return (
-        status?.active === true &&
-        status?.wsUrl === nodeURL &&
-        (status?.state === "open" || status?.state === "connecting")
-      );
-    }
 
     function scriptPublicKeyForAddress(address) {
       const decoded = JSON.parse(module.decode_address(String(address)));
@@ -343,20 +316,6 @@
       return config.mode !== "custom";
     }
 
-    function resetReconnectBackoff() {
-      reconnectFailureCount = 0;
-      reconnectNotBefore = 0;
-    }
-
-    function advanceReconnectBackoff() {
-      reconnectFailureCount += 1;
-      const delay = Math.min(
-        1000 * (2 ** Math.min(reconnectFailureCount - 1, 5)),
-        30000
-      );
-      reconnectNotBefore = Date.now() + delay;
-    }
-
     function isNodeConnectionError(error) {
       const message = String(error?.message ?? error ?? "").toLowerCase();
       return [
@@ -399,70 +358,9 @@
       throw lastError;
     }
 
-    async function ensureLiveSubscription() {
-      if (
-        !runtimeActive ||
-        !liveNodeURL ||
-        liveAddresses.length === 0 ||
-        reconnectInFlight ||
-        Date.now() < reconnectNotBefore
-      ) {
-        return;
-      }
-
-      reconnectInFlight = true;
-
-      try {
-        if (liveNodeNeedsFailover && isAutomaticNode(liveNodeConfig)) {
-          const failedNodeURL = liveNodeURL;
-          invalidateAutomaticNode(failedNodeURL);
-          const replacement = await resolveNode(liveNodeConfig, {
-            forceFresh: true,
-            excludeNodeURL: failedNodeURL
-          });
-          liveNodeURL = String(replacement.nodeURL);
-          liveNodeNeedsFailover = false;
-          module.stop_rpc_session();
-        }
-
-        const reusable = sessionIsReusableFor(liveNodeURL);
-        if (reusable && liveSubscriptionConfirmed) {
-          resetReconnectBackoff();
-          return;
-        }
-
-        liveSubscriptionConfirmed = false;
-        if (!reusable) {
-          module.start_rpc_session(liveNodeURL);
-        }
-
-        await module.rpc_session_subscribe_utxos_changed(
-          liveNodeURL,
-          JSON.stringify(liveAddresses)
-        );
-        await module.rpc_session_subscribe_virtual_chain_changed(
-          liveNodeURL
-        );
-        if (runtimeActive) {
-          liveSubscriptionConfirmed = true;
-          liveNodeNeedsFailover = false;
-          resetReconnectBackoff();
-        } else {
-          module.stop_rpc_session();
-        }
-      } catch (error) {
-        if (isAutomaticNode(liveNodeConfig)) {
-          invalidateAutomaticNode(liveNodeURL);
-          liveNodeNeedsFailover = true;
-        }
-        advanceReconnectBackoff();
-        console.warn("RPC reconnect/resubscribe failed.");
-      } finally {
-        reconnectInFlight = false;
-      }
-    }
-
-    function startRuntimeTimers() {
+    // Swift owns live address subscriptions and reconnects. Keep draining the
+    // bundled runtime's persistent RPC session independently of that stream.
+    function startNotificationDrain() {
       if (notificationPollTimer === null) {
         notificationPollTimer = setInterval(() => {
           try {
@@ -483,40 +381,27 @@
         }, 250);
       }
 
-      if (reconnectTimer === null) {
-        reconnectTimer = setInterval(() => {
-          void ensureLiveSubscription();
-        }, 1000);
-      }
     }
 
-    function stopRuntimeTimers() {
+    function stopNotificationDrain() {
       if (notificationPollTimer !== null) {
         clearInterval(notificationPollTimer);
         notificationPollTimer = null;
       }
 
-      if (reconnectTimer !== null) {
-        clearInterval(reconnectTimer);
-        reconnectTimer = null;
-      }
     }
 
     async function setRuntimeActive(active) {
-      runtimeActive = Boolean(active);
-
-      if (!runtimeActive) {
-        stopRuntimeTimers();
-        liveSubscriptionConfirmed = false;
+      if (!Boolean(active)) {
+        stopNotificationDrain();
         module.stop_rpc_session();
         return;
       }
 
-      startRuntimeTimers();
-      await ensureLiveSubscription();
+      startNotificationDrain();
     }
 
-    startRuntimeTimers();
+    startNotificationDrain();
 
     window.kaspi = {
       async setRuntimeActive(active) {
@@ -878,15 +763,6 @@
         const { nodeURL, utxosJSON } = syncResult.value;
         const utxos = resolveUTXODerivations(wallet, JSON.parse(utxosJSON));
         const balance = balanceFromUTXOs(wallet, utxos);
-
-        const addresses = [
-          ...(Array.isArray(wallet.receive_addresses) ? wallet.receive_addresses : []),
-          ...(Array.isArray(wallet.change_addresses) ? wallet.change_addresses : [])
-        ];
-
-        const uniqueAddresses = [
-          ...new Set(addresses.map(address => String(address)).filter(Boolean))
-        ];
 
         return JSON.stringify({
           balance,

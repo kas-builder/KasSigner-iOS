@@ -2145,7 +2145,9 @@ extension KasSignerEngine: WKScriptMessageHandler {
                 ?? "KasSigner failed to start"
 
         case "rpc_notifications":
-            rpcNotificationVersion += 1
+            if KaspaLiveRPCService.containsWalletNotification(body["notifications"]) {
+                rpcNotificationVersion &+= 1
+            }
 
         default:
             break

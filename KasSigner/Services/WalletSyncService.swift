@@ -1195,6 +1195,19 @@ final class WalletSyncService: ObservableObject {
         var addressDiscoveryPolicy: AddressDiscoveryPolicy = .lightweight
     }
 
+    struct ActivationRefreshPolicy {
+        private var lastContext: RefreshContext?
+
+        mutating func request(profile: WalletProfile, context: RefreshContext) -> RefreshRequest {
+            let needsFreshHistory = lastContext != context
+            lastContext = context
+            return RefreshRequest(reason: .activation, force: false,
+                forceTransactionHistory: needsFreshHistory,
+                keepTransactionProgressThroughReconciliation: profile.requiresInitialDiscovery || profile.requiresInitialHistorySync,
+                addressDiscoveryPolicy: profile.requiresInitialDiscovery ? .comprehensive : .lightweight)
+        }
+    }
+
     enum RefreshOutcome: Equatable {
         case completed
         case unchanged
@@ -1207,6 +1220,7 @@ final class WalletSyncService: ObservableObject {
     struct RefreshResult {
         let request: RefreshRequest
         let context: RefreshContext?
+        fileprivate(set) var walletSnapshot: WalletSyncPayload?
         private(set) var outcomes: [RefreshWork: RefreshOutcome] = [:]
 
         subscript(_ work: RefreshWork) -> RefreshOutcome {
@@ -1218,6 +1232,7 @@ final class WalletSyncService: ObservableObject {
     private struct WalletRefreshExecution {
         var wallet: RefreshOutcome = .obsolete
         var history: RefreshOutcome = .obsolete
+        var snapshot: WalletSyncPayload?
     }
 
     @MainActor
@@ -1437,7 +1452,12 @@ final class WalletSyncService: ObservableObject {
     private var activeProfileID: UUID?
     @Published private(set) var activeProfileGeneration: UInt64 = 0
     private var lastRefreshAttempt: Date?
-    private var lastTransactionHistoryAttempt: [UUID: Date] = [:]
+    private struct HistoryAttempt {
+        let id = UUID()
+        let generation: UInt64
+        let startedAt = Date()
+    }
+    private var lastTransactionHistoryAttempt: [UUID: HistoryAttempt] = [:]
     private var transactionHistoryProfilesInFlight: [UUID: UInt64] = [:]
     private var initialHistoryReadyToRevealProfileID: UUID?
     private var pendingInitialHistoryPersistence: (
@@ -1807,6 +1827,7 @@ final class WalletSyncService: ObservableObject {
                 onWalletReady: onWalletReady
             )
             result[.wallet] = execution.wallet
+            result.walletSnapshot = execution.snapshot
             if includesHistory {
                 result[.transactionHistory] = execution.history
             }
@@ -1837,6 +1858,17 @@ final class WalletSyncService: ObservableObject {
             for work in request.work { result[work] = .obsolete }
         }
         return result
+    }
+
+    func completedWalletSnapshot(
+        from result: RefreshResult,
+        walletStore: WalletStore,
+        preferences: AppPreferences
+    ) -> WalletSyncPayload? {
+        guard let context = result.context,
+              isCurrent(context, walletStore: walletStore, preferences: preferences),
+              result[.wallet] == .completed || result[.wallet] == .unchanged else { return nil }
+        return result.walletSnapshot
     }
 
     private func refreshWallet(
@@ -1943,7 +1975,9 @@ final class WalletSyncService: ObservableObject {
                 } else {
                     historyOutcome = outcome
                 }
-                let execution = WalletRefreshExecution(wallet: outcome, history: historyOutcome)
+                let completedSnapshot = outcome == .completed || (outcome == .unchanged && self.state == .connected)
+                    ? self.snapshot : nil
+                let execution = WalletRefreshExecution(wallet: outcome, history: historyOutcome, snapshot: completedSnapshot)
                 if (outcome == .completed || outcome == .unchanged), self.state == .connected {
                     run.request.completions.forEach { $0.walletReady() }
                 }
@@ -2378,11 +2412,12 @@ final class WalletSyncService: ObservableObject {
         if transactionHistoryProfilesInFlight[profile.id] == profileGeneration { return .scheduled }
         if !force,
            let lastAttempt = lastTransactionHistoryAttempt[profile.id],
-           Date().timeIntervalSince(lastAttempt) < 30 {
+           Date().timeIntervalSince(lastAttempt.startedAt) < 30 {
             return .unchanged
         }
 
-        lastTransactionHistoryAttempt[profile.id] = Date()
+        let attempt = HistoryAttempt(generation: profileGeneration)
+        lastTransactionHistoryAttempt[profile.id] = attempt
         transactionHistoryProfilesInFlight[profile.id] = profileGeneration
         if profile.requiresInitialHistorySync {
             initialHistoryReadyToRevealProfileID = nil
@@ -2399,9 +2434,14 @@ final class WalletSyncService: ObservableObject {
         }
         transactionHistoryError = nil
         var committedCompleteHistory = false
+        var canceledAttempt = false
         defer {
             let isCurrentProfile = activeProfileID == profile.id
                 && activeProfileGeneration == profileGeneration
+            if (canceledAttempt || Task.isCancelled || !isCurrentProfile),
+               lastTransactionHistoryAttempt[profile.id]?.id == attempt.id {
+                lastTransactionHistoryAttempt.removeValue(forKey: profile.id)
+            }
             if isCurrentProfile {
                 transactionProgressStallTask?.cancel()
                 transactionProgressStallTask = nil
@@ -2470,7 +2510,10 @@ final class WalletSyncService: ObservableObject {
                   activeProfileGeneration == profileGeneration else { return .obsolete }
             guard !Task.isCancelled,
                   !(error is CancellationError),
-                  (error as? URLError)?.code != .cancelled else { return .obsolete }
+                  (error as? URLError)?.code != .cancelled else {
+                canceledAttempt = true
+                return .obsolete
+            }
             transactionHistoryError = error.localizedDescription
             return .failed(error.localizedDescription)
         }
@@ -3092,6 +3135,11 @@ final class WalletSyncService: ObservableObject {
 
     private func cancelRefreshRequests() {
         pendingHistoryReconciliation = nil
+        if let run = historyRefreshRun,
+           transactionHistoryProfilesInFlight[run.profileID] == run.generation,
+           lastTransactionHistoryAttempt[run.profileID]?.generation == run.generation {
+            lastTransactionHistoryAttempt.removeValue(forKey: run.profileID)
+        }
         refreshRun?.request.completions.forEach { $0.cancel() }
         queuedRefresh?.completions.forEach { $0.cancel() }
         refreshRun?.task?.cancel()
