@@ -2672,9 +2672,9 @@ final class WalletSyncService: ObservableObject {
         let start = (confirmationResolutionOffsets[profile.id] ?? 0) % pending.count
         let batch = (0..<min(8, pending.count)).map { pending[(start + $0) % pending.count] }
         confirmationResolutionOffsets[profile.id] = (start + batch.count) % pending.count
-        var resolved: [WalletTransaction] = []
-        var invalidationBaselines: [String: WalletTransaction] = [:]
         for transaction in batch {
+            var resolved: [WalletTransaction] = []
+            var invalidationBaselines: [String: WalletTransaction] = [:]
             guard !Task.isCancelled, walletStore.selectedProfileID == profile.id,
                   activeProfileGeneration == generation else { return }
             do {
@@ -2707,12 +2707,11 @@ final class WalletSyncService: ObservableObject {
                 // Missing or delayed indexer data does not erase known state.
                 // Fair rotation lets later transactions resolve on the next pass.
             }
+            guard isReconciliationCurrent(profile.id, generation: generation, walletStore: walletStore) else { return }
+            // Publish this result before a later lookup can stall the batch.
+            walletStore.mergeResolvedTransactions(resolved, profileID: profile.id,
+                                                 acceptanceInvalidationBaselines: invalidationBaselines)
         }
-        guard !Task.isCancelled, walletStore.selectedProfileID == profile.id,
-              activeProfileGeneration == generation,
-              walletStore.profiles.contains(where: { $0.id == profile.id }), !resolved.isEmpty else { return }
-        walletStore.mergeResolvedTransactions(resolved, profileID: profile.id,
-                                             acceptanceInvalidationBaselines: invalidationBaselines)
     }
 
     func reconcileTransactionIDs(

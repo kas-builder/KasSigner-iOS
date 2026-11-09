@@ -2051,6 +2051,85 @@ private final class RefreshScopeOneProtocol: URLProtocol {
 
 final class RefreshContextSafetyTests: XCTestCase {
     @MainActor
+    func testResolvedConfirmationIsPublishedBeforeLaterLookupFinishesOnBothNetworks() async throws {
+        for network in KaspaNetwork.allCases {
+            let fixture = RefreshScopeOneFixture(), gate = RefreshScopeOneGate()
+            RefreshScopeOneProtocol.install(gate)
+            defer { RefreshScopeOneProtocol.install(nil); fixture.cleanup() }
+            fixture.preferences.network = network
+            fixture.wallet.activateNetwork(network)
+            let address = network.addressPrefix + "qrefreshfixture"
+            let profile = WalletProfile(name: "Sender", kpub: "refresh-incremental-confirmations", network: network.rawValue,
+                receiveAddresses: [address])
+            XCTAssertTrue(fixture.wallet.add(profile))
+            let firstID = String(repeating: "a", count: 64), secondID = String(repeating: "b", count: 64)
+            for id in [firstID, secondID] {
+                XCTAssertTrue(fixture.wallet.recordBroadcastedTransaction(profileID: profile.id, transactionID: id,
+                    destination: network.addressPrefix + "external", amountSompi: 10, feeSompi: 1, committedChangeIndices: []))
+            }
+            let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true }, historyClient: client())
+            service.preload(profile: profile)
+            defer { service.reset() }
+            func response(_ id: String, score: Int) -> [String: Any] {
+                ["transaction_id": id, "block_time": 1_700_000_000_000,
+                 "is_accepted": true, "accepting_block_blue_score": score,
+                 "inputs": [["previous_outpoint_address": address, "previous_outpoint_amount": 11]],
+                 "outputs": [["amount": 10, "script_public_key_address": network.addressPrefix + "external"]]]
+            }
+            let resolver = Task { await service.reconcilePendingTransactions(profile: profile, walletStore: fixture.wallet) }
+            try await waitForRequests(1, gate: gate)
+            XCTAssertEqual(gate.request(at: 0).url?.lastPathComponent, firstID)
+            try gate.respond(0, json: response(firstID, score: 100))
+            try await waitForRequests(2, gate: gate)
+            XCTAssertEqual(gate.request(at: 1).url?.lastPathComponent, secondID)
+            let firstWhileSecondIsHeld = fixture.wallet.transactions.first { $0.transactionID == firstID }
+            let secondWhileHeld = fixture.wallet.transactions.first { $0.transactionID == secondID }
+            try gate.respond(1, json: response(secondID, score: 101))
+            await resolver.value
+            XCTAssertEqual(firstWhileSecondIsHeld?.acceptingBlockBlueScore, 100,
+                "The first result must be visible while the later lookup is still stalled")
+            XCTAssertEqual(firstWhileSecondIsHeld?.confirmationPresentation(currentBlueScore: 105), .count(5))
+            XCTAssertNil(secondWhileHeld?.acceptingBlockBlueScore)
+            XCTAssertEqual(fixture.wallet.transactions.first { $0.transactionID == secondID }?.acceptingBlockBlueScore, 101)
+        }
+    }
+
+    @MainActor
+    func testExistingPendingLookupDoesNotBlockOtherRefreshCallers() async throws {
+        let fixture = RefreshScopeOneFixture(), gate = RefreshScopeOneGate()
+        RefreshScopeOneProtocol.install(gate)
+        defer { RefreshScopeOneProtocol.install(nil); fixture.cleanup() }
+        let address = "kaspa:qrefreshfixture"
+        let profile = WalletProfile(name: "Sender", kpub: "refresh-slow-pending", receiveAddresses: [address])
+        XCTAssertTrue(fixture.wallet.add(profile))
+        let id = String(repeating: "a", count: 64)
+        XCTAssertTrue(fixture.wallet.recordBroadcastedTransaction(profileID: profile.id, transactionID: id,
+            destination: "kaspa:external", amountSompi: 10, feeSompi: 1, committedChangeIndices: []))
+        let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true }, historyClient: client())
+        service.preload(profile: profile)
+        defer { service.reset() }
+        let poll = Task { await service.reconcilePendingTransactions(profile: profile, walletStore: fixture.wallet) }
+        try await waitForRequests(1, gate: gate)
+        var refreshContinued = false
+        let refresh = Task {
+            await service.reconcilePendingTransactions(profile: profile, walletStore: fixture.wallet)
+            refreshContinued = true
+        }
+        for _ in 0..<20 {
+            if refreshContinued { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let continuedBeforeResponse = refreshContinued
+        try gate.respond(0, json: ["transaction_id": id, "block_time": 1_700_000_000_000,
+            "is_accepted": true, "accepting_block_blue_score": 100,
+            "inputs": [["previous_outpoint_address": address, "previous_outpoint_amount": 11]],
+            "outputs": [["amount": 10, "script_public_key_address": "kaspa:external"]]])
+        await poll.value; await refresh.value
+        XCTAssertTrue(continuedBeforeResponse,
+            "A stalled confirmation poll must not hold up the refresh caller's outgoing and history work")
+        XCTAssertEqual(gate.count, 1)
+    }
+    @MainActor
     private func waitForRequests(_ count: Int, gate: RefreshScopeOneGate) async throws {
         for _ in 0..<200 {
             if gate.count >= count { return }
