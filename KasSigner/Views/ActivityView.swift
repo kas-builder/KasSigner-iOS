@@ -1534,20 +1534,7 @@ private struct TransactionFlowGraphView: View {
     }
 
     private func formatKas(_ sompi: UInt64) -> String {
-        let whole = sompi / 100_000_000
-        let fractional = sompi % 100_000_000
-        let wholeDigits = String(whole)
-        var groupedWhole = ""
-        for (index, digit) in wholeDigits.enumerated() {
-            if index > 0 && (wholeDigits.count - index) % 3 == 0 {
-                groupedWhole.append(",")
-            }
-            groupedWhole.append(digit)
-        }
-        guard fractional != 0 else { return "\(groupedWhole) \(preferences.network.currencySymbol)" }
-        let fractionalText = String(format: "%08llu", fractional)
-            .replacingOccurrences(of: "0+$", with: "", options: .regularExpression)
-        return "\(groupedWhole).\(fractionalText) \(preferences.network.currencySymbol)"
+        KasAmountFormat.transaction(sompi) + " " + preferences.network.currencySymbol
     }
 
     private var hasExpandableRows: Bool {

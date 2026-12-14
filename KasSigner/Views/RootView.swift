@@ -394,6 +394,17 @@ struct RootView: View {
             Text(syncService.discoveryNotice ?? "")
         }
         .alert(
+            "Account Storage",
+            isPresented: Binding(
+                get: { walletStore.walletStorageAlert != nil },
+                set: { if !$0 { walletStore.walletStorageAlert = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) { walletStore.walletStorageAlert = nil }
+        } message: {
+            Text(walletStore.walletStorageAlert ?? "")
+        }
+        .alert(
             "Label and UTXO badge storage",
             isPresented: Binding(
                 get: { coinControlStore.persistenceAlert != nil },
@@ -454,7 +465,7 @@ struct RootView: View {
         presentedTabs
         .onAppear {
             preferences.migrateExistingWallets(walletStore.profiles)
-            if !walletStore.prepareTestnetHistoryUpgrade() {
+            if walletStore.walletStorageAlert == nil, !walletStore.prepareTestnetHistoryUpgrade() {
                 preferences.persistenceAlert = "Testnet history setup could not be saved. Check device storage and reopen the app."
             }
             walletStore.activateNetwork(preferences.network)
@@ -512,7 +523,7 @@ struct RootView: View {
             await refreshAfterLaunchOrActivation()
         }
         .task(id: "testnet-balance-\(launchRefreshTaskID)") {
-            await periodicallyRefreshTestnetBalance()
+            await periodicallyRefreshVaultBalances()
         }
         .task(id: "confirmations-\(launchRefreshTaskID)") {
             await periodicallyResolveConfirmations()
@@ -766,6 +777,11 @@ struct RootView: View {
         try? await Task.sleep(for: .milliseconds(0))
         guard !Task.isCancelled else { return }
 
+        // Start vault checks alongside wallet synchronization. List/detail callers
+        // join the existing account/per-vault coordinator rather than racing it.
+        async let vaultRefresh: Void = protectedVaultStore.refreshProgrammableUTXOs(
+            profile: profile, engine: engine, preferences: preferences
+        )
         let previousUTXOs = syncService.snapshot?.utxos ?? []
         let previousOutpoints = Set(previousUTXOs.map(\.id))
         await syncService.refresh(
@@ -860,11 +876,7 @@ struct RootView: View {
             walletStore: walletStore
         )
         walletStore.reloadCachedTransactions(profileID: profile.id)
-        await protectedVaultStore.refreshAllOnChain(
-            profileID: profile.id,
-            engine: engine,
-            preferences: preferences
-        )
+        await vaultRefresh
         await refreshConfirmationScoreIfNeeded(force: true)
 
         if let snapshot = syncService.snapshot,
@@ -894,13 +906,14 @@ struct RootView: View {
         await syncService.refreshVirtualBlueScore(force: force)
     }
 
-    private func periodicallyRefreshTestnetBalance() async {
+    private func periodicallyRefreshVaultBalances() async {
         while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(30))
             guard !Task.isCancelled else { return }
             guard scenePhase == .active,
                   let profile = walletStore.selectedProfile,
-                  profile.network == KaspaNetwork.testnet10.rawValue,
+                  profile.network == preferences.network.rawValue,
+                  (preferences.network == .testnet10 || !protectedVaultStore.watchedAddresses(for: profile.id).isEmpty),
                   syncService.isNetworkAvailable else { continue }
             if let syncedAt = syncService.snapshot?.syncedAt,
                Date().timeIntervalSince1970 - syncedAt < 30 {
@@ -1470,7 +1483,7 @@ struct UTXOsView: View {
             VStack(alignment: .leading, spacing: 9) {
                     HStack(alignment: .top, spacing: 12) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(formatKas(utxo.amountKas))
+                            Text(formatKas(utxo.amount))
                                 .font(.body.weight(.regular).monospacedDigit())
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.7)
@@ -1727,8 +1740,8 @@ struct UTXOsView: View {
         }
     }
 
-    private func formatKas(_ amount: Double) -> String {
-        amount.formatted(.number.precision(.fractionLength(0...8)))
+    private func formatKas(_ amount: UInt64) -> String {
+        KasAmountFormat.transaction(amount)
             + "\u{00A0}" + preferences.network.currencySymbol
     }
 

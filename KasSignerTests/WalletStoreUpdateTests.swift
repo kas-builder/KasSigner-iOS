@@ -43,7 +43,6 @@ final class WalletStoreUpdateTests: XCTestCase {
     func testUpdateRestoresInMemoryProfileWhenProtectedSaveFails() throws {
         let invalidDirectory = FileManager.default.temporaryDirectory
             .appending(path: "WalletUpdateFailure-\(UUID().uuidString)")
-        try Data("not a directory".utf8).write(to: invalidDirectory)
 
         let suiteName = "WalletUpdateFailure.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -65,6 +64,12 @@ final class WalletStoreUpdateTests: XCTestCase {
             protectedStorage: ProtectedWalletStorage(directoryURL: invalidDirectory),
             defaults: defaults
         )
+        XCTAssertEqual(store.profiles.first, original)
+        // Load valid state first; then make the next write fail. An unreadable
+        // state at launch must no longer fall back to a legacy profile.
+        try FileManager.default.moveItem(at: invalidDirectory,
+            to: invalidDirectory.appendingPathExtension("preserved"))
+        try Data("not a directory".utf8).write(to: invalidDirectory)
         var updated = original
         updated.earliestFreshReceiveIndex = 3
 

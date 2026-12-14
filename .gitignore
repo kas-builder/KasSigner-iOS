@@ -55,3 +55,8 @@ playground.xcworkspace
 
 # Logs
 *.log
+
+# Local validation/release artifacts and an existing local Web backup
+/tmp/
+/output/
+/KasSigner/Resources/Web/bridge 2.html

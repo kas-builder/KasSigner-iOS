@@ -49,8 +49,160 @@ mod stealth;
 mod stealth_api;
 mod testnet_hot_wallet;
 mod vault_api;
+mod vault_policy;
+mod vault_discovery;
+mod vault_history_body;
+mod vault_signing;
+mod network_signing;
 mod zk_api;
 mod zkproof;
+
+/// Authenticate a Testnet discovery hint; live-node UTXO matching is caller-owned.
+#[wasm_bindgen]
+pub fn verify_external_vault_pending(root: &str, parent: &str, spend: &str, expected_id: &str) -> Result<String, JsValue> {
+    let candidate = vault_discovery::verify(root, parent, spend, expected_id).map_err(|e| JsValue::from_str(&e))?;
+    serde_json::to_string(&candidate).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Explicit network encoding for authenticated pending transitions.
+#[wasm_bindgen]
+pub fn inspect_external_vault_pending_for_network(root: &str, parent: &str, spend: &str, expected_id: &str, network: &str) -> Result<String, JsValue> {
+    let candidate = vault_discovery::inspect_network(root, parent, spend, expected_id, network).map_err(|e| JsValue::from_str(&e))?;
+    serde_json::to_string(&candidate).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Historical body/ancestry proof only. This does not establish acceptance or
+/// live funds; the app must verify a terminal spend before saving a closed record.
+#[wasm_bindgen]
+pub fn inspect_external_vault_pending(root: &str, parent: &str, spend: &str, expected_id: &str) -> Result<String, JsValue> {
+    let candidate = vault_discovery::inspect(root, parent, spend, expected_id).map_err(|e| JsValue::from_str(&e))?;
+    serde_json::to_string(&candidate).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[doc(hidden)]
+#[cfg(feature = "protected-vault-verification")]
+pub fn discovery_transaction_id_native(tx: &str) -> Result<String, String> {
+    let value = serde_json::from_str(tx).map_err(|e| e.to_string())?;
+    vault_discovery::transaction_id(&value).map(hex::encode)
+}
+
+/// Read-only final discovery gate. No candidate reaches verified status without
+/// the configured node's exact live tagged UTXO. Does not modify wallet records.
+#[wasm_bindgen]
+pub async fn verify_external_vault_pending_on_node(root: &str, parent: &str, spend: &str, expected_id: &str, ws_url: &str) -> Result<String, JsValue> {
+    verify_external_vault_pending_on_node_for_network(root,parent,spend,expected_id,ws_url,"testnet-10").await
+}
+
+#[wasm_bindgen]
+pub async fn verify_external_vault_pending_on_node_for_network(root: &str, parent: &str, spend: &str, expected_id: &str, ws_url: &str, network: &str) -> Result<String, JsValue> {
+    let Some(candidate) = vault_discovery::inspect_network(root, parent, spend, expected_id, network).map_err(|e| JsValue::from_str(&e))? else {
+        return Ok("null".into());
+    };
+    let utxos = rpc::fetch_utxos_for_address(ws_url, &candidate.pending_address).await.map_err(|e| JsValue::from_str(&e))?;
+    if !utxos.iter().any(|u| u.tx_id.eq_ignore_ascii_case(&candidate.transaction_id) && u.index == 0) {
+        return Ok("null".into()); // Configured node confirms this exact output is no longer unspent.
+    }
+    let verified = vault_discovery::match_live(candidate, &utxos).map_err(|e| JsValue::from_str(&e))?;
+    serde_json::to_string(&verified).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[wasm_bindgen]
+pub async fn verify_external_pending_terminal_on_node(root: &str, destination: &str, pending_address: &str,
+    parent: &str, spend: &str, expected_id: &str, source: &str, block_hash: &str, ws_url: &str) -> Result<String, JsValue> {
+    let candidate = vault_discovery::pending_terminal(root, destination, parent, spend, expected_id, source)
+        .map_err(|e| JsValue::from_str(&e))?;
+    confirm_external_terminal(candidate, pending_address, block_hash, ws_url).await
+}
+
+#[wasm_bindgen]
+pub async fn external_transaction_is_accepted(id: &str, block: &str, ws_url: &str) -> Result<bool, JsValue> {
+    let parse = |s: &str| -> Result<[u8;32], JsValue> {
+        hex::decode(s).map_err(|_| JsValue::from_str("Invalid acceptance hash"))?.try_into()
+            .map_err(|_| JsValue::from_str("Invalid acceptance hash length"))
+    };
+    rpc::transaction_is_accepted(ws_url, parse(block)?, parse(id)?).await.map_err(|e| JsValue::from_str(&e))
+}
+
+/// Authenticate a historical receipt body without asserting current acceptance.
+#[wasm_bindgen]
+pub fn inspect_external_root_terminal(root: &str, parent: &str, spend: &str,
+    expected_id: &str, source: &str) -> Result<String, JsValue> {
+    let candidate = vault_discovery::root_terminal(root, parent, spend, expected_id, source)
+        .map_err(|e| JsValue::from_str(&e))?;
+    serde_json::to_string(&candidate).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[wasm_bindgen]
+pub async fn verify_external_root_terminal_on_node(root: &str, root_address: &str, parent: &str, spend: &str,
+    expected_id: &str, source: &str, block_hash: &str, ws_url: &str) -> Result<String, JsValue> {
+    let candidate = vault_discovery::root_terminal(root, parent, spend, expected_id, source)
+        .map_err(|e| JsValue::from_str(&e))?;
+    confirm_external_terminal(candidate, root_address, block_hash, ws_url).await
+}
+
+#[wasm_bindgen]
+pub async fn verify_external_time_locked_terminal_on_node(root: &str, address: &str, parent: &str, spend: &str,
+    expected_id: &str, funding_id: &str, index: &str, amount: &str, covenant_id: &str, block_hash: &str, ws_url: &str) -> Result<String, JsValue> {
+    let index = if index.is_empty() { None } else { Some(index.parse::<u32>().map_err(|_| JsValue::from_str("Invalid funding index"))?) };
+    let amount = amount.parse::<u64>().map_err(|_| JsValue::from_str("Invalid funding amount"))?;
+    let candidate = vault_discovery::time_locked_terminal(root,parent,spend,expected_id,funding_id,index,amount,covenant_id)
+        .map_err(|e| JsValue::from_str(&e))?;
+    confirm_external_terminal(candidate,address,block_hash,ws_url).await
+}
+
+async fn confirm_external_terminal(candidate: vault_discovery::TerminalCandidate, address: &str,
+    block_hash: &str, ws_url: &str) -> Result<String, JsValue> {
+    let parse_hash = |s: &str| -> Result<[u8;32], JsValue> {
+        hex::decode(s).map_err(|_| JsValue::from_str("Invalid acceptance hash"))?.try_into()
+            .map_err(|_| JsValue::from_str("Invalid acceptance hash length"))
+    };
+    if !rpc::transaction_is_accepted(ws_url, parse_hash(block_hash)?, parse_hash(&candidate.transaction_id)?).await.map_err(|e| JsValue::from_str(&e))? {
+        return Ok("null".into());
+    }
+    let live = rpc::fetch_utxos_for_address(ws_url, address).await.map_err(|e| JsValue::from_str(&e))?;
+    if live.iter().any(|u| format!("{}:{}", u.tx_id, u.index).eq_ignore_ascii_case(&candidate.source_outpoint)) {
+        return Err(JsValue::from_str("Terminal source remains unspent on the configured node"));
+    }
+    serde_json::to_string(&candidate).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[doc(hidden)]
+#[cfg(feature = "protected-vault-verification")]
+pub fn match_external_pending_native(root: &str, parent: &str, spend: &str, id: &str, utxos: &str) -> Result<String, String> {
+    let candidate = vault_discovery::verify(root, parent, spend, id)?;
+    let utxos: Vec<rpc::UtxoEntry> = serde_json::from_str(utxos).map_err(|e| e.to_string())?;
+    let verified = vault_discovery::match_live(candidate, &utxos)?;
+    serde_json::to_string(&verified).map_err(|e| e.to_string())
+}
+
+/// Public-only path resolution for a vault owner or recovery account.
+#[wasm_bindgen]
+pub fn derive_vault_signing_public_key(kpub: &str, chain: u32, index: u32) -> Result<String, JsValue> {
+    if chain > 1 || index >= 0x8000_0000 { return Err(JsValue::from_str("Invalid vault derivation path")); }
+    let key = bip32::ExtPubKey::from_kpub(kpub)
+        .and_then(|account| account.derive_child(chain))
+        .and_then(|chain| chain.derive_child(index)).map_err(|e| JsValue::from_str(&e))?;
+    Ok(hex::encode(key.x_only_bytes()))
+}
+
+/// Bind one generated vault spend to an exact owner/recovery derivation path.
+/// Relay uses KSPT v5; earlier firmware rejects that version.
+#[wasm_bindgen]
+pub fn pskt_prepare_vault_signing(wire: &str, chain: u32, index: u32, network: &str, kpub: &str) -> Result<String, JsValue> {
+    vault_signing::prepare(wire, chain, index, network, kpub).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Exact vault witness sizing, mass limits, and fee quote. Does not verify
+/// signatures, execute scripts, or establish contextual maturity.
+#[wasm_bindgen]
+pub fn vault_transaction_policy(wire_hex: &str, rate: f64, require_relay_fee: bool) -> Result<String, JsValue> {
+    let policy = if require_relay_fee {
+        vault_policy::validate(wire_hex)
+    } else {
+        vault_policy::quote(wire_hex, rate)
+    }.map_err(|e| JsValue::from_str(&e))?;
+    serde_json::to_string(&policy).map_err(|e| JsValue::from_str(&e.to_string()))
+}
 
 #[wasm_bindgen]
 pub fn generate_testnet10_wallet() -> Result<String, JsValue> {
@@ -91,9 +243,11 @@ pub fn sign_testnet10_time_locked_claim_pskb(
 
 #[cfg(feature = "protected-vault-verification")]
 pub use kspt::{
-    build_protected_vault_pending_script, build_protected_vault_pending_script_with_recovery,
-    build_protected_vault_script, build_protected_vault_script_with_destinations,
+    build_protected_vault_pending_script, build_protected_vault_pending_script_v3,
+    build_protected_vault_pending_script_with_recovery, build_protected_vault_script,
+    build_protected_vault_script_v3, build_protected_vault_script_with_destinations,
     build_protected_vault_script_with_recovery, build_time_locked_destination_script,
+    build_time_locked_destination_script_v2,
 };
 
 #[cfg(feature = "protected-vault-verification")]
@@ -146,6 +300,56 @@ fn require_testnet10_vault_address(address: &str) -> Result<(), &'static str> {
         Ok(())
     } else {
         Err("Protected Vault addresses must be on Testnet 10")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vault_network(network: &str) -> Result<&'static str, &'static str> {
+    match network { "mainnet" => Ok("kaspa"), "testnet-10" => Ok("kaspatest"), _ => Err("Unsupported vault network") }
+}
+fn vault_address_network(address: &str) -> Result<&'static str, &'static str> {
+    address::decode_address(address).map_err(|_| "Invalid vault address")?;
+    if address.starts_with("kaspa:") { Ok("mainnet") }
+    else if address.starts_with("kaspatest:") { Ok("testnet-10") }
+    else { Err("Unsupported vault address network") }
+}
+fn versioned_fee(version: u8, time_lock: bool) -> Result<u64, String> {
+    match (time_lock, version) {
+        (true, 1 | 2) | (false, 2 | 3) => Ok(kspt::PROTECTED_VAULT_V1_MAX_FEE_SOMPI),
+        (true, 3) | (false, 4) => Ok(1_000_000_000),
+        _ => Err("Unsupported covenant version".into()),
+    }
+}
+
+fn build_versioned_protected_script(
+    version: u8, owner: &[u8; 32], approved: &[Vec<u8>], recovery: &[u8],
+    delay: u64, max_fee: u64, emergency: bool,
+) -> Result<Vec<u8>, String> {
+    match version {
+        2 => kspt::build_protected_vault_script_with_recovery(owner, approved, recovery, delay, max_fee, emergency),
+        3 | 4 if emergency => kspt::build_protected_vault_script_v3(owner, approved, recovery, delay, max_fee),
+        3 | 4 => Err("Protected Vault always includes immediate recovery".into()),
+        _ => Err("Unsupported Protected Vault contract version".into()),
+    }
+}
+
+fn build_versioned_pending_script(
+    version: u8, owner: &[u8; 32], destination: &[u8], recovery: &[u8], delay: u64, max_fee: u64,
+) -> Result<Vec<u8>, String> {
+    match version {
+        2 => kspt::build_protected_vault_pending_script_with_recovery(owner, destination, recovery, delay, max_fee),
+        3 | 4 => kspt::build_protected_vault_pending_script_v3(owner, destination, recovery, delay, max_fee),
+        _ => Err("Unsupported Protected Vault contract version".into()),
+    }
+}
+
+fn build_versioned_time_script(
+    version: u8, owner: &[u8; 32], destination: &[u8], locktime: u64, max_fee: u64, nonce: &[u8; 8],
+) -> Result<Vec<u8>, String> {
+    match version {
+        1 => kspt::build_time_locked_destination_script(owner, destination, locktime, max_fee, nonce),
+        2 | 3 => kspt::build_time_locked_destination_script_v2(owner, destination, locktime, max_fee, nonce),
+        _ => Err("Unsupported time-lock contract version".into()),
     }
 }
 
@@ -502,9 +706,15 @@ pub async fn create_send_pskb_selected(
 /// Create unsigned PSKB with explicit UTXO data (no re-fetch, no stale indices).
 /// utxos_json: JSON array of {tx_id, index, amount, script_public_key, block_daa_score} objects.
 fn parse_explicit_utxos(utxos_json: &str) -> Result<Vec<rpc::UtxoEntry>, JsValue> {
-    Ok(serde_json::from_str::<Vec<serde_json::Value>>(utxos_json)
-        .map_err(|e| JsValue::from_str(&format!("Bad UTXOs JSON: {}", e)))?
-        .iter()
+    let entries = serde_json::from_str::<Vec<serde_json::Value>>(utxos_json)
+        .map_err(|e| JsValue::from_str(&format!("Bad UTXOs JSON: {}", e)))?;
+    for entry in &entries {
+        if let Some(id) = entry.get("covenant_id").filter(|v| !v.is_null()) {
+            let id = id.as_str().ok_or_else(|| JsValue::from_str("Invalid input covenant ID"))?;
+            hex_to_32(id, "input covenant ID")?;
+        }
+    }
+    Ok(entries.iter()
         .map(|v| {
             let spk_bytes = if let Some(arr) = v["script_public_key"].as_array() {
                 arr.iter()
@@ -521,7 +731,7 @@ fn parse_explicit_utxos(utxos_json: &str) -> Result<Vec<rpc::UtxoEntry>, JsValue
                 amount: v["amount"].as_u64().unwrap_or(0),
                 script_public_key: spk_bytes,
                 block_daa_score: v["block_daa_score"].as_u64().unwrap_or(0),
-                covenant_id: None,
+                covenant_id: v["covenant_id"].as_str().map(|s| s.to_ascii_lowercase()),
                 derivation_chain: v["derivation_chain"].as_str().map(str::to_owned),
                 derivation_index: v["derivation_index"].as_u64().map(|index| index as u32),
             }
@@ -603,15 +813,87 @@ pub async fn create_protected_vault_funding_pskb_with_utxos(
     fee_sompi: u64,
     utxos_json: &str,
 ) -> Result<String, JsValue> {
+    create_vault_funding_pskb(wallet_json, vault_address, amount_sompi, fee_sompi, utxos_json, true).await
+}
+
+/// Fund only a descriptor independently reconstructed from this wallet's public
+/// account key. A version label alone must never bypass legacy balance checks.
+#[wasm_bindgen]
+pub async fn create_versioned_vault_funding_pskb_with_utxos(
+    wallet_json: &str,
+    descriptor_json: &str,
+    amount_sompi: u64,
+    fee_sompi: u64,
+    utxos_json: &str,
+) -> Result<String, JsValue> {
+    let wallet: bip32::WalletData = serde_json::from_str(wallet_json)
+        .map_err(|_| JsValue::from_str("Invalid funding wallet"))?;
+    let descriptor: serde_json::Value = serde_json::from_str(descriptor_json)
+        .map_err(|_| JsValue::from_str("Invalid vault descriptor"))?;
+    let text = |key: &str| descriptor[key].as_str()
+        .ok_or_else(|| JsValue::from_str(&format!("Descriptor is missing {key}")));
+    let number = |key: &str| descriptor[key].as_u64()
+        .ok_or_else(|| JsValue::from_str(&format!("Descriptor is missing {key}")));
+    let version = u8::try_from(number("script_version")?)
+        .map_err(|_| JsValue::from_str("Invalid contract version"))?;
+    let index = u32::try_from(number("owner_derivation_index")?)
+        .map_err(|_| JsValue::from_str("Invalid owner derivation index"))?;
+    let kind = text("contract_type")?;
+    let (reconstructed, legacy) = match kind {
+        "timeLock" => (derive_time_locked_destination_versioned(
+            &wallet.kpub, index, text("destination_address")?, number("locktime_daa")?,
+            text("network")?, text("nonce_hex")?, version,
+        )?, version == 1),
+        "protectedVault" => {
+            let emergency = match text("recovery_path")? {
+                "emergencyAnytime" => true,
+                "cancelPendingWithdrawal" => false,
+                _ => return Err(JsValue::from_str("Invalid recovery policy")),
+            };
+            let approved: Vec<String> = serde_json::from_value(descriptor["approved_addresses"].clone())
+                .map_err(|_| JsValue::from_str("Invalid approved destinations"))?;
+            (derive_protected_vault_versioned(
+                &wallet.kpub, index, &serde_json::to_string(&approved).unwrap(),
+                text("recovery_address")?, number("delay_daa")?, emergency,
+                text("network")?, version,
+            )?, version == 2)
+        }
+        _ => return Err(JsValue::from_str("Unsupported vault contract type")),
+    };
+    let expected: serde_json::Value = serde_json::from_str(&reconstructed)
+        .map_err(|_| JsValue::from_str("Invalid reconstructed descriptor"))?;
+    if descriptor != expected {
+        return Err(JsValue::from_str("Vault descriptor does not match its wallet and rules"));
+    }
+    create_vault_funding_pskb(wallet_json, text("vault_address")?, amount_sompi,
+        fee_sompi, utxos_json, legacy).await
+}
+
+async fn create_vault_funding_pskb(
+    wallet_json: &str,
+    vault_address: &str,
+    amount_sompi: u64,
+    fee_sompi: u64,
+    utxos_json: &str,
+    legacy: bool,
+) -> Result<String, JsValue> {
+    // This export funds the existing Testnet contract versions, including
+    // time-lock V1. Do not create outputs those scripts can never spend.
+    if legacy {
+        kspt::validate_legacy_vault_balance(amount_sompi).map_err(|e| JsValue::from_str(&e))?;
+    }
+    if amount_sompi == 0 || fee_sompi == 0 {
+        return Err(JsValue::from_str("Deposit and funding fee must be positive"));
+    }
     let wallet: bip32::WalletData = serde_json::from_str(wallet_json)
         .map_err(|e| JsValue::from_str(&format!("Bad wallet: {}", e)))?;
-    require_testnet10_vault_address(vault_address).map_err(JsValue::from_str)?;
+    let funding_network = vault_address_network(vault_address).map_err(JsValue::from_str)?;
     for address in wallet
         .receive_addresses
         .iter()
         .chain(wallet.change_addresses.iter())
     {
-        require_testnet10_vault_address(address).map_err(JsValue::from_str)?;
+        if vault_address_network(address).map_err(JsValue::from_str)? != funding_network { return Err(JsValue::from_str("Funding wallet network mismatch")); }
     }
     let selected: Vec<rpc::UtxoEntry> = serde_json::from_str::<Vec<serde_json::Value>>(utxos_json)
         .map_err(|e| JsValue::from_str(&format!("Bad UTXOs JSON: {}", e)))?
@@ -634,7 +916,7 @@ pub async fn create_protected_vault_funding_pskb_with_utxos(
                 amount: v["amount"].as_u64().unwrap_or_default(),
                 script_public_key,
                 block_daa_score: v["block_daa_score"].as_u64().unwrap_or_default(),
-                covenant_id: None,
+                covenant_id: v["covenant_id"].as_str().map(str::to_string),
                 derivation_chain: v["derivation_chain"].as_str().map(str::to_string),
                 derivation_index: v["derivation_index"].as_u64().map(|n| n as u32),
             }
@@ -705,16 +987,25 @@ pub async fn create_protected_vault_funding_pskb_with_utxos(
         });
     }
 
-    kspt::serialize_pskb_with_covenants(
+    let wire = kspt::serialize_pskb_with_covenants(
         &selected,
         &outputs,
-        if wallet.kpub.starts_with("ktub") {
-            Some(&wallet)
-        } else {
-            None
-        },
+        Some(&wallet),
     )
-    .map_err(|e| JsValue::from_str(&e))
+    .map_err(|e| JsValue::from_str(&e))?;
+    let mut object = vault_policy::decode(&wire).map_err(|e| JsValue::from_str(&e))?;
+    object["global"]["proprietaries"]["vaultFunding"] = serde_json::json!(true);
+    object["global"]["proprietaries"]["fundingNetwork"] = serde_json::json!(if funding_network == "mainnet" { 0u8 } else { 1u8 });
+    for (index, input) in selected.iter().enumerate() {
+        if let Some(id) = &input.covenant_id {
+            let _ = hex_to_32(id, "funding covenant id")?;
+            object["inputs"][index]["utxoEntry"]["covenantId"] = serde_json::json!(id);
+        }
+    }
+    let json = serde_json::to_vec(&vec![object]).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let mut bytes = b"PSKB".to_vec();
+    bytes.extend_from_slice(hex::encode(json).as_bytes());
+    Ok(hex::encode(bytes))
 }
 
 /// Build the one-input/one-output approved-destination spend for a funded
@@ -810,6 +1101,24 @@ pub fn create_protected_vault_v2_spend_pskb(
     path: &str,
     fee_sompi: u64,
 ) -> Result<String, JsValue> {
+    create_protected_vault_versioned_spend_pskb(utxo_json, owner_pubkey_hex, approved_addresses_json, recovery_address, destination_address, delay_daa, emergency_anytime, path, fee_sompi, 2)
+}
+
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn create_protected_vault_versioned_spend_pskb(
+    utxo_json: &str,
+    owner_pubkey_hex: &str,
+    approved_addresses_json: &str,
+    recovery_address: &str,
+    destination_address: &str,
+    delay_daa: u64,
+    emergency_anytime: bool,
+    path: &str,
+    fee_sompi: u64,
+    script_version: u8,
+) -> Result<String, JsValue> {
+    let max_fee = versioned_fee(script_version, false).map_err(|e| JsValue::from_str(&e))?;
     let utxo: rpc::UtxoEntry = serde_json::from_str(utxo_json)
         .map_err(|e| JsValue::from_str(&format!("Bad vault UTXO: {e}")))?;
     let covenant_id = hex_to_32(
@@ -819,7 +1128,7 @@ pub fn create_protected_vault_v2_spend_pskb(
         "covenant id",
     )?;
     if fee_sompi == 0
-        || fee_sompi > kspt::PROTECTED_VAULT_V1_MAX_FEE_SOMPI
+        || fee_sompi > max_fee
         || utxo.amount <= fee_sompi
     {
         return Err(JsValue::from_str(
@@ -830,10 +1139,11 @@ pub fn create_protected_vault_v2_spend_pskb(
         .map_err(|e| JsValue::from_str(&format!("Bad owner key: {e}")))?
         .try_into()
         .map_err(|_| JsValue::from_str("Owner key must be 32 bytes"))?;
+    let spend_network = vault_address_network(destination_address).map_err(JsValue::from_str)?;
     let decode_p2pk = |address: &str| -> Result<Vec<u8>, JsValue> {
-        if !address.starts_with("kaspatest:") {
+        if vault_address_network(address).map_err(JsValue::from_str)? != spend_network {
             return Err(JsValue::from_str(
-                "Vault V2 spending is limited to Testnet 10",
+                "Vault destinations must match the selected network",
             ));
         }
         let script =
@@ -855,12 +1165,13 @@ pub fn create_protected_vault_v2_spend_pskb(
         .collect::<Result<Vec<_>, _>>()?;
     let recovery_spk = decode_p2pk(recovery_address)?;
     let destination_spk = decode_p2pk(destination_address)?;
-    let redeem = kspt::build_protected_vault_script_with_recovery(
+    let redeem = build_versioned_protected_script(
+        script_version,
         &owner,
         &approved_spks,
         &recovery_spk,
         delay_daa,
-        kspt::PROTECTED_VAULT_V1_MAX_FEE_SOMPI,
+        max_fee,
         emergency_anytime,
     )
     .map_err(|e| JsValue::from_str(&e))?;
@@ -872,12 +1183,17 @@ pub fn create_protected_vault_v2_spend_pskb(
     let output_spk = match path {
         "approved" if approved_spks.contains(&destination_spk) => destination_spk,
         "beginDelay" => {
-            let pending = kspt::build_protected_vault_pending_script_with_recovery(
+            if script_version == 2 {
+                kspt::validate_legacy_pending_balance(utxo.amount, fee_sompi)
+                    .map_err(|e| JsValue::from_str(&e))?;
+            }
+            let pending = build_versioned_pending_script(
+                script_version,
                 &owner,
                 &destination_spk,
                 &recovery_spk,
                 delay_daa,
-                kspt::PROTECTED_VAULT_V1_MAX_FEE_SOMPI,
+                max_fee,
             )
             .map_err(|e| JsValue::from_str(&e))?;
             kspt::protected_vault_p2sh_spk(&pending)
@@ -923,6 +1239,22 @@ pub fn create_protected_vault_v2_pending_spend_pskb(
     path: &str,
     fee_sompi: u64,
 ) -> Result<String, JsValue> {
+    create_protected_vault_versioned_pending_spend_pskb(utxo_json, owner_pubkey_hex, recovery_address, committed_destination_address, delay_daa, path, fee_sompi, 2)
+}
+
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn create_protected_vault_versioned_pending_spend_pskb(
+    utxo_json: &str,
+    owner_pubkey_hex: &str,
+    recovery_address: &str,
+    committed_destination_address: &str,
+    delay_daa: u64,
+    path: &str,
+    fee_sompi: u64,
+    script_version: u8,
+) -> Result<String, JsValue> {
+    let max_fee = versioned_fee(script_version, false).map_err(|e| JsValue::from_str(&e))?;
     let utxo: rpc::UtxoEntry = serde_json::from_str(utxo_json)
         .map_err(|e| JsValue::from_str(&format!("Bad pending UTXO: {e}")))?;
     let covenant_id = hex_to_32(
@@ -932,7 +1264,7 @@ pub fn create_protected_vault_v2_pending_spend_pskb(
         "covenant id",
     )?;
     if fee_sompi == 0
-        || fee_sompi > kspt::PROTECTED_VAULT_V1_MAX_FEE_SOMPI
+        || fee_sompi > max_fee
         || utxo.amount <= fee_sompi
     {
         return Err(JsValue::from_str(
@@ -943,10 +1275,11 @@ pub fn create_protected_vault_v2_pending_spend_pskb(
         .map_err(|e| JsValue::from_str(&format!("Bad owner key: {e}")))?
         .try_into()
         .map_err(|_| JsValue::from_str("Owner key must be 32 bytes"))?;
+    let spend_network = vault_address_network(committed_destination_address).map_err(JsValue::from_str)?;
     let decode = |address: &str| -> Result<Vec<u8>, JsValue> {
-        if !address.starts_with("kaspatest:") {
+        if vault_address_network(address).map_err(JsValue::from_str)? != spend_network {
             return Err(JsValue::from_str(
-                "Pending vault spending is limited to Testnet 10",
+                "Pending destinations must match the selected network",
             ));
         }
         let script =
@@ -960,12 +1293,13 @@ pub fn create_protected_vault_v2_pending_spend_pskb(
     };
     let recovery = decode(recovery_address)?;
     let destination = decode(committed_destination_address)?;
-    let redeem = kspt::build_protected_vault_pending_script_with_recovery(
+    let redeem = build_versioned_pending_script(
+        script_version,
         &owner,
         &destination,
         &recovery,
         delay_daa,
-        kspt::PROTECTED_VAULT_V1_MAX_FEE_SOMPI,
+        max_fee,
     )
     .map_err(|e| JsValue::from_str(&e))?;
     if kspt::protected_vault_p2sh_script(&redeem) != utxo.script_public_key {
@@ -1013,7 +1347,8 @@ fn make_protected_vault_v2_pskb(
         "inputs": [{
             "utxoEntry": { "amount": utxo.amount,
                 "scriptPublicKey": format!("0000{}", hex::encode(&utxo.script_public_key)),
-                "blockDaaScore": utxo.block_daa_score, "isCoinbase": false },
+                "blockDaaScore": utxo.block_daa_score, "isCoinbase": false,
+                "covenantId": hex::encode(covenant_id) },
             "previousOutpoint": { "transactionId": utxo.tx_id, "index": utxo.index },
             "sequence": sequence, "minTime": null, "partialSigs": {}, "sighashType": 1,
             "redeemScript": hex::encode(redeem), "sigOpCount": 1,
@@ -1162,6 +1497,40 @@ pub fn pskt_verify_protected_vault_approved_signature(wire_hex: &str) -> Result<
 #[doc(hidden)]
 pub fn verify_standard_p2pk_signatures_native(wire_hex: &str) -> Result<(), String> {
     pskt::verify_standard_p2pk_signatures(wire_hex)
+}
+
+#[doc(hidden)]
+#[cfg(feature = "protected-vault-verification")]
+pub fn verify_external_pending_native(root: &str, parent: &str, spend: &str, id: &str) -> Result<String, String> {
+    let candidate = vault_discovery::verify(root, parent, spend, id)?;
+    serde_json::to_string(&candidate).map_err(|e| e.to_string())
+}
+
+#[doc(hidden)]
+#[cfg(feature = "protected-vault-verification")]
+pub fn verify_pending_terminal_native(root: &str, destination: &str, parent: &str, spend: &str, id: &str, source: &str) -> Result<String, String> {
+    serde_json::to_string(&vault_discovery::pending_terminal(root, destination, parent, spend, id, source)?).map_err(|e| e.to_string())
+}
+
+#[doc(hidden)]
+#[cfg(feature = "protected-vault-verification")]
+pub fn verify_root_terminal_native(root: &str, parent: &str, spend: &str, id: &str, source: &str) -> Result<String, String> {
+    serde_json::to_string(&vault_discovery::root_terminal(root, parent, spend, id, source)?).map_err(|e| e.to_string())
+}
+
+#[doc(hidden)]
+#[cfg(feature = "protected-vault-verification")]
+pub fn verify_time_locked_terminal_native(root: &str, parent: &str, spend: &str, id: &str,
+    funding: &str, index: Option<u32>, amount: u64, covenant: &str) -> Result<String, String> {
+    serde_json::to_string(&vault_discovery::time_locked_terminal(root,parent,spend,id,funding,index,amount,covenant)?).map_err(|e| e.to_string())
+}
+
+/// Native conformance hook for the external-withdrawal discovery foundation.
+/// Not exposed to the app until transaction/node verification is integrated.
+#[doc(hidden)]
+#[cfg(feature = "protected-vault-verification")]
+pub fn inspect_pending_candidate_native(root: &[u8], unlocking: &[u8], output: &[u8]) -> Result<Vec<u8>, String> {
+    vault_signing::pending_candidate(root, unlocking, output).map(|d| d.to_vec()).map_err(str::to_owned)
 }
 
 /// Finalize a fully-signed PSKT/PSKB into a signed KSPT v2 hex blob
@@ -1356,9 +1725,24 @@ pub fn derive_time_locked_destination(
     network: &str,
     nonce_hex: &str,
 ) -> Result<String, JsValue> {
-    let prefix = require_testnet10_vault_network(network).map_err(JsValue::from_str)?;
+    derive_time_locked_destination_versioned(kpub_str, receive_index, destination_address, locktime_daa, network, nonce_hex, 1)
+}
+
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn derive_time_locked_destination_versioned(
+    kpub_str: &str,
+    receive_index: u32,
+    destination_address: &str,
+    locktime_daa: u64,
+    network: &str,
+    nonce_hex: &str,
+    script_version: u8,
+) -> Result<String, JsValue> {
+    let max_fee = versioned_fee(script_version, true).map_err(|e| JsValue::from_str(&e))?;
+    let prefix = vault_network(network).map_err(JsValue::from_str)?;
     if !destination_address.starts_with(&format!("{prefix}:")) {
-        return Err(JsValue::from_str("Destination must be on Testnet 10"));
+        return Err(JsValue::from_str("Destination must match the vault network"));
     }
     let (version, payload) = address::decode_address(destination_address)
         .map_err(|e| JsValue::from_str(&e))?;
@@ -1382,10 +1766,14 @@ pub fn derive_time_locked_destination(
         hex::decode_to_slice(nonce_hex.trim(), &mut nonce)
             .map_err(|_| JsValue::from_str("Time-locked vault nonce must be 8 bytes of hex"))?;
     }
-    let redeem_script = kspt::build_time_locked_destination_script(
+    let redeem_script = build_versioned_time_script(
+        script_version,
         &owner_pubkey, &destination_spk, locktime_daa,
-        kspt::PROTECTED_VAULT_V1_MAX_FEE_SOMPI, &nonce,
+        max_fee, &nonce,
     ).map_err(|e| JsValue::from_str(&e))?;
+    // Funding must never accept a policy that the supported spending stack rejects.
+    vault_signing::decode_script(&redeem_script, 1)
+        .map_err(|error| JsValue::from_str(&format!("Unsupported vault policy: {error}")))?;
     let vault_spk = kspt::protected_vault_p2sh_spk(&redeem_script);
     let mut script_hash = [0u8; 32];
     script_hash.copy_from_slice(&vault_spk[4..36]);
@@ -1395,7 +1783,10 @@ pub fn derive_time_locked_destination(
         "owner_public_key": hex::encode(owner_pubkey),
         "destination_address": destination_address,
         "locktime_daa": locktime_daa,
-        "maximum_claim_fee_sompi": kspt::PROTECTED_VAULT_V1_MAX_FEE_SOMPI,
+        "maximum_claim_fee_sompi": max_fee,
+        "contract_type": "timeLock",
+        "network": network,
+        "script_version": script_version,
         "nonce_hex": hex::encode(nonce),
         "redeem_script_hex": hex::encode(redeem_script),
         "vault_address": vault_address,
@@ -1415,7 +1806,22 @@ pub fn create_time_locked_claim_pskb(
     nonce_hex: &str,
     fee_sompi: u64,
 ) -> Result<String, JsValue> {
-    require_testnet10_vault_address(destination_address).map_err(JsValue::from_str)?;
+    create_time_locked_claim_pskb_versioned(utxo_json, owner_pubkey_hex, destination_address, locktime_daa, nonce_hex, fee_sompi, 1)
+}
+
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn create_time_locked_claim_pskb_versioned(
+    utxo_json: &str,
+    owner_pubkey_hex: &str,
+    destination_address: &str,
+    locktime_daa: u64,
+    nonce_hex: &str,
+    fee_sompi: u64,
+    script_version: u8,
+) -> Result<String, JsValue> {
+    let max_fee = versioned_fee(script_version, true).map_err(|e| JsValue::from_str(&e))?;
+    vault_address_network(destination_address).map_err(JsValue::from_str)?;
     let utxo: rpc::UtxoEntry = serde_json::from_str(utxo_json)
         .map_err(|e| JsValue::from_str(&format!("Bad vault UTXO: {e}")))?;
     let owner = hex_to_32(owner_pubkey_hex, "owner public key")?;
@@ -1424,12 +1830,13 @@ pub fn create_time_locked_claim_pskb(
         .map_err(|_| JsValue::from_str("Time-locked vault nonce must be 8 bytes of hex"))?;
     let destination_spk = address::address_to_script_pubkey(destination_address)
         .map_err(|e| JsValue::from_str(&e))?;
-    let redeem = kspt::build_time_locked_destination_script(
+    let redeem = build_versioned_time_script(
+        script_version,
         &owner, &{
             let mut versioned = vec![0u8, 0u8];
             versioned.extend_from_slice(&destination_spk);
             versioned
-        }, locktime_daa, kspt::PROTECTED_VAULT_V1_MAX_FEE_SOMPI, &nonce,
+        }, locktime_daa, max_fee, &nonce,
     ).map_err(|e| JsValue::from_str(&e))?;
     if kspt::protected_vault_p2sh_script(&redeem) != utxo.script_public_key {
         return Err(JsValue::from_str("Vault rules do not match the funded UTXO"));
@@ -1437,7 +1844,7 @@ pub fn create_time_locked_claim_pskb(
     let covenant_id = utxo.covenant_id.as_deref()
         .ok_or_else(|| JsValue::from_str("The funded vault UTXO has no covenant ID"))?;
     let _ = hex_to_32(covenant_id, "covenant id")?;
-    if fee_sompi == 0 || fee_sompi > kspt::PROTECTED_VAULT_V1_MAX_FEE_SOMPI
+    if fee_sompi == 0 || fee_sompi > max_fee
         || fee_sompi >= utxo.amount {
         return Err(JsValue::from_str("Claim fee is outside the covenant limit"));
     }
@@ -1493,7 +1900,23 @@ pub fn derive_protected_vault_with_recovery(
     emergency_anytime: bool,
     network: &str,
 ) -> Result<String, JsValue> {
-    let prefix = require_testnet10_vault_network(network).map_err(JsValue::from_str)?;
+    derive_protected_vault_versioned(kpub_str, receive_index, approved_addresses_json, recovery_address, delay_daa, emergency_anytime, network, 2)
+}
+
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn derive_protected_vault_versioned(
+    kpub_str: &str,
+    receive_index: u32,
+    approved_addresses_json: &str,
+    recovery_address: &str,
+    delay_daa: u64,
+    emergency_anytime: bool,
+    network: &str,
+    script_version: u8,
+) -> Result<String, JsValue> {
+    let max_fee = versioned_fee(script_version, false).map_err(|e| JsValue::from_str(&e))?;
+    let prefix = vault_network(network).map_err(JsValue::from_str)?;
     let addresses: Vec<String> = serde_json::from_str(approved_addresses_json)
         .map_err(|e| JsValue::from_str(&format!("Bad approved address list: {e}")))?;
     if addresses.is_empty() || addresses.len() > 5 {
@@ -1536,15 +1959,19 @@ pub fn derive_protected_vault_with_recovery(
         .and_then(|chain| chain.derive_child(receive_index))
         .map_err(|e| JsValue::from_str(&e))?;
     let owner_pubkey = owner.x_only_bytes();
-    let redeem_script = kspt::build_protected_vault_script_with_recovery(
+    let redeem_script = build_versioned_protected_script(
+        script_version,
         &owner_pubkey,
         &approved_spks,
         &recovery_spk,
         delay_daa,
-        kspt::PROTECTED_VAULT_V1_MAX_FEE_SOMPI,
+        max_fee,
         emergency_anytime,
     )
     .map_err(|e| JsValue::from_str(&e))?;
+    // Funding must never accept a policy that the supported spending stack rejects.
+    vault_signing::decode_script(&redeem_script, 3)
+        .map_err(|error| JsValue::from_str(&format!("Unsupported vault policy: {error}")))?;
     let vault_spk = kspt::protected_vault_p2sh_spk(&redeem_script);
     let mut script_hash = [0u8; 32];
     script_hash.copy_from_slice(&vault_spk[4..36]);
@@ -1557,7 +1984,11 @@ pub fn derive_protected_vault_with_recovery(
         "script_hash_hex": hex::encode(script_hash),
         "vault_address": vault_address,
         "delay_daa": delay_daa,
-        "script_version": 2,
+        "contract_type": "protectedVault",
+        "network": network,
+        "script_version": script_version,
+        "approved_addresses": addresses,
+        "maximum_fee_sompi": max_fee,
         "recovery_address": recovery_address,
         "recovery_path": if emergency_anytime { "emergencyAnytime" } else { "cancelPendingWithdrawal" },
     })).map_err(|e| JsValue::from_str(&e.to_string()))
@@ -1570,13 +2001,27 @@ pub fn derive_protected_vault_pending_with_recovery(
     recovery_address: &str,
     delay_daa: u64,
 ) -> Result<String, JsValue> {
+    derive_protected_vault_pending_versioned(owner_pubkey_hex, destination_address, recovery_address, delay_daa, 2)
+}
+
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn derive_protected_vault_pending_versioned(
+    owner_pubkey_hex: &str,
+    destination_address: &str,
+    recovery_address: &str,
+    delay_daa: u64,
+    script_version: u8,
+) -> Result<String, JsValue> {
+    let max_fee = versioned_fee(script_version, false).map_err(|e| JsValue::from_str(&e))?;
     let owner: [u8; 32] = hex::decode(owner_pubkey_hex)
         .map_err(|e| JsValue::from_str(&format!("Bad owner key: {e}")))?
         .try_into()
         .map_err(|_| JsValue::from_str("Owner key must be 32 bytes"))?;
+    let spend_network = vault_address_network(destination_address).map_err(JsValue::from_str)?;
     let decode = |address: &str| -> Result<Vec<u8>, JsValue> {
-        if !address.starts_with("kaspatest:") {
-            return Err(JsValue::from_str("Pending vault is limited to Testnet 10"));
+        if vault_address_network(address).map_err(JsValue::from_str)? != spend_network {
+            return Err(JsValue::from_str("Pending destinations must match the selected network"));
         }
         let script =
             address::address_to_script_pubkey(address).map_err(|e| JsValue::from_str(&e))?;
@@ -1589,19 +2034,21 @@ pub fn derive_protected_vault_pending_with_recovery(
     };
     let destination = decode(destination_address)?;
     let recovery = decode(recovery_address)?;
-    let redeem = kspt::build_protected_vault_pending_script_with_recovery(
+    let redeem = build_versioned_pending_script(
+        script_version,
         &owner,
         &destination,
         &recovery,
         delay_daa,
-        kspt::PROTECTED_VAULT_V1_MAX_FEE_SOMPI,
+        max_fee,
     )
     .map_err(|e| JsValue::from_str(&e))?;
     let spk = kspt::protected_vault_p2sh_spk(&redeem);
     let mut hash = [0u8; 32];
     hash.copy_from_slice(&spk[4..36]);
     serde_json::to_string(&serde_json::json!({
-        "pending_address": address::encode_p2sh_address(&hash, "kaspatest"),
+        "pending_address": address::encode_p2sh_address(&hash, vault_network(spend_network).map_err(JsValue::from_str)?),
+        "script_version": script_version,
         "redeem_script_hex": hex::encode(redeem),
         "destination_address": destination_address,
         "recovery_address": recovery_address,
@@ -2302,4 +2749,45 @@ pub async fn create_covenant_pskb(
     );
 
     Ok(pskb_hex)
+}
+
+/// Bind standard-input hardware requests to an explicit network and verified public paths.
+#[wasm_bindgen]
+pub fn pskt_prepare_network_signing(wire: &str, wallet_json: &str, network: u8) -> Result<String, JsValue> {
+    network_signing::prepare(wire, wallet_json, network).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Read a complete transaction from a hinted block on the configured node.
+/// The block is a lookup hint only; body identity is recomputed, and callers
+/// still require the separate node-acceptance proof before closing a vault.
+#[wasm_bindgen]
+pub async fn fetch_vault_history_body(id: &str, block: &str, ws_url: &str) -> Result<String, JsValue> {
+    let hash: [u8;32] = hex::decode(block).map_err(|_| JsValue::from_str("Invalid block hash"))?
+        .try_into().map_err(|_| JsValue::from_str("Invalid block hash length"))?;
+    let raw = rpc::get_block_raw(ws_url, &hash).await.map_err(|e| JsValue::from_str(&e))?;
+    let body = vault_history_body::find(&raw, id).map_err(|e| JsValue::from_str(&e))?;
+    serde_json::to_string(&body).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[wasm_bindgen]
+pub fn vault_finalized_history_body(wire: &str) -> Result<String, JsValue> {
+    pskt::finalized_history_body(wire).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Authenticate imported/local history again before use. Does not establish
+/// signatures, policy compliance, node acceptance or finality.
+#[wasm_bindgen]
+pub fn verify_vault_history_body(body: &str, expected_id: &str) -> Result<String, JsValue> {
+    vault_history_body::authenticate(body, expected_id).map_err(|e| JsValue::from_str(&e))
+}
+
+#[doc(hidden)]
+#[cfg(feature = "protected-vault-verification")]
+pub fn finalized_history_body_native(wire: &str) -> Result<String, String> {
+    pskt::finalized_history_body(wire)
+}
+
+#[wasm_bindgen]
+pub fn vault_live_output_script(root: &str, address: &str, network: &str) -> Result<String, JsValue> {
+    vault_discovery::live_output_script(root, address, network).map(hex::encode).map_err(|e| JsValue::from_str(&e))
 }

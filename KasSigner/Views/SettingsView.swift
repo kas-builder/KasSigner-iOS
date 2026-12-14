@@ -62,8 +62,7 @@ struct SettingsView: View {
                                 HStack {
                                     VStack(alignment: .leading) {
                                         Text(profile.name)
-                                        Text(profile.network == KaspaNetwork.testnet10.rawValue
-                                             ? "Testnet 10 account" : "Watch-only account")
+                                        Text(profile.isLocalTestnetWallet ? "Testnet 10 account" : "Watch-only account")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
@@ -97,7 +96,7 @@ struct SettingsView: View {
                                     }
                                 }
 
-                                if profile.network == KaspaNetwork.testnet10.rawValue {
+                                if KaspaNetwork(rawValue: profile.network) != nil {
                                     Button("Export Vault Recovery File") {
                                         exportVaultRecoveryFile(for: profile)
                                     }
@@ -229,7 +228,7 @@ struct SettingsView: View {
                 }
 
                 if preferences.network == .testnet10,
-                   let profile = walletStore.selectedProfile {
+                   let profile = walletStore.selectedProfile, profile.isLocalTestnetWallet {
                     Section {
                         Button("Show Recovery Words") {
                             Task { await revealTestnetWords(for: profile) }
@@ -517,7 +516,9 @@ struct SettingsView: View {
             let imported = try await protectedVaultStore.restoreRecoveryDocument(
                 document, for: profile, engine: engine
             )
-            if imported.totalImported == 0 {
+            if imported.totalImported == 0 && imported.updatedRecords > 0 {
+                vaultRecoveryMessage = "Updated records: \(imported.updatedRecords)\n\nRefresh the wallet to verify current on-chain status."
+            } else if imported.totalImported == 0 {
                 vaultRecoveryMessage = imported.recordsInFile == 0
                     ? "This file contains no vault records or setup drafts for “\(profile.name)”."
                     : "No new records were imported to “\(profile.name)”. All records from this file are already present."
@@ -526,7 +527,8 @@ struct SettingsView: View {
                     + "Protected Vaults: \(imported.protectedVaults)\n"
                     + "Time-Locked Vaults: \(imported.timeLockedVaults)\n"
                     + "Protected setup drafts: \(imported.protectedSetupDrafts)\n"
-                    + "Time-Locked setup drafts: \(imported.timeLockedSetupDrafts)\n\n"
+                    + "Time-Locked setup drafts: \(imported.timeLockedSetupDrafts)\n"
+                    + (imported.updatedRecords > 0 ? "Updated records: \(imported.updatedRecords)\n\n" : "\n")
                     + "Refresh the wallet to verify current on-chain status."
             }
         } catch {
@@ -595,7 +597,7 @@ struct SettingsView: View {
 
     @MainActor
     private func revealTestnetWords(for profile: WalletProfile) async {
-        guard profile.network == KaspaNetwork.testnet10.rawValue else { return }
+        guard profile.isLocalTestnetWallet else { return }
         let context = LAContext()
         var policyError: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &policyError) else {
@@ -830,10 +832,9 @@ private struct DonateView: View {
                         copyDonationAddress()
                     } label: {
                         Text(twoLineDonationAddress)
-                            .font(.system(size: 14, weight: .regular, design: .monospaced))
+                            .font(.body.monospaced())
                             .foregroundStyle(.primary)
                             .multilineTextAlignment(.center)
-                            .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity)
                             .contentShape(Rectangle())
@@ -852,13 +853,7 @@ private struct DonateView: View {
                     .buttonStyle(SubtlePressButtonStyle())
                     .accessibilityLabel("Copy donation address")
                 }
-                .padding(.leading, 16)
-                .padding(.trailing, 8)
-                .padding(.vertical, 10)
-                .background(
-                    .thinMaterial,
-                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                )
+                .modifier(AppAddressBubble())
             }
             .padding()
         }

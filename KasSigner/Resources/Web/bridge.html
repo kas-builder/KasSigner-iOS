@@ -145,7 +145,7 @@
   try {
     post({ event: "status", message: "Loading KasSigner module…" });
     const runtimeVersion = "db218007d8f955c5";
-    const transactionRuntimeVersion = "a4010b12d102f53d";
+    const transactionRuntimeVersion = "571eeba995075ba7";
     const module = await import(
       `./pkg/kassee_web.js?runtime=${runtimeVersion}`
     );
@@ -177,14 +177,36 @@
     });
 
     const requiredTransactionExports = [
+      "vault_transaction_policy",
       "create_send_pskb_with_utxos",
       "create_protected_vault_funding_pskb_with_utxos",
+      "create_versioned_vault_funding_pskb_with_utxos",
+      "derive_protected_vault_versioned",
+      "derive_protected_vault_pending_versioned",
+      "derive_time_locked_destination_versioned",
+      "create_time_locked_claim_pskb_versioned",
+      "create_protected_vault_versioned_spend_pskb",
+      "create_protected_vault_versioned_pending_spend_pskb",
       "create_protected_vault_approved_spend_pskb",
       "derive_time_locked_destination",
       "create_time_locked_claim_pskb",
       "sign_testnet10_time_locked_claim_pskb",
       "pskt_summary",
       "pskt_relay_to_kspt_v2",
+      "pskt_prepare_network_signing",
+      "pskt_prepare_vault_signing",
+      "verify_external_vault_pending_on_node",
+      "inspect_external_vault_pending",
+      "inspect_external_vault_pending_for_network",
+      "verify_external_vault_pending_on_node_for_network",
+      "verify_external_pending_terminal_on_node",
+      "verify_external_root_terminal_on_node",
+      "verify_external_time_locked_terminal_on_node",
+      "fetch_vault_history_body",
+      "vault_finalized_history_body",
+      "verify_vault_history_body",
+      "vault_live_output_script",
+      "derive_vault_signing_public_key",
       "pskt_merge_signed_kspt_v2",
       "pskt_verify_standard_signatures",
       "pskt_verify_protected_vault_approved_signature",
@@ -561,30 +583,30 @@
         );
       },
 
-      deriveProtectedVault(kpub, receiveIndex, approvedAddresses, recoveryAddress, delayDAA, emergencyAnytime, network = "mainnet") {
-        if (String(network) !== "testnet-10") {
-          throw new Error("Protected Vaults are not yet available on Mainnet.");
+      deriveProtectedVault(kpub, receiveIndex, approvedAddresses, recoveryAddress, delayDAA, emergencyAnytime, network = "mainnet", scriptVersion = 2) {
+        if (!["mainnet", "testnet-10"].includes(String(network))) {
+          throw new Error("Unsupported vault network.");
         }
         return JSON.parse(
-          transactionModule.derive_protected_vault_with_recovery(
+          transactionModule.derive_protected_vault_versioned(
             String(kpub).trim(),
             Number(receiveIndex),
             JSON.stringify(approvedAddresses.map(address => String(address).trim())),
             String(recoveryAddress).trim(),
             BigInt(String(delayDAA)),
             Boolean(emergencyAnytime),
-            String(network)
+            String(network), Number(scriptVersion)
           )
         );
       },
 
-      deriveTimeLockedDestination(kpub, receiveIndex, destination, locktimeDAA, network, nonceHex) {
-        if (String(network) !== "testnet-10") {
-          throw new Error("Time-Locked UTXOs are limited to Testnet 10.");
+      deriveTimeLockedDestination(kpub, receiveIndex, destination, locktimeDAA, network, nonceHex, scriptVersion = 1) {
+        if (!["mainnet", "testnet-10"].includes(String(network))) {
+          throw new Error("Unsupported vault network.");
         }
-        return JSON.parse(transactionModule.derive_time_locked_destination(
+        return JSON.parse(transactionModule.derive_time_locked_destination_versioned(
           String(kpub).trim(), Number(receiveIndex), String(destination).trim(),
-          BigInt(String(locktimeDAA)), String(network), String(nonceHex ?? "")
+          BigInt(String(locktimeDAA)), String(network), String(nonceHex ?? ""), Number(scriptVersion)
         ));
       },
 
@@ -632,7 +654,18 @@
         );
       },
 
-      async buildProtectedVaultFundingPSKB(wallet, vaultAddress, amountSompi, feeSompi, utxosJSON) {
+      vaultTransactionPolicy(wireHex, rate, requireRelayFee) {
+        return transactionModule.vault_transaction_policy(String(wireHex), Number(rate), Boolean(requireRelayFee));
+      },
+
+      async buildProtectedVaultFundingPSKB(wallet, vaultAddress, amountSompi, feeSompi, utxosJSON, descriptorJSON = "") {
+        if (descriptorJSON) {
+          const descriptor = JSON.parse(String(descriptorJSON));
+          if (descriptor.vault_address !== String(vaultAddress)) throw new Error("Funding descriptor address mismatch.");
+          return await transactionModule.create_versioned_vault_funding_pskb_with_utxos(
+            JSON.stringify(wallet), String(descriptorJSON), BigInt(amountSompi), BigInt(feeSompi), String(utxosJSON)
+          );
+        }
         return await transactionModule.create_protected_vault_funding_pskb_with_utxos(
           JSON.stringify(wallet),
           String(vaultAddress),
@@ -642,10 +675,10 @@
         );
       },
 
-      buildTimeLockedClaimPSKB(utxoJSON, ownerPublicKey, destination, locktimeDAA, nonceHex, feeSompi) {
-        return transactionModule.create_time_locked_claim_pskb(
+      buildTimeLockedClaimPSKB(utxoJSON, ownerPublicKey, destination, locktimeDAA, nonceHex, feeSompi, scriptVersion = 1) {
+        return transactionModule.create_time_locked_claim_pskb_versioned(
           String(utxoJSON), String(ownerPublicKey), String(destination),
-          BigInt(String(locktimeDAA)), String(nonceHex), BigInt(String(feeSompi))
+          BigInt(String(locktimeDAA)), String(nonceHex), BigInt(String(feeSompi)), Number(scriptVersion)
         );
       },
 
@@ -664,25 +697,25 @@
         );
       },
 
-      buildProtectedVaultV2SpendPSKB(utxoJSON, ownerPubkey, approvedAddresses, recoveryAddress, destinationAddress, delayDAA, emergencyAnytime, path, feeSompi) {
-        return transactionModule.create_protected_vault_v2_spend_pskb(
+      buildProtectedVaultV2SpendPSKB(utxoJSON, ownerPubkey, approvedAddresses, recoveryAddress, destinationAddress, delayDAA, emergencyAnytime, path, feeSompi, scriptVersion = 2) {
+        return transactionModule.create_protected_vault_versioned_spend_pskb(
           String(utxoJSON), String(ownerPubkey), JSON.stringify(approvedAddresses),
           String(recoveryAddress), String(destinationAddress), BigInt(String(delayDAA)),
-          Boolean(emergencyAnytime), String(path), BigInt(String(feeSompi))
+          Boolean(emergencyAnytime), String(path), BigInt(String(feeSompi)), Number(scriptVersion)
         );
       },
 
-      buildProtectedVaultV2PendingSpendPSKB(utxoJSON, ownerPubkey, recoveryAddress, destinationAddress, delayDAA, path, feeSompi) {
-        return transactionModule.create_protected_vault_v2_pending_spend_pskb(
+      buildProtectedVaultV2PendingSpendPSKB(utxoJSON, ownerPubkey, recoveryAddress, destinationAddress, delayDAA, path, feeSompi, scriptVersion = 2) {
+        return transactionModule.create_protected_vault_versioned_pending_spend_pskb(
           String(utxoJSON), String(ownerPubkey), String(recoveryAddress),
-          String(destinationAddress), BigInt(String(delayDAA)), String(path), BigInt(String(feeSompi))
+          String(destinationAddress), BigInt(String(delayDAA)), String(path), BigInt(String(feeSompi)), Number(scriptVersion)
         );
       },
 
-      deriveProtectedVaultPendingWithRecovery(ownerPubkey, destinationAddress, recoveryAddress, delayDAA) {
-        return JSON.parse(transactionModule.derive_protected_vault_pending_with_recovery(
+      deriveProtectedVaultPendingWithRecovery(ownerPubkey, destinationAddress, recoveryAddress, delayDAA, scriptVersion = 2) {
+        return JSON.parse(transactionModule.derive_protected_vault_pending_versioned(
           String(ownerPubkey), String(destinationAddress), String(recoveryAddress),
-          BigInt(String(delayDAA))
+          BigInt(String(delayDAA)), Number(scriptVersion)
         ));
       },
 
@@ -721,10 +754,22 @@
         return transactionModule.pskt_finalize_to_kspt(String(wireHex));
       },
 
+      prepareNetworkSigningPSKB(wireHex, wallet, network) {
+        return transactionModule.pskt_prepare_network_signing(String(wireHex), JSON.stringify(wallet), Number(network));
+      },
+
       relayPSKBToKSPT(wireHex) {
         return transactionModule.pskt_relay_to_kspt_v2(
           String(wireHex)
         );
+      },
+
+      prepareVaultSigningPSKB(wireHex, chain, index, network, kpub) {
+        return transactionModule.pskt_prepare_vault_signing(String(wireHex), Number(chain), Number(index), String(network), String(kpub));
+      },
+
+      deriveVaultSigningPublicKey(kpub, chain, index) {
+        return transactionModule.derive_vault_signing_public_key(String(kpub), Number(chain), Number(index));
       },
 
       mergeSignedKSPTIntoPSKB(signedKSPTHex, originalPSKBHex) {
@@ -849,9 +894,79 @@
         return result.value;
       },
 
+      inspectExternalPending(root, parent, spend, transactionID, nodeConfig) {
+        if (!["mainnet", "testnet-10"].includes(nodeConfig?.network)) throw new Error("Unsupported vault network.");
+        return transactionModule.inspect_external_vault_pending_for_network(String(root), String(parent), String(spend), String(transactionID), String(nodeConfig.network));
+      },
+
+      async verifyExternalPending(root, parent, spend, transactionID, nodeConfig) {
+        if (!["mainnet", "testnet-10"].includes(nodeConfig?.network)) throw new Error("Unsupported vault network.");
+        const result = await runWithNodeFailover(nodeConfig, resolved =>
+          transactionModule.verify_external_vault_pending_on_node_for_network(String(root), String(parent), String(spend), String(transactionID), String(resolved.nodeURL), String(nodeConfig.network)));
+        return result.value;
+      },
+
+      async verifyExternalPendingCompletion(root, destination, address, parent, spend, transactionID, source, blockHash, nodeConfig) {
+        if (!["mainnet", "testnet-10"].includes(nodeConfig?.network)) throw new Error("Unsupported vault network.");
+        if (!String(destination).startsWith(nodeConfig.network === "mainnet" ? "kaspa:" : "kaspatest:")) throw new Error("Vault address does not match the selected network.");
+        if (!String(address).startsWith(nodeConfig.network === "mainnet" ? "kaspa:" : "kaspatest:")) throw new Error("Vault address does not match the selected network.");
+        const result = await runWithNodeFailover(nodeConfig, resolved =>
+          transactionModule.verify_external_pending_terminal_on_node(String(root), String(destination), String(address),
+            String(parent), String(spend), String(transactionID), String(source), String(blockHash), String(resolved.nodeURL)));
+        return result.value;
+      },
+
+      vaultLiveOutputScript(root, address, network) {
+        return transactionModule.vault_live_output_script(String(root), String(address), String(network));
+      },
+
+      finalizedVaultHistoryBody(wire) {
+        return transactionModule.vault_finalized_history_body(String(wire));
+      },
+
+      verifyVaultHistoryBody(body, id) {
+        return transactionModule.verify_vault_history_body(String(body), String(id));
+      },
+
+      async fetchVaultHistoryBody(id, block, nodeConfig) {
+        if (!["mainnet", "testnet-10"].includes(nodeConfig?.network)) throw new Error("Unsupported vault network.");
+        const result = await runWithNodeFailover(nodeConfig, resolved =>
+          transactionModule.fetch_vault_history_body(String(id), String(block), String(resolved.nodeURL)));
+        return result.value;
+      },
+
+      async externalTransactionIsAccepted(id, block, nodeConfig) {
+        if (!["mainnet", "testnet-10"].includes(nodeConfig?.network)) throw new Error("Unsupported vault network.");
+        const result = await runWithNodeFailover(nodeConfig, resolved =>
+          transactionModule.external_transaction_is_accepted(String(id), String(block), String(resolved.nodeURL)));
+        return result.value;
+      },
+
+      inspectExternalRootCompletion(root, parent, spend, transactionID, source) {
+        return transactionModule.inspect_external_root_terminal(String(root), String(parent), String(spend), String(transactionID), String(source));
+      },
+
+      async verifyExternalRootCompletion(root, address, parent, spend, transactionID, source, blockHash, nodeConfig) {
+        if (!["mainnet", "testnet-10"].includes(nodeConfig?.network)) throw new Error("Unsupported vault network.");
+        if (!String(address).startsWith(nodeConfig.network === "mainnet" ? "kaspa:" : "kaspatest:")) throw new Error("Vault address does not match the selected network.");
+        const result = await runWithNodeFailover(nodeConfig, resolved =>
+          transactionModule.verify_external_root_terminal_on_node(String(root), String(address), String(parent), String(spend),
+            String(transactionID), String(source), String(blockHash), String(resolved.nodeURL)));
+        return result.value;
+      },
+
+      async verifyExternalTimeLockedClaim(root, address, parent, spend, transactionID, funding, index, amount, covenant, blockHash, nodeConfig) {
+        if (!["mainnet", "testnet-10"].includes(nodeConfig?.network)) throw new Error("Unsupported vault network.");
+        if (!String(address).startsWith(nodeConfig.network === "mainnet" ? "kaspa:" : "kaspatest:")) throw new Error("Vault address does not match the selected network.");
+        const result = await runWithNodeFailover(nodeConfig, resolved =>
+          transactionModule.verify_external_time_locked_terminal_on_node(String(root), String(address), String(parent), String(spend),
+            String(transactionID), String(funding), String(index), String(amount), String(covenant), String(blockHash), String(resolved.nodeURL)));
+        return result.value;
+      },
+
       async getVirtualDAAScore(nodeConfig) {
-        if (nodeConfig?.network !== "testnet-10") {
-          throw new Error("Time-Locked UTXOs are limited to Testnet 10.");
+        if (!["mainnet", "testnet-10"].includes(nodeConfig?.network)) {
+          throw new Error("Unsupported vault network.");
         }
         const result = await runWithNodeFailover(
           nodeConfig,

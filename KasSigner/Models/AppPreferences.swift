@@ -445,3 +445,47 @@ final class AppPreferences: ObservableObject {
         defaults.set(customNodeURL, forKey: Key.customNode)
     }
 }
+
+
+/// Exact transaction display is independent of the user's rounded balance preference.
+enum KasAmountFormat {
+    static func transaction(_ sompi: UInt64, locale: Locale = .current) -> String {
+        (Decimal(sompi) / Decimal(100_000_000)).formatted(
+            .number.locale(locale).grouping(.automatic).precision(.fractionLength(2...8))
+        )
+    }
+
+    static func decimal(_ amount: Decimal, locale: Locale = .current) -> String {
+        amount.formatted(.number.locale(locale).grouping(.automatic).precision(.fractionLength(2...8)))
+    }
+
+    static func input(_ sompi: UInt64, locale: Locale = .current) -> String {
+        (Decimal(sompi) / Decimal(100_000_000)).formatted(
+            .number.locale(locale).grouping(.never).precision(.fractionLength(0...8))
+        )
+    }
+
+    /// Strict grouping prevents malformed pasted numbers from silently changing value.
+    static func parse(_ text: String, locale: Locale = .current) -> UInt64? {
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let decimal = locale.decimalSeparator ?? "."
+        let grouping = locale.groupingSeparator ?? ","
+        let parts = raw.components(separatedBy: decimal)
+        guard !raw.isEmpty, parts.count <= 2 else { return nil }
+        let groups = parts[0].components(separatedBy: grouping)
+        func digits(_ value: String) -> Bool {
+            !value.isEmpty && value.utf8.allSatisfy { $0 >= 48 && $0 <= 57 }
+        }
+        guard groups.allSatisfy(digits) else { return nil }
+        if groups.count > 1 {
+            guard (1...3).contains(groups[0].count), groups.dropFirst().allSatisfy({ $0.count == 3 }) else { return nil }
+        }
+        let fraction = parts.count == 2 ? parts[1] : ""
+        guard fraction.count <= 8, fraction.isEmpty || digits(fraction),
+              let whole = UInt64(groups.joined()),
+              let fractional = UInt64(fraction.padding(toLength: 8, withPad: "0", startingAt: 0)) else { return nil }
+        let scaled = whole.multipliedReportingOverflow(by: 100_000_000)
+        let total = scaled.partialValue.addingReportingOverflow(fractional)
+        return scaled.overflow || total.overflow ? nil : total.partialValue
+    }
+}

@@ -1,0 +1,103 @@
+{
+  "parent": {
+    "inputs": [
+      {
+        "previousOutpoint": {
+          "transactionId": "27cf7cf8216e1a14ea49e638fb75297fd1fa9b051b5b902a568f0998d6154303",
+          "index": 1
+        },
+        "signatureScript": "41d1327f0f3a0fcbb2d1eb5cb942b3ef1132f0e218255e4253a60797127f517f330bc18db172ffda700c756aa9478cc7dd0a8bbb20c57c10f4ac6394633e3f74ad01",
+        "sigOpCount": null,
+        "sequence": null,
+        "computeBudget": 10
+      }
+    ],
+    "outputs": [
+      {
+        "amount": 2500000000,
+        "scriptPublicKey": {
+          "scriptPublicKey": "aa2001225e8a0ebe0f0bf60a6d1e6ff6548ff1dcfd4f4602c919f26f067926c3262d87",
+          "version": 0
+        },
+        "verboseData": {
+          "scriptPublicKeyType": "scripthash",
+          "scriptPublicKeyAddress": "kaspatest:pqqjyh52p6lq7zlkpfk3umlk2j8lrh8afarq9jge7fhsv7fxcvnz6797se9dy"
+        },
+        "covenant": {
+          "authorizingInput": 0,
+          "covenantId": "3bbf97ff676cb14ac902d9b892ce5596623c9fa2a38032cd2ef6e8fd1d309bb4"
+        }
+      },
+      {
+        "amount": 2499566400,
+        "scriptPublicKey": {
+          "scriptPublicKey": "206667dcd6b123fdefcc98440b54ac34b876d269b18602adfbfc5995d7aa2851c4ac",
+          "version": 0
+        },
+        "verboseData": {
+          "scriptPublicKeyType": "pubkey",
+          "scriptPublicKeyAddress": "kaspatest:qpnx0hxkky3lmm7vnpzqk49vxju8d5nfkxrq9t0ml3vet4a29pgug5x5dmjya"
+        },
+        "covenant": null
+      }
+    ],
+    "subnetworkId": "0000000000000000000000000000000000000000",
+    "payload": null,
+    "verboseData": {
+      "transactionId": "6396a62fb138f37cd5b3f2aad2b86a321e41166b7ff558e4ab92522dd89a586e",
+      "hash": "1011fb0cd66e9461c2b81350b0f6f0f387c928617343b50a286ce8aae19f5ef7",
+      "computeMass": 2083,
+      "blockHash": "5ef21b1b6fd47d3fbd50828112f250000cc3c3efd3d5ea2598cc2c529e0e0f60",
+      "blockTime": 1796080819730
+    },
+    "lockTime": null,
+    "gas": null,
+    "mass": 2083,
+    "version": 1
+  },
+  "spend": {
+    "inputs": [
+      {
+        "previousOutpoint": {
+          "transactionId": "6396a62fb138f37cd5b3f2aad2b86a321e41166b7ff558e4ab92522dd89a586e",
+          "index": 0
+        },
+        "signatureScript": "4172ecde9d83f86803d25573d7806d22b676980e8bfc7c3d6d1697a627a74d070d46b8d482381a71edad12a735442d5b259e9169372e8c1bc6af229f8d1495471d014c79200d5039843575891f59f39a84737c7b0d9fc81299d3f29a0bb4bd952464216a94ad0405c6fe25b008d66765e5c79cf46e7551b38851b488b9008800c251a26900be00c2947600a2690400ca9a3ba16900c3240000202a967755ed1531d1f575af2de4520ab492969ffc98e1c8079f9945e6e8ff2df4ac8851",
+        "sigOpCount": null,
+        "sequence": null,
+        "computeBudget": 10
+      }
+    ],
+    "outputs": [
+      {
+        "amount": 2499825100,
+        "scriptPublicKey": {
+          "scriptPublicKey": "202a967755ed1531d1f575af2de4520ab492969ffc98e1c8079f9945e6e8ff2df4ac",
+          "version": 0
+        },
+        "verboseData": {
+          "scriptPublicKeyType": "pubkey",
+          "scriptPublicKeyAddress": "kaspatest:qq4fva64a52nr504wkhjmezjp26f995lljvwrjq8n7v5tehgluklg84du624j"
+        },
+        "covenant": null
+      }
+    ],
+    "subnetworkId": "0000000000000000000000000000000000000000",
+    "payload": null,
+    "verboseData": {
+      "transactionId": "4a6fba2fcc1f5eb7c5a7599aaa5cdb6212e56d48d7f302f894c981f1f9209be3",
+      "hash": "617ed34f7ee46be2ba25ec81ec9bed47135ae9878d4ef8f5e4ba1ab009c35b64",
+      "computeMass": 1749,
+      "blockHash": "7f796bb54d362bbc2e0c691703e0bb34dc21fd3771ea7c5a181e1fa60c5f19ce",
+      "blockTime": 1796083870147
+    },
+    "lockTime": null,
+    "gas": null,
+    "mass": 1749,
+    "version": 1
+  },
+  "ids": [
+    "6396a62fb138f37cd5b3f2aad2b86a321e41166b7ff558e4ab92522dd89a586e",
+    "4a6fba2fcc1f5eb7c5a7599aaa5cdb6212e56d48d7f302f894c981f1f9209be3"
+  ]
+}

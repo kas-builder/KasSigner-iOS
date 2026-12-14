@@ -252,6 +252,8 @@ pub struct InputSummary {
     pub sequence: u64,
     pub amount_sompi: u64,
     pub amount_kas: f64,
+    #[serde(default)]
+    pub covenant_id: Option<String>,
     pub script_kind: String, // "p2pk", "p2sh", "p2sh-multisig", "unknown"
     pub script_hex: String,  // full scriptPublicKey (hex, without version prefix)
     pub redeem_script_hex: Option<String>,
@@ -965,14 +967,39 @@ fn verify_pskb_signatures(wire_hex: &str, protected_vault_approved: bool) -> Res
                 .ok_or("Protected Vault input is missing its redeem script")?;
             let redeem =
                 hex::decode(redeem_hex).map_err(|e| format!("redeem script hex: {}", e))?;
-            if redeem.len() < 34
-                || redeem[0] != 0x20
-                || redeem[33] != 0xad
-                || crate::kspt::protected_vault_p2sh_script(&redeem) != *script
-            {
+            if *spk_version != 0 || crate::kspt::protected_vault_p2sh_script(&redeem) != *script {
                 return Err("Protected Vault redeem script does not match the input".into());
             }
-            redeem[1..33].to_vec()
+            let properties = &input["proprietaries"];
+            if properties.get("protectedVaultV2Path").is_some()
+                || properties["timeLockedClaim"].as_bool() == Some(true)
+            {
+                let action = crate::vault_signing::action(input)?;
+                let decoded = crate::vault_signing::decode_script(&redeem, action)?;
+                if *sequence != decoded.sequence || locktime != decoded.locktime {
+                    return Err("Vault sequence or locktime does not match its signing action".into());
+                }
+                if action != 1 {
+                    let expected = properties["protectedVaultV2Signer"].as_str().ok_or("Missing vault signer")?;
+                    if !expected.eq_ignore_ascii_case(&hex::encode(decoded.key)) {
+                        return Err("Vault signer does not match its redeem script".into());
+                    }
+                }
+                let (version, output_script) = parse_spk_hex(outputs[0]["scriptPublicKey"].as_str()
+                    .ok_or("Missing vault output script")?)?;
+                let destination = crate::vault_signing::pending_destination(input)?;
+                if version != 0 || !crate::vault_signing::check_output(&decoded, action, &output_script,
+                    destination.as_ref().map(|d| d.as_slice())) {
+                    return Err("Vault destination does not match its signing action".into());
+                }
+                decoded.key.to_vec()
+            } else {
+                // Preserve the original approved-only verifier for legacy records.
+                if redeem.len() < 34 || redeem[0] != 0x20 || redeem[33] != 0xad {
+                    return Err("Unsupported legacy Protected Vault redeem script".into());
+                }
+                redeem[1..33].to_vec()
+            }
         } else {
             if script.len() != 34 || script[0] != 0x20 || script[33] != 0xac {
                 return Err(format!("input[{}] is not standard P2PK", input_index));
@@ -1182,6 +1209,7 @@ fn parse_input_summary(inp: &Value) -> Result<InputSummary, String> {
         sequence: obj.get("sequence").and_then(Value::as_u64).unwrap_or(0),
         amount_sompi,
         amount_kas: amount_sompi as f64 / 1e8,
+        covenant_id: utxo.get("covenantId").and_then(Value::as_str).map(str::to_owned),
         script_kind,
         script_hex: hex::encode(&spk_script),
         redeem_script_hex,
@@ -1244,7 +1272,7 @@ fn parse_output_summary(out: &Value, network_prefix: &str) -> Result<OutputSumma
 
 /// `scriptPublicKey` is flat hex: first 4 hex chars (2 bytes BE) = version,
 /// remainder is the script. Returns (version, script_bytes).
-fn parse_spk_hex(s: &str) -> Result<(u16, Vec<u8>), String> {
+pub(crate) fn parse_spk_hex(s: &str) -> Result<(u16, Vec<u8>), String> {
     if s.len() < 4 {
         return Err(format!("scriptPublicKey too short: {}", s.len()));
     }
@@ -2031,13 +2059,21 @@ pub fn relay_pskb_as_kspt_v2_hex(wire_hex: &str) -> Result<String, String> {
     let obj = pskt
         .as_object()
         .ok_or_else(|| "PSKT not object".to_string())?;
-    if obj
+    let network_paths = crate::network_signing::paths(&pskt)?;
+    if network_paths.is_none() && obj
         .get("global")
         .and_then(|g| g.get("proprietaries"))
         .and_then(|p| p.get("kasSignerKSPTV4"))
         .and_then(Value::as_bool)
         == Some(true)
     {
+        if obj.get("inputs").and_then(Value::as_array).is_some_and(|inputs| inputs.iter()
+            .any(|input| input["proprietaries"].get("vaultSigningPath").is_some())) {
+            return Err("Cannot omit vault signing context from a standard-send relay".into());
+        }
+        if obj["global"]["proprietaries"].get("fundingNetwork").is_some() {
+            return Err("Funding network context requires KSPT v6".into());
+        }
         return relay_standard_send_v4(obj);
     }
 
@@ -2067,6 +2103,22 @@ pub fn relay_pskb_as_kspt_v2_hex(wire_hex: &str) -> Result<String, String> {
         return Err("too many outputs".into());
     }
 
+    let contexts: Vec<_> = inputs.iter().map(crate::vault_signing::input_context).collect::<Result<_, _>>()?;
+    let vault_context = contexts.iter().any(Option::is_some);
+    let funding_network = global.get("proprietaries").and_then(|p| p.get("fundingNetwork"));
+    let funding_network = match funding_network {
+        None => None,
+        Some(value) => Some(value.as_u64().filter(|n| *n <= 1)
+            .ok_or("Invalid funding display network")? as u8),
+    };
+    if network_paths.is_some() && funding_network.is_none() { return Err("Missing signing network".into()); }
+    if funding_network.is_some() && vault_context {
+        return Err("Funding context cannot replace vault signing context".into());
+    }
+
+    if vault_context && (inputs.len() != 1 || outputs.len() != 1 || tx_version != 1) {
+        return Err("KSPT v5 requires a single vault input/output".into());
+    }
     let locktime = global
         .get("fallbackLockTime")
         .and_then(|v| v.as_u64())
@@ -2075,8 +2127,9 @@ pub fn relay_pskb_as_kspt_v2_hex(wire_hex: &str) -> Result<String, String> {
     // ─── Build KSPT v3 partial buffer ───
     let mut buf: Vec<u8> = Vec::with_capacity(512);
     buf.extend_from_slice(b"KSPT");
-    buf.push(0x03); // version = v3 (u16 redeem_len)
+    buf.push(if network_paths.is_some() { 7 } else if vault_context { 5 } else if funding_network.is_some() { 6 } else { 3 }); // v5 carries an exact vault signing path
     buf.push(0x00); // flags   = partial (RELAY)
+    if let Some(network) = funding_network { buf.push(network); }
     buf.extend_from_slice(&tx_version.to_le_bytes());
     buf.push(inputs.len() as u8);
     buf.push(outputs.len() as u8);
@@ -2109,10 +2162,18 @@ pub fn relay_pskb_as_kspt_v2_hex(wire_hex: &str) -> Result<String, String> {
 
     for (i, inp) in inputs.iter().enumerate() {
         encode_input_kspt_v2_relay(&mut buf, inp).map_err(|e| format!("input[{}]: {}", i, e))?;
+        if let Some(context) = &contexts[i] {
+            buf.push(context.action); buf.push(context.chain);
+            buf.extend_from_slice(&context.index.to_le_bytes());
+            buf.push(context.network);
+            if let Some(destination)=context.pending_destination {buf.extend_from_slice(&destination);}
+        }
     }
     for (i, out) in outputs.iter().enumerate() {
         encode_output_kspt(&mut buf, out).map_err(|e| format!("output[{}]: {}", i, e))?;
     }
+
+    if let Some(paths) = network_paths { buf.extend_from_slice(&paths); }
 
     // Stealth tweak trailer: if any input has proprietaries.stealthTweak,
     // append 0x53 ('S') + 32-byte tweak. Backwards compatible.
@@ -2128,6 +2189,7 @@ pub fn relay_pskb_as_kspt_v2_hex(wire_hex: &str) -> Result<String, String> {
                 if tweak_bytes.len() == 32 {
                     buf.push(0x53); // stealth marker 'S'
                     buf.extend_from_slice(&tweak_bytes);
+                    #[cfg(target_arch = "wasm32")]
                     web_sys::console::log_1(
                         &"[KasSee] KSPT v2 relay: stealth tweak appended"
                             .to_string()
@@ -2190,6 +2252,7 @@ pub fn relay_pskb_as_kspt_v2_hex(wire_hex: &str) -> Result<String, String> {
                                 buf.push(0u8); // output index 0
                                 buf.extend_from_slice(&0u16.to_le_bytes()); // auth_input = 0
                                 buf.extend_from_slice(&covenant_id);
+                                #[cfg(target_arch = "wasm32")]
                                 web_sys::console::log_1(
                                     &format!(
                                         "[KasSee] KSPT v2 relay: covenant trailer appended, id={}",
@@ -2225,6 +2288,7 @@ pub fn relay_pskb_as_kspt_v2_hex(wire_hex: &str) -> Result<String, String> {
                             buf.push(i as u8);
                             buf.extend_from_slice(&auth_input.to_le_bytes());
                             buf.extend_from_slice(&cov_id_vec);
+                            #[cfg(target_arch = "wasm32")]
                             web_sys::console::log_1(
                                 &format!(
                                     "[KasSee] KSPT relay: covenant trailer out[{}] id={}",
@@ -2415,7 +2479,17 @@ fn encode_input_kspt_v2_relay(buf: &mut Vec<u8>, inp: &Value) -> Result<(), Stri
 /// bypassing the legacy KSPT broadcast path entirely.
 ///
 /// Returns the submitted transaction ID on success.
-pub async fn finalize_and_broadcast(wire_hex: &str, ws_url: &str) -> Result<String, String> {
+struct FinalizedTransaction {
+    version: u16,
+    inputs: Vec<crate::rpc::ConsensusInput>,
+    outputs: Vec<crate::rpc::ConsensusOutput>,
+    locktime: u64,
+    subnetwork: [u8; 20],
+    gas: u64,
+    payload: Vec<u8>,
+}
+
+fn finalize_transaction(wire_hex: &str) -> Result<FinalizedTransaction, String> {
     let format = detect_format_hex(wire_hex);
     if format == PsktFormat::Unknown {
         return Err("Not a PSKT/PSKB payload".into());
@@ -2443,6 +2517,10 @@ pub async fn finalize_and_broadcast(wire_hex: &str, ws_url: &str) -> Result<Stri
     let obj = pskt
         .as_object()
         .ok_or_else(|| "PSKT not object".to_string())?;
+
+    if crate::vault_policy::applies(&pskt) {
+        crate::vault_policy::validate(wire_hex)?;
+    }
 
     // ─── Global ───
     let global = obj
@@ -2578,6 +2656,7 @@ pub async fn finalize_and_broadcast(wire_hex: &str, ws_url: &str) -> Result<Stri
             cont.spk_version,
             &cont.spk_script,
         );
+        #[cfg(target_arch = "wasm32")]
         web_sys::console::log_1(
             &format!(
                 "[KasSee] Persistent vault: genesis covenant_id = {}",
@@ -2588,28 +2667,37 @@ pub async fn finalize_and_broadcast(wire_hex: &str, ws_url: &str) -> Result<Stri
         consensus_outputs[0].covenant = Some((0u16, covenant_id));
     }
 
-    web_sys::console::log_1(
-        &format!(
-            "[KasSee] PSKT-native broadcast: {} input(s), {} output(s), tx_version={}, locktime={}",
-            consensus_inputs.len(),
-            consensus_outputs.len(),
-            tx_version,
-            locktime,
-        )
-        .into(),
-    );
+    Ok(FinalizedTransaction { version: tx_version, inputs: consensus_inputs, outputs: consensus_outputs,
+        locktime, subnetwork: subnetwork_id, gas: lane_gas, payload: tx_payload })
+}
 
-    crate::rpc::submit_consensus_tx(
-        ws_url,
-        tx_version,
-        &consensus_inputs,
-        &consensus_outputs,
-        locktime,
-        &subnetwork_id,
-        lane_gas, // gas (from PSKB global; 0 for native sends)
-        &tx_payload,
-    )
-    .await
+pub async fn finalize_and_broadcast(wire_hex: &str, ws_url: &str) -> Result<String, String> {
+    let tx = finalize_transaction(wire_hex)?;
+    web_sys::console::log_1(&format!("[KasSee] PSKT-native broadcast: {} input(s), {} output(s), tx_version={}, locktime={}",
+        tx.inputs.len(), tx.outputs.len(), tx.version, tx.locktime).into());
+    crate::rpc::submit_consensus_tx(ws_url, tx.version, &tx.inputs, &tx.outputs,
+        tx.locktime, &tx.subnetwork, tx.gas, &tx.payload).await
+}
+
+/// Public finalized body for durable vault recovery. Uses the exact same
+/// finalization path as broadcast; contains no derivation secrets or PSKB metadata.
+pub fn finalized_history_body(wire_hex: &str) -> Result<String, String> {
+    let tx = finalize_transaction(wire_hex)?;
+    let inputs: Vec<Value> = tx.inputs.iter().map(|i| serde_json::json!({
+        "previousOutpoint": {"transactionId": hex::encode(i.prev_tx_id), "index": i.prev_index},
+        "signatureScript": hex::encode(&i.sig_script), "sequence": i.sequence.to_string(),
+        "sigOpCount": if tx.version >= 1 { 0 } else { i.sig_op_count },
+        "computeBudget": if tx.version >= 1 { i.sig_op_count as u16 * 10 } else { 0 }
+    })).collect();
+    let outputs: Vec<Value> = tx.outputs.iter().map(|o| serde_json::json!({
+        "amount": o.value.to_string(), "scriptPublicKey": {"version": o.spk_version, "scriptPublicKey": hex::encode(&o.spk_script)},
+        "covenant": o.covenant.map(|(authorizing, id)| serde_json::json!({"authorizingInput": authorizing, "covenantId": hex::encode(id)}))
+    })).collect();
+    let body = serde_json::json!({"version": tx.version, "inputs": inputs, "outputs": outputs,
+        "lockTime": tx.locktime.to_string(), "subnetworkId": hex::encode(tx.subnetwork),
+        "gas": tx.gas.to_string(), "payload": hex::encode(tx.payload)});
+    let id = hex::encode(crate::vault_discovery::transaction_id(&body)?);
+    serde_json::to_string(&serde_json::json!({"transactionID": id, "body": body})).map_err(|e| e.to_string())
 }
 
 /// Build one consensus-layer `ConsensusInput` from a PSKT input object,
@@ -2632,7 +2720,7 @@ pub fn finalized_v2_sigscript_native(wire_hex: &str) -> Result<Vec<u8>, String> 
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-fn build_consensus_input(
+pub(crate) fn build_consensus_input(
     inp: &Value,
     force_beneficiary: bool,
     force_time_path: bool,
@@ -3473,7 +3561,7 @@ fn build_consensus_input(
     })
 }
 
-fn build_consensus_output(out: &Value) -> Result<crate::rpc::ConsensusOutput, String> {
+pub(crate) fn build_consensus_output(out: &Value) -> Result<crate::rpc::ConsensusOutput, String> {
     let obj = out.as_object().ok_or_else(|| "not object".to_string())?;
     let value = obj
         .get("amount")
@@ -3702,8 +3790,8 @@ fn build_protected_vault_v2_sig_script(
         "approved" => script.push(0x51),
         "beginDelay" => {
             let destination = delayed_destination.ok_or("Delayed destination is missing")?;
-            if !destination.starts_with("kaspatest:") {
-                return Err("Wrong delayed destination network".into());
+            if !destination.starts_with("kaspatest:") && !destination.starts_with("kaspa:") {
+                return Err("Unsupported delayed destination network".into());
             }
             let destination_script = crate::address::address_to_script_pubkey(destination)?;
             if destination_script.len() != 34
@@ -5074,7 +5162,7 @@ pub fn merge_signed_kspt_v2_into_pskb(
     };
 
     // ── 4. Branch on KSPT version ──
-    if kspt_version == 0x02 || kspt_version == 0x03 {
+    if kspt_version == 0x02 || kspt_version == 0x03 || kspt_version == 0x05 || kspt_version == 0x06 || kspt_version == 0x07 {
         // ── v2/v3: multisig path (pubkey_pos + redeem script) ──
         let per_input = parse_kspt_v2_partials(&kspt)?;
 
@@ -5100,6 +5188,10 @@ pub fn merge_signed_kspt_v2_into_pskb(
                 continue;
             }
 
+            let context_key = if let Some(context) = crate::vault_signing::input_context(&inputs_mut[i])? {
+                let redeem = hex::decode(inputs_mut[i]["redeemScript"].as_str().ok_or("Missing vault redeem")?).map_err(|e| e.to_string())?;
+                Some(crate::vault_signing::decode_script(&redeem, context.action)?.key)
+            } else { None };
             let inp = inputs_mut[i]
                 .as_object_mut()
                 .ok_or_else(|| format!("input[{}] not object", i))?;
@@ -5126,7 +5218,9 @@ pub fn merge_signed_kspt_v2_into_pskb(
                 .expect("just inserted/verified");
 
             for rec in sigs_at_input {
-                let xonly = xonly_at_position(&redeem, rec.pubkey_pos).ok_or_else(|| {
+                let xonly = (if let Some(key) = context_key {
+                    if rec.pubkey_pos == 0 { Some(key) } else { None }
+                } else { xonly_at_position(&redeem, rec.pubkey_pos) }).ok_or_else(|| {
                     format!(
                         "input[{}] pubkey_pos {} out of range for redeem",
                         i, rec.pubkey_pos
@@ -5227,17 +5321,21 @@ pub fn verify_and_merge_signed_kspt_into_pskb(
     let relay_bytes = hex::decode(original_relay_kspt_hex)
         .map_err(|e| format!("original relay KSPT hex: {}", e))?;
 
+    // Authenticate every relay generation against the canonical PSKB before
+    // accepting any returned signatures. Matching the return to an unrelated
+    // relay alone would otherwise permit merging signatures for another tx.
+    let canonical_relay = hex::decode(relay_pskb_as_kspt_v2_hex(original_pskb_hex)?)
+        .map_err(|e| format!("canonical relay hex: {e}"))?;
+    if canonical_relay != relay_bytes {
+        return Err("original KSPT relay does not match the PSKB".into());
+    }
+
     let signed = if signed_bytes.get(4) == Some(&0x01) {
         parse_kspt_v1_transaction(&signed_bytes)?
     } else {
         parse_kspt_transaction(&signed_bytes)?
     };
     let relay = if relay_bytes.get(4) == Some(&0x04) {
-        // Bind the untrusted QR relay back to the canonical PSKB before
-        // comparing the device's signed v1 transaction against it.
-        if relay_pskb_as_kspt_v2_hex(original_pskb_hex)? != original_relay_kspt_hex {
-            return Err("original KSPT v4 relay does not match the PSKB".into());
-        }
         parse_kspt_v4_unsigned(&relay_bytes)?
     } else {
         parse_kspt_transaction(&relay_bytes)?
@@ -5249,7 +5347,15 @@ pub fn verify_and_merge_signed_kspt_into_pskb(
     if signed.flags & 0x01 == 0 {
         return Err("returned KSPT is not marked signed".into());
     }
-    if signed.flags & !0x01 != relay.flags & !0x01 {
+    // v1 encodes covenant bindings inline under flag 0x04; v3 carries
+    // the same data in its trailer. Compare normalized bindings below rather
+    // than mistaking the wire-format selector for a transaction mutation.
+    let signed_flags = if signed.identity.wire_version == 1 {
+        signed.flags & !0x04
+    } else {
+        signed.flags
+    };
+    if signed_flags & !0x01 != relay.flags & !0x01 {
         return Err("signed KSPT changed transaction flag bits".into());
     }
     if !kspt_transaction_fields_match(&signed.identity, &relay.identity) {
@@ -5264,7 +5370,9 @@ fn kspt_transaction_fields_match(
     signed: &KsptTransactionIdentity,
     relay: &KsptTransactionIdentity,
 ) -> bool {
-    signed.tx_version == relay.tx_version
+    signed.funding_network == relay.funding_network
+        && signed.network_paths == relay.network_paths
+        && signed.tx_version == relay.tx_version
         && signed.locktime == relay.locktime
         && signed.subnetwork_id == relay.subnetwork_id
         && signed.gas == relay.gas
@@ -5277,6 +5385,8 @@ fn kspt_transaction_fields_match(
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct KsptTransactionIdentity {
     wire_version: u8,
+    funding_network: Option<u8>,
+    network_paths: Option<Vec<u8>>,
     tx_version: u16,
     locktime: u64,
     subnetwork_id: [u8; 20],
@@ -5297,6 +5407,7 @@ struct KsptInputIdentity {
     script_public_key_version: u16,
     script_public_key: Vec<u8>,
     redeem_script: Vec<u8>,
+    vault_context: Option<crate::vault_signing::SigningPath>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5329,13 +5440,18 @@ fn parse_kspt_transaction(data: &[u8]) -> Result<ParsedKsptTransaction, String> 
     }
 
     let wire_version = r.u8()?;
-    if wire_version != 0x02 && wire_version != 0x03 {
+    if wire_version != 0x02 && wire_version != 0x03 && wire_version != 0x05 && wire_version != 0x06 && wire_version != 0x07 {
         return Err(format!(
             "unsupported signed-return KSPT version: 0x{:02x}",
             wire_version
         ));
     }
     let flags = r.u8()?;
+    let funding_network = if matches!(wire_version, 6 | 7) {
+        let network = r.u8()?;
+        if network > 1 || flags > 1 { return Err("Invalid funding context".into()); }
+        Some(network)
+    } else { None };
     let tx_version = r.u16_le()?;
     if tx_version > 1 {
         return Err(format!(
@@ -5380,13 +5496,23 @@ fn parse_kspt_transaction(data: &[u8]) -> Result<ParsedKsptTransaction, String> 
             });
         }
 
-        let redeem_script_length = if wire_version == 0x03 {
+        let redeem_script_length = if wire_version == 0x03 || wire_version == 0x05 || wire_version == 0x06 || wire_version == 0x07 {
             r.u16_le()? as usize
         } else {
             r.u8()? as usize
         };
         let redeem_script = r.bytes(redeem_script_length)?.to_vec();
 
+        let vault_context = if wire_version == 5 {
+            let action=r.u8()?; let chain=r.u8()?; let index=r.u32_le()?;
+            let network=r.u8()?; if network>1 {return Err("Invalid vault network".into());}
+            let pending_destination=if action==3 {Some(r.bytes(36)?.try_into().unwrap())} else {None};
+            let context = crate::vault_signing::SigningPath {action,chain,index,network,pending_destination};
+            if !(1..=6).contains(&context.action) || context.chain > 1 || context.index >= 0x8000_0000 {
+                return Err("Invalid returned vault signing context".into());
+            }
+            Some(context)
+        } else { None };
         inputs.push(KsptInputIdentity {
             previous_transaction_id,
             previous_output_index,
@@ -5396,6 +5522,7 @@ fn parse_kspt_transaction(data: &[u8]) -> Result<ParsedKsptTransaction, String> 
             script_public_key_version,
             script_public_key,
             redeem_script,
+            vault_context,
         });
         signatures.push(input_signatures);
     }
@@ -5413,6 +5540,11 @@ fn parse_kspt_transaction(data: &[u8]) -> Result<ParsedKsptTransaction, String> 
         });
     }
 
+    let network_paths = if wire_version == 7 {
+        let paths = r.bytes((input_count + output_count) * 5)?.to_vec();
+        crate::network_signing::validate_paths(&paths, input_count, output_count)?;
+        Some(paths)
+    } else { None };
     let trailer = r.remaining().to_vec();
     validate_kspt_trailer(&trailer, output_count)?;
 
@@ -5420,6 +5552,8 @@ fn parse_kspt_transaction(data: &[u8]) -> Result<ParsedKsptTransaction, String> 
         flags,
         identity: KsptTransactionIdentity {
             wire_version,
+            funding_network,
+            network_paths,
             tx_version,
             locktime,
             subnetwork_id,
@@ -5481,6 +5615,7 @@ fn parse_kspt_v4_unsigned(data: &[u8]) -> Result<ParsedKsptTransaction, String> 
             script_public_key_version,
             script_public_key,
             redeem_script: Vec::new(),
+            vault_context: None,
         });
     }
     let mut outputs = Vec::with_capacity(output_count);
@@ -5506,6 +5641,8 @@ fn parse_kspt_v4_unsigned(data: &[u8]) -> Result<ParsedKsptTransaction, String> 
         flags,
         identity: KsptTransactionIdentity {
             wire_version: 0x04,
+            funding_network: None,
+            network_paths: None,
             tx_version,
             locktime,
             subnetwork_id,
@@ -5531,7 +5668,7 @@ fn parse_kspt_v1_transaction(data: &[u8]) -> Result<ParsedKsptTransaction, Strin
         ));
     }
     let flags = r.u8()?;
-    if flags != 0x01 {
+    if flags != 0x01 && flags != 0x05 {
         return Err(format!(
             "unsupported signed-return KSPT v1 flags: 0x{flags:02x}"
         ));
@@ -5541,6 +5678,9 @@ fn parse_kspt_v1_transaction(data: &[u8]) -> Result<ParsedKsptTransaction, Strin
         return Err(format!(
             "unsupported signed-return transaction version: {tx_version}"
         ));
+    }
+    if flags & 0x04 != 0 && tx_version != 1 {
+        return Err("inline covenant bindings require transaction version 1".into());
     }
     let input_count = r.u8()? as usize;
     let output_count = r.u8()? as usize;
@@ -5591,12 +5731,14 @@ fn parse_kspt_v1_transaction(data: &[u8]) -> Result<ParsedKsptTransaction, Strin
             script_public_key_version,
             script_public_key,
             redeem_script: Vec::new(),
+            vault_context: None,
         });
         signatures.push(input_signatures);
     }
 
     let mut outputs = Vec::with_capacity(output_count);
-    for _ in 0..output_count {
+    let mut trailer = Vec::new();
+    for output_index in 0..output_count {
         let amount = r.u64_le()?;
         let script_public_key_version = r.u16_le()?;
         let script_public_key_length = read_kspt_length(&mut r)?;
@@ -5606,6 +5748,22 @@ fn parse_kspt_v1_transaction(data: &[u8]) -> Result<ParsedKsptTransaction, Strin
             script_public_key_version,
             script_public_key,
         });
+        if flags & 0x04 != 0 {
+            match r.u8()? {
+                0 => {},
+                1 => {
+                    let authorizer = r.u16_le()?;
+                    if usize::from(authorizer) >= input_count {
+                        return Err("inline covenant authorizing input is out of range".into());
+                    }
+                    trailer.push(0x43);
+                    trailer.push(output_index as u8);
+                    trailer.extend_from_slice(&authorizer.to_le_bytes());
+                    trailer.extend_from_slice(r.bytes(32)?);
+                },
+                _ => return Err("invalid inline covenant binding marker".into()),
+            }
+        }
     }
     if !r.remaining().is_empty() {
         return Err("unexpected trailing bytes in signed-return KSPT v1".into());
@@ -5615,6 +5773,8 @@ fn parse_kspt_v1_transaction(data: &[u8]) -> Result<ParsedKsptTransaction, Strin
         flags,
         identity: KsptTransactionIdentity {
             wire_version,
+            funding_network: None,
+            network_paths: None,
             tx_version,
             locktime,
             subnetwork_id,
@@ -5622,7 +5782,7 @@ fn parse_kspt_v1_transaction(data: &[u8]) -> Result<ParsedKsptTransaction, Strin
             payload,
             inputs,
             outputs,
-            trailer: Vec::new(),
+            trailer,
         },
         signatures,
     })
@@ -5767,6 +5927,10 @@ fn verify_returned_signatures(transaction: &ParsedKsptTransaction) -> Result<(),
 }
 
 fn expected_signing_key(input: &KsptInputIdentity, position: u8) -> Option<[u8; 32]> {
+    if let Some(context) = &input.vault_context {
+        if position != 0 || input.script_public_key_version != 0 || input.script_public_key != crate::kspt::protected_vault_p2sh_script(&input.redeem_script) { return None; }
+        return crate::vault_signing::decode_script(&input.redeem_script, context.action).ok().map(|v| v.key);
+    }
     if input.redeem_script.is_empty() {
         if position != 0
             || input.script_public_key.len() != 34
@@ -5819,10 +5983,11 @@ fn parse_kspt_v2_partials(data: &[u8]) -> Result<Vec<Vec<KsptSigRecord>>, String
         return Err("not a KSPT blob".into());
     }
     let version = r.u8()?;
-    if version != 0x02 && version != 0x03 {
+    if version != 0x02 && version != 0x03 && version != 0x05 && version != 0x06 && version != 0x07 {
         return Err(format!("unsupported KSPT version: 0x{:02x}", version));
     }
     let _flags = r.u8()?; // 0x00 partial, 0x01 fully signed — treat same
+    if matches!(version, 6 | 7) && r.u8()? > 1 { return Err("Invalid funding network".into()); }
                           // Global
     let _tx_version = r.u16_le()?;
     let num_in = r.u8()? as usize;
@@ -5871,7 +6036,7 @@ fn parse_kspt_v2_partials(data: &[u8]) -> Result<Vec<Vec<KsptSigRecord>>, String
         }
 
         // Redeem script (may be empty for P2PK). v3: u16 LE len, v2: u8 len.
-        let rs_len = if version == 0x03 {
+        let rs_len = if version == 0x03 || version == 0x05 || version == 0x06 || version == 0x07 {
             r.u16_le()? as usize
         } else {
             r.u8()? as usize
@@ -5879,6 +6044,7 @@ fn parse_kspt_v2_partials(data: &[u8]) -> Result<Vec<Vec<KsptSigRecord>>, String
         if rs_len > 0 {
             let _ = r.bytes(rs_len)?;
         }
+        if version == 5 { let action=r.u8()?;r.bytes(6)?;if action==3 {r.bytes(36)?;} }
         out.push(sigs);
     }
 
@@ -6283,11 +6449,12 @@ mod signed_return_tests {
         let outputs: Vec<crate::rpc::SighashOutput> = identity
             .outputs
             .iter()
-            .map(|output| crate::rpc::SighashOutput {
+            .zip(covenant_bindings_from_trailer(&identity.trailer, identity.outputs.len()).unwrap())
+            .map(|(output, covenant)| crate::rpc::SighashOutput {
                 value: output.amount,
                 spk_version: output.script_public_key_version,
                 spk_script: output.script_public_key.clone(),
-                covenant: None,
+                covenant,
             })
             .collect();
         identity
@@ -6369,10 +6536,12 @@ mod signed_return_tests {
         identity: &KsptTransactionIdentity,
         signatures: &[Vec<KsptSigRecord>],
     ) -> String {
+        let bindings = covenant_bindings_from_trailer(&identity.trailer, identity.outputs.len()).unwrap();
+        let has_bindings = bindings.iter().any(Option::is_some);
         let mut buf = Vec::new();
         buf.extend_from_slice(b"KSPT");
         buf.push(0x01);
-        buf.push(0x01);
+        buf.push(if has_bindings { 0x05 } else { 0x01 });
         buf.extend_from_slice(&identity.tx_version.to_le_bytes());
         buf.push(identity.inputs.len() as u8);
         buf.push(identity.outputs.len() as u8);
@@ -6395,13 +6564,56 @@ mod signed_return_tests {
             buf.extend_from_slice(&signature.sig);
             buf.push(signature.sighash_type);
         }
-        for output in &identity.outputs {
+        for (output, binding) in identity.outputs.iter().zip(bindings) {
             buf.extend_from_slice(&output.amount.to_le_bytes());
             buf.extend_from_slice(&output.script_public_key_version.to_le_bytes());
             push_spk_len(&mut buf, output.script_public_key.len());
             buf.extend_from_slice(&output.script_public_key);
+            if has_bindings {
+                if let Some((authorizer, id)) = binding {
+                    buf.push(1);
+                    buf.extend_from_slice(&authorizer.to_le_bytes());
+                    buf.extend_from_slice(&id);
+                } else {
+                    buf.push(0);
+                }
+            }
         }
         hex::encode(buf)
+    }
+
+    #[test]
+    fn v1_inline_bindings_normalize_without_changing_the_signed_transaction() {
+        let (pskb, _, _, secret) = fixture();
+        let wire = hex::decode(pskb).unwrap();
+        let mut root: Value = serde_json::from_slice(&hex::decode(&wire[4..]).unwrap()).unwrap();
+        root[0]["global"]["txVersion"] = json!(1);
+        root[0]["outputs"][0]["covenantBinding"] = json!({
+            "authorizingInput": 0, "covenantId": "33".repeat(32)
+        });
+        let canonical = pskb_wire(root);
+        let relay = relay_pskb_as_kspt_v2_hex(&canonical).unwrap();
+        let parsed = parse_kspt_transaction(&hex::decode(&relay).unwrap()).unwrap();
+        let signatures = sign_transaction(&parsed, &secret, 0x01);
+        let signed = serialize_signed_v1(&parsed.identity, &signatures);
+        let returned = parse_kspt_v1_transaction(&hex::decode(&signed).unwrap()).unwrap();
+        assert_eq!(returned.flags, 0x05);
+        assert!(kspt_transaction_fields_match(&returned.identity, &parsed.identity));
+        verify_returned_signatures(&returned).unwrap();
+        assert!(verify_and_merge_signed_kspt_into_pskb(&signed, &relay, &canonical).is_ok());
+    }
+
+    #[test]
+    fn mutated_inline_covenant_id_invalidates_the_signature() {
+        let (_, _, mut parsed, secret) = fixture();
+        parsed.identity.tx_version = 1;
+        parsed.identity.trailer = vec![0x43, 0, 0, 0];
+        parsed.identity.trailer.extend_from_slice(&[0x33; 32]);
+        let signatures = sign_transaction(&parsed, &secret, 0x01);
+        let signed = serialize_signed_v1(&parsed.identity, &signatures);
+        let mut returned = parse_kspt_v1_transaction(&hex::decode(signed).unwrap()).unwrap();
+        returned.identity.trailer[4] ^= 1;
+        assert!(verify_returned_signatures(&returned).unwrap_err().contains("invalid signature"));
     }
 
     #[test]
@@ -6416,6 +6628,33 @@ mod signed_return_tests {
         assert!(String::from_utf8(merged_json)
             .unwrap()
             .contains(&hex::encode(signatures[0][0].sig)));
+    }
+
+    #[test]
+    fn v3_relay_must_be_bound_to_the_canonical_pskb_before_merge() {
+        let (pskb, relay, parsed, secret) = fixture();
+        let signatures = sign_transaction(&parsed, &secret, 0x01);
+        let signed = serialize_signed(&parsed.identity, &signatures);
+        let wire = hex::decode(&pskb).unwrap();
+        let mut root: Value = serde_json::from_slice(&hex::decode(&wire[4..]).unwrap()).unwrap();
+        root[0]["outputs"][0]["amount"] = json!(48_000);
+        let other_pskb = pskb_wire(root);
+        let error = verify_and_merge_signed_kspt_into_pskb(&signed, &relay, &other_pskb)
+            .expect_err("A valid signature for another relay must not authenticate the canonical PSKB");
+        assert!(error.contains("relay does not match the PSKB"));
+    }
+
+    #[test]
+    fn relay_hex_case_does_not_change_the_authenticated_transaction() {
+        for (pskb, relay, parsed, secret) in [fixture(), v4_fixture()] {
+            let signatures = sign_transaction(&parsed, &secret, 0x01);
+            let signed = if parsed.identity.wire_version == 4 {
+                serialize_signed_v1(&parsed.identity, &signatures)
+            } else {
+                serialize_signed(&parsed.identity, &signatures)
+            };
+            assert!(verify_and_merge_signed_kspt_into_pskb(&signed, &relay.to_uppercase(), &pskb).is_ok());
+        }
     }
 
     #[test]

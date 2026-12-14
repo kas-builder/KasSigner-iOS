@@ -1621,6 +1621,76 @@ pub async fn get_block_raw(ws_url: &str, hash: &[u8; 32]) -> Result<Vec<u8>, Str
     ws_rpc_call(ws_url, OP_GET_BLOCK, &req).await
 }
 
+/// Pinned v2.1.0 GetVirtualChainFromBlock (128), with accepted IDs enabled.
+/// A containing block is a starting hint, never acceptance evidence itself.
+pub async fn transaction_is_accepted(ws_url: &str, start: [u8;32], id: [u8;32]) -> Result<bool, String> {
+    let mut start = start;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..100 {
+        if !seen.insert(start) { return Err("Acceptance pagination repeated".into()); }
+        let mut req = 2u16.to_le_bytes().to_vec();
+        req.extend_from_slice(&start); req.push(1); req.push(0); // include IDs, min confirmations=None
+        let raw = ws_rpc_call(ws_url, 128, &req).await?;
+        let (added, accepted) = parse_acceptance_payload(&raw, &id)?;
+        if accepted { return Ok(true); }
+        let Some(last) = added.last() else { return Ok(false); };
+        start = *last;
+    }
+    Err("Acceptance history limit reached".into())
+}
+
+pub(crate) fn parse_acceptance_payload(data: &[u8], target: &[u8;32]) -> Result<(Vec<[u8;32]>, bool), String> {
+    // Success tag + Serializable payload length + response version, followed
+    // by Borsh Vec<Hash>, Vec<Hash>, Vec<RpcAcceptedTransactionIds>.
+    let mut r = Cursor::new(data);
+    if br_u8(&mut r)? != 1 { return Err("Invalid acceptance response tag".into()); }
+    let len = br_u32(&mut r)? as usize;
+    if len != data.len().saturating_sub(5) || br_u16(&mut r)? != 1 { return Err("Invalid acceptance envelope".into()); }
+    fn hashes(r: &mut Cursor<&[u8]>) -> Result<Vec<[u8;32]>, String> {
+        let n = br_u32(r)? as usize;
+        if n > 1_000_000 || n > r.get_ref().len().saturating_sub(r.position() as usize) / 32 {
+            return Err("Invalid acceptance collection".into());
+        }
+        (0..n).map(|_| <[u8;32]>::deserialize_reader(r).map_err(|e| e.to_string())).collect()
+    }
+    let _removed = hashes(&mut r)?;
+    let added = hashes(&mut r)?;
+    let n = br_u32(&mut r)? as usize;
+    if n != added.len() { return Err("Acceptance chain/IDs mismatch".into()); }
+    let mut found = false;
+    for expected in &added {
+        let block = <[u8;32]>::deserialize_reader(&mut r).map_err(|e| e.to_string())?;
+        if &block != expected { return Err("Acceptance block mismatch".into()); }
+        found |= hashes(&mut r)?.contains(target);
+    }
+    if r.position() as usize != data.len() { return Err("Trailing acceptance data".into()); }
+    Ok((added, found))
+}
+
+#[cfg(test)]
+mod acceptance_tests {
+    use super::*;
+    #[test]
+    fn acceptance_requires_exact_id_chain_and_complete_envelope() {
+        // rpc/core/model/message.rs: GetVirtualChainFromBlockResponse::serialize;
+        // RpcAcceptedTransactionIds is Borsh, not a nested Serializable wrapper.
+        let block = [7u8;32]; let tx = [8u8;32];
+        let mut payload = 1u16.to_le_bytes().to_vec();
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes()); payload.extend_from_slice(&block);
+        payload.extend_from_slice(&1u32.to_le_bytes()); payload.extend_from_slice(&block);
+        payload.extend_from_slice(&1u32.to_le_bytes()); payload.extend_from_slice(&tx);
+        let mut envelope = vec![1]; envelope.extend_from_slice(&(payload.len() as u32).to_le_bytes()); envelope.extend(payload);
+        assert_eq!(parse_acceptance_payload(&envelope,&tx).unwrap(),(vec![block],true));
+        assert!(!parse_acceptance_payload(&envelope,&[9;32]).unwrap().1);
+        for n in 0..envelope.len() { assert!(parse_acceptance_payload(&envelope[..n],&tx).is_err()); }
+        let mut wrong=envelope.clone(); wrong[51]^=1; // accepting block differs from added chain
+        assert!(parse_acceptance_payload(&wrong,&tx).is_err());
+        let mut wrong=envelope.clone();wrong[0]=0;assert!(parse_acceptance_payload(&wrong,&tx).is_err());
+        let mut wrong=envelope.clone();wrong.push(0);assert!(parse_acceptance_payload(&wrong,&tx).is_err());
+    }
+}
+
 /// Search recent blocks for a TX that spends a specific outpoint,
 /// then extract the preimage from the sig_script.
 ///

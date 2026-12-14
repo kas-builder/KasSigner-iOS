@@ -85,7 +85,6 @@ private enum AddressChain: String, CaseIterable, Identifiable {
 
 struct ReceiveView: View {
     @Environment(\.colorScheme) private var colorScheme
-    @ScaledMetric(relativeTo: .body) private var addressFontSize: CGFloat = 15.5
     @EnvironmentObject private var syncService: WalletSyncService
     @EnvironmentObject private var walletStore: WalletStore
     @EnvironmentObject private var engine: KasSignerEngine
@@ -228,7 +227,7 @@ struct ReceiveView: View {
                         copyCurrentAddress()
                     } label: {
                         Text(twoLineAddress)
-                            .font(.system(size: addressFontSize, weight: .regular, design: .monospaced))
+                            .font(.body.monospaced())
                             .foregroundStyle(.primary)
                             .multilineTextAlignment(.center)
                             .fixedSize(horizontal: false, vertical: true)
@@ -237,12 +236,7 @@ struct ReceiveView: View {
                     }
                     .buttonStyle(SubtlePressButtonStyle())
                     .accessibilityHint("Copies the full receive address")
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .background(
-                        .thinMaterial,
-                        in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    )
+                    .modifier(AppAddressBubble())
 
                     if addressChain == .receive {
                         Toggle("Open to Fresh Address", isOn: $preferences.opensToFreshAddress)

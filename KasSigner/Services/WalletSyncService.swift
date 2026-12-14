@@ -2780,3 +2780,394 @@ final class WalletSyncService: ObservableObject {
         return "\(stage) failed. \(detail)"
     }
 }
+
+/// Authenticated historical body, without a claim of node acceptance or live funds.
+struct ExternalPendingWithdrawalCandidate: Decodable, Equatable {
+    let transactionID: String
+    let sourceOutpoint: String
+    let destinationAddress: String
+    let pendingAddress: String
+    let amount: UInt64
+    let covenantID: String
+    var outpoint: String { "\(transactionID):0" }
+    var pendingRecord: ProtectedVault.PendingWithdrawal {
+        .init(destinationAddress: destinationAddress, pendingAddress: pendingAddress,
+              transactionID: transactionID, outputIndex: 0, covenantID: covenantID, amountSompi: amount)
+    }
+    enum CodingKeys: String, CodingKey {
+        case transactionID = "transaction_id", sourceOutpoint = "source_outpoint"
+        case destinationAddress = "destination_address", pendingAddress = "pending_address"
+        case amount, covenantID = "covenant_id"
+    }
+}
+
+struct VerifiedExternalPendingLifecycle: Equatable {
+    let candidate: ExternalPendingWithdrawalCandidate
+    let completion: VerifiedExternalPendingCompletion
+}
+
+struct VerifiedExternalPendingWithdrawal: Decodable, Equatable {
+    let transactionID: String
+    let sourceOutpoint: String
+    let destinationAddress: String
+    let pendingAddress: String
+    let amount: UInt64
+    let scriptPublicKey: [UInt8]
+    let covenantID: String
+    let pendingBlockDAAScore: UInt64
+    var outpoint: String { "\(transactionID):0" }
+    enum CodingKeys: String, CodingKey {
+        case transactionID = "transaction_id", sourceOutpoint = "source_outpoint"
+        case destinationAddress = "destination_address", pendingAddress = "pending_address"
+        case amount, scriptPublicKey = "script_public_key", covenantID = "covenant_id"
+        case pendingBlockDAAScore = "pending_block_daa_score"
+    }
+}
+
+struct VerifiedExternalPendingCompletion: Decodable, Equatable {
+    let transactionID: String
+    let sourceOutpoint: String
+    let outcome: ProtectedVault.PendingWithdrawal.CompletionOutcome
+    enum CodingKeys: String, CodingKey {
+        case transactionID = "transaction_id", sourceOutpoint = "source_outpoint", outcome
+    }
+}
+
+struct VerifiedExternalRootCompletion: Decodable, Equatable {
+    enum Outcome: String, Decodable { case approved, recovery }
+    let transactionID: String
+    let sourceOutpoint: String
+    let outcome: Outcome
+    enum CodingKeys: String, CodingKey {
+        case transactionID = "transaction_id", sourceOutpoint = "source_outpoint", outcome
+    }
+}
+
+struct VerifiedExternalTimeLockedClaim: Decodable, Equatable {
+    let transactionID: String
+    let sourceOutpoint: String
+    enum CodingKeys: String, CodingKey { case transactionID = "transaction_id", sourceOutpoint = "source_outpoint" }
+}
+
+enum ExternalVaultDiscoveryError: LocalizedError {
+    case incompleteHistory, changedDuringRefresh, missingPendingOutput, claimVerificationPending
+    var errorDescription: String? {
+        switch self {
+        case .incompleteHistory: "Vault history is incomplete. Retry to verify pending withdrawals."
+        case .claimVerificationPending: "The vault spend is not yet verified. Retry after the node and history service update."
+        case .changedDuringRefresh: "Vault or network changed during refresh. Refresh again."
+        case .missingPendingOutput: "The pending output is not currently visible on the node. Refresh to verify its status."
+        }
+    }
+}
+
+/// Indexer data supplies hints only. Complete bodies are hashed and the exact
+/// live output is verified by the configured node before a result is returned.
+@MainActor
+struct ExternalVaultDiscoveryClient {
+    let network: KaspaNetwork
+    let session: URLSession
+    let cachedBody: ((String) async throws -> String?)?
+    let fetchBody: ((String, [String]) async throws -> String)?
+    let fetch: ((URLRequest) async throws -> (Data, HTTPURLResponse))?
+    init(network: KaspaNetwork = .testnet10, session: URLSession = .shared, cachedBody: ((String) async throws -> String?)? = nil, fetchBody: ((String, [String]) async throws -> String)? = nil, fetch: ((URLRequest) async throws -> (Data, HTTPURLResponse))? = nil) {
+        self.network = network; self.session = session; self.cachedBody = cachedBody; self.fetchBody = fetchBody; self.fetch = fetch
+    }
+    struct Hint: Decodable {
+        let transactionID: String?
+        let blockHashes: [String]?
+        let inputs: [IndexedTransactionInput]?
+        enum CodingKeys: String, CodingKey {
+            case transactionID = "transaction_id", blockHashes = "block_hash", inputs
+        }
+    }
+    nonisolated static func validID(_ id: String) -> Bool { id.count == 64 && id.allSatisfy(\.isHexDigit) }
+
+    func history(address: String) async throws -> [Hint] {
+        guard address.hasPrefix(network.addressPrefix) else { throw ExternalVaultDiscoveryError.incompleteHistory }
+        var cursor: String?
+        var seen = Set<String>()
+        var result: [Hint] = []
+        for _ in 0..<100 {
+            try Task.checkCancellation()
+            let (data, response) = try await request(KaspaIndexerAPI.historyPage(address: address, network: network, before: cursor))
+            let page = try JSONDecoder().decode([Hint].self, from: data)
+            guard page.allSatisfy({ $0.transactionID.map(Self.validID) == true && $0.inputs != nil }) else {
+                throw ExternalVaultDiscoveryError.incompleteHistory
+            }
+            result.append(contentsOf: page)
+            guard let next = response.value(forHTTPHeaderField: "X-Next-Page-Before"), !next.isEmpty else { return result }
+            guard UInt64(next) != nil, seen.insert(next).inserted else { throw ExternalVaultDiscoveryError.incompleteHistory }
+            cursor = next
+        }
+        throw ExternalVaultDiscoveryError.incompleteHistory
+    }
+
+    func discover(vault: ProtectedVault,
+                  inspectMissing: ((String, String, String, String, [String]) async throws -> Void)? = nil,
+                  verify: (String, String, String, String) async throws -> VerifiedExternalPendingWithdrawal?) async throws -> [VerifiedExternalPendingWithdrawal] {
+        guard let address = vault.vaultAddress, address.hasPrefix(network.addressPrefix),
+              let root = vault.redeemScriptHex else { throw ExternalVaultDiscoveryError.incompleteHistory }
+        let hints = try await history(address: address)
+        var blocks: [String: [[String: Any]]] = [:]
+        var found: [String: VerifiedExternalPendingWithdrawal] = [:]
+        for hint in hints {
+            try Task.checkCancellation()
+            guard let id = hint.transactionID?.lowercased() else { throw ExternalVaultDiscoveryError.incompleteHistory }
+            guard let inputs = hint.inputs else { throw ExternalVaultDiscoveryError.incompleteHistory }
+            // Missing resolved addresses cannot silently classify a spend as a deposit.
+            guard inputs.allSatisfy({ $0.previousOutpointAddress != nil }) else { throw ExternalVaultDiscoveryError.incompleteHistory }
+            guard inputs.contains(where: { $0.previousOutpointAddress?.caseInsensitiveCompare(address) == .orderedSame }) else { continue }
+            let spend = try await body(id: id, hint: hint, blocks: &blocks)
+            guard let rawInputs = spend["inputs"] as? [[String: Any]], rawInputs.count == 1,
+                  let outpoint = rawInputs[0]["previousOutpoint"] as? [String: Any],
+                  let sourceID = outpoint["transactionId"] as? String, Self.validID(sourceID) else {
+                throw ExternalVaultDiscoveryError.incompleteHistory
+            }
+            let parent = try await body(id: sourceID, hint: nil, blocks: &blocks)
+            let parentJSON = try Self.encodeBody(parent)
+            let spendJSON = try Self.encodeBody(spend)
+            if let candidate = try await verify(root, parentJSON, spendJSON, id) {
+                guard candidate.transactionID.caseInsensitiveCompare(id) == .orderedSame,
+                      candidate.pendingAddress.hasPrefix(network.addressPrefix),
+                      candidate.destinationAddress.hasPrefix(network.addressPrefix),
+                      candidate.pendingBlockDAAScore > 0 else { throw ExternalVaultDiscoveryError.incompleteHistory }
+                if let previous = found[candidate.outpoint], previous != candidate { throw ExternalVaultDiscoveryError.incompleteHistory }
+                found[candidate.outpoint] = candidate
+            } else if let inspectMissing {
+                try await inspectMissing(root, parentJSON, spendJSON, id, hint.blockHashes ?? [])
+            }
+        }
+        return found.values.sorted { $0.outpoint < $1.outpoint }
+    }
+
+    /// Only missing *known* pending outputs are investigated. Absence, indexer
+    /// status and block inclusion cannot complete a record without node acceptance.
+    func discoverCompletions(vault: ProtectedVault, missing: [ProtectedVault.PendingWithdrawal],
+        verify: (ProtectedVault.PendingWithdrawal, String, String, String, String) async throws -> VerifiedExternalPendingCompletion?) async throws -> [VerifiedExternalPendingCompletion] {
+        var blocks: [String: [[String: Any]]] = [:]
+        var histories: [String: [Hint]] = [:]
+        var found: [VerifiedExternalPendingCompletion] = []
+        for pending in missing {
+            guard let source = pending.pendingOutpoint else { throw ExternalVaultDiscoveryError.incompleteHistory }
+            if histories[pending.pendingAddress] == nil { histories[pending.pendingAddress] = try await history(address: pending.pendingAddress) }
+            let parent = try await body(id: pending.transactionID, hint: nil, blocks: &blocks)
+            var matches: [VerifiedExternalPendingCompletion] = []
+            for hint in histories[pending.pendingAddress] ?? [] {
+                try Task.checkCancellation()
+                guard let inputs = hint.inputs, inputs.allSatisfy({ $0.previousOutpointAddress != nil }) else { throw ExternalVaultDiscoveryError.incompleteHistory }
+                guard inputs.contains(where: { $0.previousOutpointAddress?.caseInsensitiveCompare(pending.pendingAddress) == .orderedSame }) else { continue }
+                guard let id = hint.transactionID, let hashes = hint.blockHashes, !hashes.isEmpty,
+                      hashes.count <= 100, hashes.allSatisfy(Self.validID) else { throw ExternalVaultDiscoveryError.incompleteHistory }
+                let spend = try await body(id: id, hint: hint, blocks: &blocks)
+                guard let raw = spend["inputs"] as? [[String: Any]] else { throw ExternalVaultDiscoveryError.incompleteHistory }
+                // Same-address siblings are separate withdrawals; inspect the exact outpoint.
+                let spendsSource = raw.contains { input in
+                    guard let outpoint = input["previousOutpoint"] as? [String: Any],
+                          let tx = outpoint["transactionId"] as? String else { return false }
+                    let index = (outpoint["index"] as? NSNumber)?.stringValue ?? outpoint["index"] as? String
+                    return "\(tx):\(index ?? "")".caseInsensitiveCompare(source) == .orderedSame
+                }
+                guard spendsSource else { continue }
+                for hash in hashes {
+                    if let completion = try await verify(pending, Self.encodeBody(parent), Self.encodeBody(spend), id, hash) {
+                        guard completion.transactionID.caseInsensitiveCompare(id) == .orderedSame,
+                              completion.sourceOutpoint.caseInsensitiveCompare(source) == .orderedSame else { throw ExternalVaultDiscoveryError.incompleteHistory }
+                        if !matches.contains(completion) { matches.append(completion) }
+                        break
+                    }
+                }
+            }
+            guard matches.count == 1 else { throw ExternalVaultDiscoveryError.missingPendingOutput }
+            found.append(matches[0])
+        }
+        return found
+    }
+
+    /// Recover exact source identities for old receipts as well as the new journal.
+    /// Body authentication is mandatory even when the source is now live again.
+    func inspectRecordedRoots(vault: ProtectedVault,
+        inspect: (String, String, String, String) async throws -> VerifiedExternalRootCompletion) async throws -> [VerifiedExternalRootCompletion] {
+        var ids = Set((vault.spendReceipts ?? []).filter {
+            $0.invalidatedAt == nil && ($0.kind == .approved || $0.kind == .recovery)
+        }.map(\.transactionID))
+        if let legacy = vault.approvedWithdrawalTransactionID,
+           !(vault.spendReceipts ?? []).contains(where: { $0.transactionID.caseInsensitiveCompare(legacy) == .orderedSame }) { ids.insert(legacy) }
+        var blocks: [String:[[String:Any]]] = [:], result: [VerifiedExternalRootCompletion] = []
+        for id in ids.sorted() {
+            guard Self.validID(id) else { throw ExternalVaultDiscoveryError.incompleteHistory }
+            let spend = try await body(id: id, hint: nil, blocks: &blocks)
+            guard let inputs = spend["inputs"] as? [[String:Any]], inputs.count == 1,
+                  let point = inputs[0]["previousOutpoint"] as? [String:Any], let parentID = point["transactionId"] as? String,
+                  let index = (point["index"] as? NSNumber)?.stringValue ?? point["index"] as? String,
+                  UInt32(index) != nil else { throw ExternalVaultDiscoveryError.incompleteHistory }
+            let source = "\(parentID.lowercased()):\(index)"
+            let parent = try await body(id: parentID, hint: nil, blocks: &blocks)
+            let proof = try await inspect(Self.encodeBody(parent), Self.encodeBody(spend), id, source)
+            guard proof.transactionID.caseInsensitiveCompare(id) == .orderedSame,
+                  proof.sourceOutpoint.caseInsensitiveCompare(source) == .orderedSame,
+                  (vault.spendReceipts ?? []).filter({ $0.transactionID.caseInsensitiveCompare(id) == .orderedSame }).allSatisfy({
+                      $0.sourceOutpoint.caseInsensitiveCompare(source) == .orderedSame
+                  }) else { throw ExternalVaultDiscoveryError.incompleteHistory }
+            result.append(proof)
+        }
+        return result
+    }
+
+    func discoverRootCompletions(vault: ProtectedVault, missing: Set<String>,
+        verify: (String, String, String, String, String) async throws -> VerifiedExternalRootCompletion?) async throws -> [VerifiedExternalRootCompletion] {
+        guard let address = vault.vaultAddress, address.hasPrefix(network.addressPrefix) else { throw ExternalVaultDiscoveryError.incompleteHistory }
+        let hints = try await history(address: address)
+        var blocks: [String: [[String: Any]]] = [:]
+        var found: [String: VerifiedExternalRootCompletion] = [:]
+        for hint in hints {
+            try Task.checkCancellation()
+            guard let inputs = hint.inputs, inputs.allSatisfy({ $0.previousOutpointAddress != nil }) else { throw ExternalVaultDiscoveryError.incompleteHistory }
+            guard inputs.contains(where: { $0.previousOutpointAddress?.caseInsensitiveCompare(address) == .orderedSame }) else { continue }
+            guard let id = hint.transactionID, let hashes = hint.blockHashes, !hashes.isEmpty,
+                  hashes.count <= 100, hashes.allSatisfy(Self.validID) else { throw ExternalVaultDiscoveryError.incompleteHistory }
+            let spend = try await body(id: id, hint: hint, blocks: &blocks)
+            guard let raw = spend["inputs"] as? [[String: Any]], raw.count == 1,
+                  let outpoint = raw[0]["previousOutpoint"] as? [String: Any],
+                  let sourceID = outpoint["transactionId"] as? String, Self.validID(sourceID),
+                  let sourceIndex = (outpoint["index"] as? NSNumber)?.stringValue ?? outpoint["index"] as? String else {
+                throw ExternalVaultDiscoveryError.incompleteHistory
+            }
+            let source = "\(sourceID.lowercased()):\(sourceIndex)"
+            guard missing.contains(source) else { continue }
+            // A delay-start is not a terminal spend. Entirely missed pending
+            // lifecycles remain an explicit incomplete-history failure.
+            guard let outputs = spend["outputs"] as? [[String: Any]], outputs.count == 1,
+                  let spk = outputs[0]["scriptPublicKey"] as? [String: Any],
+                  let script = spk["scriptPublicKey"] as? String else { throw ExternalVaultDiscoveryError.incompleteHistory }
+            guard script.count == 68, script.hasPrefix("20"), script.hasSuffix("ac") else { continue }
+            let parent = try await body(id: sourceID, hint: nil, blocks: &blocks)
+            for hash in hashes {
+                if let completion = try await verify(Self.encodeBody(parent), Self.encodeBody(spend), id, source, hash) {
+                    guard completion.transactionID.caseInsensitiveCompare(id) == .orderedSame,
+                          completion.sourceOutpoint == source else { throw ExternalVaultDiscoveryError.incompleteHistory }
+                    if let previous = found[source], previous != completion { throw ExternalVaultDiscoveryError.incompleteHistory }
+                    found[source] = completion
+                    break
+                }
+            }
+        }
+        guard Set(found.keys) == missing else { throw ExternalVaultDiscoveryError.incompleteHistory }
+        return found.values.sorted { $0.sourceOutpoint < $1.sourceOutpoint }
+    }
+
+    func discoverTimeLockedClaim(draft: TimeLockedVaultSetupDraft,
+        verify: (String, String, String, String) async throws -> VerifiedExternalTimeLockedClaim?) async throws -> VerifiedExternalTimeLockedClaim? {
+        guard let address = draft.vaultAddress, address.hasPrefix(network.addressPrefix),
+              let funding = draft.fundingTransactionID, Self.validID(funding) else { throw ExternalVaultDiscoveryError.incompleteHistory }
+        var blocks: [String: [[String: Any]]] = [:]
+        let parent = try await body(id: funding, hint: nil, blocks: &blocks)
+        let hints = try await history(address: address)
+        var found: VerifiedExternalTimeLockedClaim?
+        for hint in hints {
+            try Task.checkCancellation()
+            guard let inputs = hint.inputs, inputs.allSatisfy({ $0.previousOutpointAddress != nil }) else { throw ExternalVaultDiscoveryError.incompleteHistory }
+            guard inputs.contains(where: { $0.previousOutpointAddress?.caseInsensitiveCompare(address) == .orderedSame }) else { continue }
+            guard let id = hint.transactionID, let hashes = hint.blockHashes, !hashes.isEmpty,
+                  hashes.count <= 100, hashes.allSatisfy(Self.validID) else { throw ExternalVaultDiscoveryError.incompleteHistory }
+            let spend = try await body(id: id, hint: hint, blocks: &blocks)
+            guard let raw = spend["inputs"] as? [[String:Any]], raw.count == 1,
+                  let outpoint = raw[0]["previousOutpoint"] as? [String:Any],
+                  let sourceID = outpoint["transactionId"] as? String,
+                  let indexText = (outpoint["index"] as? NSNumber)?.stringValue ?? outpoint["index"] as? String,
+                  let index = UInt32(indexText) else { throw ExternalVaultDiscoveryError.incompleteHistory }
+            guard sourceID.caseInsensitiveCompare(funding) == .orderedSame,
+                  draft.fundingOutputIndex == nil || draft.fundingOutputIndex == index else { continue }
+            let source = "\(funding.lowercased()):\(index)"
+            for hash in hashes {
+                if let claim = try await verify(Self.encodeBody(parent), Self.encodeBody(spend), id, hash) {
+                    guard claim.transactionID.caseInsensitiveCompare(id) == .orderedSame,
+                          claim.sourceOutpoint == source else { throw ExternalVaultDiscoveryError.incompleteHistory }
+                    if let previous = found, previous != claim { throw ExternalVaultDiscoveryError.incompleteHistory }
+                    found = claim
+                    break
+                }
+            }
+        }
+        return found
+    }
+
+    private func body(id: String, hint: Hint?, blocks: inout [String: [[String: Any]]]) async throws -> [String: Any] {
+        for transactions in blocks.values {
+            if let cached = transactions.first(where: {
+                (($0["verboseData"] as? [String: Any])?["transactionId"] as? String)?.caseInsensitiveCompare(id) == .orderedSame
+            }) { return cached }
+        }
+        if let json = try await cachedBody?(id) {
+            guard let data = json.data(using: .utf8), data.count <= 20_000_000,
+                  let transaction = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw ExternalVaultDiscoveryError.incompleteHistory
+            }
+            var cached = transaction
+            cached["verboseData"] = ["transactionId": id]
+            blocks[id, default: []].append(cached)
+            return cached
+        }
+        let metadata: Hint
+        if let hint { metadata = hint }
+        else {
+            let (data, _) = try await request(KaspaIndexerAPI.transaction(id: id, network: network))
+            metadata = try JSONDecoder().decode(Hint.self, from: data)
+            guard metadata.transactionID?.caseInsensitiveCompare(id) == .orderedSame else { throw ExternalVaultDiscoveryError.incompleteHistory }
+        }
+        guard let hashes = metadata.blockHashes, !hashes.isEmpty, hashes.count <= 100,
+              hashes.allSatisfy(Self.validID) else { throw ExternalVaultDiscoveryError.incompleteHistory }
+        if let fetchBody {
+            let json = try await fetchBody(id, hashes)
+            guard let data = json.data(using: .utf8), data.count <= 20_000_000,
+                  let transaction = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw ExternalVaultDiscoveryError.incompleteHistory
+            }
+            // The node reader recomputes the requested ID. Retain it solely as
+            // a per-refresh body cache; acceptance remains a separate proof.
+            var cached = transaction
+            cached["verboseData"] = ["transactionId": id]
+            blocks[hashes[0], default: []].append(cached)
+            return cached
+        }
+        for hash in hashes {
+            if blocks[hash] == nil {
+                var components = URLComponents(url: KaspaIndexerAPI.baseURL(network: network).appending(path: "blocks").appending(path: hash), resolvingAgainstBaseURL: false)!
+                components.queryItems = [URLQueryItem(name: "includeTransactions", value: "true")]
+                let (data, _) = try await request(URLRequest(url: components.url!))
+                guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let transactions = object["transactions"] as? [[String: Any]] else { throw ExternalVaultDiscoveryError.incompleteHistory }
+                blocks[hash] = transactions
+            }
+            if let transaction = blocks[hash]?.first(where: {
+                (($0["verboseData"] as? [String: Any])?["transactionId"] as? String)?.caseInsensitiveCompare(id) == .orderedSame
+            }) { return transaction }
+        }
+        throw ExternalVaultDiscoveryError.incompleteHistory
+    }
+
+    static func encodeBody(_ body: [String: Any]) throws -> String {
+        // NSNumber retains UInt64 exactly. Convert integers to decimal strings
+        // before crossing JS, where Number cannot preserve all u64 values.
+        func preserve(_ value: Any) -> Any {
+            if let object = value as? [String: Any] { return object.mapValues(preserve) }
+            if let array = value as? [Any] { return array.map(preserve) }
+            if let number = value as? NSNumber { return number.stringValue }
+            return value
+        }
+        let data = try JSONSerialization.data(withJSONObject: preserve(body), options: [.sortedKeys])
+        guard let json = String(data: data, encoding: .utf8) else { throw ExternalVaultDiscoveryError.incompleteHistory }
+        return json
+    }
+    private func request(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try Task.checkCancellation()
+        var request = request; request.timeoutInterval = 30
+        let data: Data
+        let response: URLResponse
+        if let fetch { (data, response) = try await fetch(request) }
+        else { (data, response) = try await session.data(for: request) }
+        try Testnet10AddressActivityClient.validate(response)
+        guard data.count <= 20_000_000, let response = response as? HTTPURLResponse else { throw ExternalVaultDiscoveryError.incompleteHistory }
+        return (data, response)
+    }
+}

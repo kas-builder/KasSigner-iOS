@@ -23,11 +23,11 @@ use kaspa_txscript::{
 };
 use kaspa_txscript_errors::TxScriptError;
 use kassee_web::{
-    build_protected_vault_pending_script, build_protected_vault_script,
-    build_protected_vault_script_with_destinations,
-    build_protected_vault_pending_script_with_recovery,
-    build_protected_vault_script_with_recovery,
-    build_time_locked_destination_script,
+    build_protected_vault_pending_script, build_protected_vault_pending_script_v3,
+    build_protected_vault_pending_script_with_recovery, build_protected_vault_script,
+    build_protected_vault_script_v3, build_protected_vault_script_with_destinations,
+    build_protected_vault_script_with_recovery, build_time_locked_destination_script,
+    build_time_locked_destination_script_v2,
 };
 use secp256k1::{Keypair, Message, SecretKey};
 
@@ -36,6 +36,946 @@ const FEE: u64 = 100_000;
 const MAX_FEE: u64 = 200_000;
 const DELAY_DAA: u64 = 600;
 const UNLOCK_DAA: u64 = 10_000;
+
+fn recovery_keypair() -> Keypair {
+    Keypair::from_secret_key(
+        secp256k1::SECP256K1,
+        &SecretKey::from_slice(&[31; 32]).unwrap(),
+    )
+}
+
+#[test]
+fn versioned_transaction_builders_sign_and_execute_both_contract_generations() {
+    // Public test vector, with distinct derivation keys for the signing paths.
+    let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let key = |index| {
+        let secret = kassee_web::testnet_test_vector_private_key(mnemonic, 0, index).unwrap();
+        Keypair::from_secret_key(secp256k1::SECP256K1, &SecretKey::from_slice(&secret).unwrap())
+    };
+    let owner = key(0).x_only_public_key().0.serialize();
+    let recovery = key(1).x_only_public_key().0.serialize();
+    let recovery_spk = p2pk_spk_from_key(&recovery);
+    let approved_spk = p2pk_spk_from_key(&key(2).x_only_public_key().0.serialize());
+    let destination_spk = p2pk_spk_from_key(&key(3).x_only_public_key().0.serialize());
+    let address = |spk: &ScriptPublicKey| kassee_web::encode_p2pk_address(
+        &hex::encode(&versioned(spk)[3..35]), Some("testnet-10".into())).unwrap();
+    let approved = address(&approved_spk);
+    let destination = address(&destination_spk);
+    let recovery_address = address(&recovery_spk);
+    let approved_json = serde_json::to_string(&vec![&approved]).unwrap();
+    let covenant_id = Hash::from_u64_word(42);
+    let fee = 500_000;
+    let cap = 10_000_000;
+    let utxo = |entry: &UtxoEntry, amount| serde_json::json!({
+        "tx_id": Hash::from_u64_word(1).to_string(), "index": 0, "amount": amount,
+        "script_public_key": entry.script_public_key.script(),
+        "block_daa_score": 1_000, "covenant_id": covenant_id.to_string(),
+    }).to_string();
+    for version in [2, 3] {
+        let amount = if version == 3 { 10_100_000 } else { 30_000_000 };
+        let script = if version == 3 {
+            build_protected_vault_script_v3(&owner, &[versioned(&approved_spk)],
+                &versioned(&recovery_spk), DELAY_DAA, cap).unwrap()
+        } else {
+            build_protected_vault_script_with_recovery(&owner, &[versioned(&approved_spk)],
+                &versioned(&recovery_spk), DELAY_DAA, cap, true).unwrap()
+        };
+        let pending = if version == 3 {
+            build_protected_vault_pending_script_v3(&owner, &versioned(&destination_spk),
+                &versioned(&recovery_spk), DELAY_DAA, cap).unwrap()
+        } else {
+            build_protected_vault_pending_script_with_recovery(&owner, &versioned(&destination_spk),
+                &versioned(&recovery_spk), DELAY_DAA, cap).unwrap()
+        };
+        let entry = UtxoEntry::new(amount, pay_to_script_hash_script(&script), 1_000, false, Some(covenant_id));
+        for (path, target, output, signer_index) in [
+            ("approved", &approved, approved_spk.clone(), 0),
+            ("emergency", &recovery_address, recovery_spk.clone(), 1),
+            ("beginDelay", &destination, pay_to_script_hash_script(&pending), 0),
+        ] {
+            let wire = kassee_web::create_protected_vault_versioned_spend_pskb(&utxo(&entry, amount),
+                &hex::encode(owner), &approved_json, &recovery_address, target, DELAY_DAA,
+                true, path, fee, version).unwrap();
+            let signed = kassee_web::sign_testnet10_vault_v2_pskb(&wire, mnemonic, 0, signer_index).unwrap();
+            assert!(kassee_web::pskt_verify_protected_vault_approved_signature(&signed).unwrap());
+            let mut tx = transaction(output, amount - fee, 0, covenant_id);
+            tx.inputs[0].signature_script = kassee_web::finalized_v2_sigscript_native(&signed).unwrap();
+            tx.finalize();
+            assert_policy_matches_production(&wire, &signed, &tx, &entry);
+            assert!(run_vm(&tx, &entry).is_ok(), "version {version}, path {path}");
+            if path != "beginDelay" { assert_recipient_can_spend_terminal_output(&tx, if path == "approved" { 2 } else { 1 }); }
+            else { assert_external_pending_candidate(&tx, &entry, &script, &versioned(&destination_spk)); }
+        }
+        let entry = UtxoEntry::new(amount - fee, pay_to_script_hash_script(&pending), 1_000, false, Some(covenant_id));
+        for (path, output, sequence, signer_index) in [
+            ("mature", destination_spk.clone(), DELAY_DAA, 0),
+            ("cancel", recovery_spk.clone(), 0, 1),
+        ] {
+            let wire = kassee_web::create_protected_vault_versioned_pending_spend_pskb(
+                &utxo(&entry, amount - fee), &hex::encode(owner), &recovery_address,
+                &destination, DELAY_DAA, path, fee, version).unwrap();
+            let signed = kassee_web::sign_testnet10_vault_v2_pskb(&wire, mnemonic, 0, signer_index).unwrap();
+            assert!(kassee_web::pskt_verify_protected_vault_approved_signature(&signed).unwrap());
+            let mut tx = transaction(output, amount - 2 * fee, sequence, covenant_id);
+            tx.inputs[0].signature_script = kassee_web::finalized_v2_sigscript_native(&signed).unwrap();
+            tx.finalize();
+            assert_policy_matches_production(&wire, &signed, &tx, &entry);
+            assert!(run_vm(&tx, &entry).is_ok(), "version {version}, path {path}");
+            assert_recipient_can_spend_terminal_output(&tx, if path == "mature" { 3 } else { 1 });
+        }
+    }
+    for version in [1, 2] {
+        let amount = if version == 2 { 5_000_000 } else { 30_000_000 };
+        let script = if version == 2 {
+            build_time_locked_destination_script_v2(&owner, &versioned(&destination_spk), UNLOCK_DAA, cap, &[3; 8]).unwrap()
+        } else {
+            build_time_locked_destination_script(&owner, &versioned(&destination_spk), UNLOCK_DAA, cap, &[3; 8]).unwrap()
+        };
+        let entry = UtxoEntry::new(amount, pay_to_script_hash_script(&script), 1_000, false, Some(covenant_id));
+        let wire = kassee_web::create_time_locked_claim_pskb_versioned(&utxo(&entry, amount),
+            &hex::encode(owner), &destination, UNLOCK_DAA, &hex::encode([3; 8]), fee, version).unwrap();
+        let signed = kassee_web::sign_testnet10_time_locked_claim_pskb(&wire, mnemonic, 0).unwrap();
+        assert!(kassee_web::pskt_verify_protected_vault_approved_signature(&signed).unwrap());
+        let mut tx = transaction(destination_spk.clone(), amount - fee, 0, covenant_id);
+        tx.lock_time = UNLOCK_DAA;
+        tx.outputs[0].covenant = None;
+        tx.inputs[0].signature_script = kassee_web::finalized_v2_sigscript_native(&signed).unwrap();
+        tx.finalize();
+        assert_policy_matches_production(&wire, &signed, &tx, &entry);
+        assert!(run_vm(&tx, &entry).is_ok(), "time-lock version {version}");
+        assert_recipient_can_spend_terminal_output(&tx, 3);
+    }
+}
+
+// A linked second transaction consumes the actual terminal output/outpoint.
+// Its ordinary signature must work with the real tagged UTXO and no new binding.
+fn assert_recipient_can_spend_terminal_output(parent: &Transaction, recipient_index: u32) {
+    let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let output = &parent.outputs[0];
+    let entry = UtxoEntry::new(output.value, output.script_public_key.clone(), 2_000, false,
+        output.covenant.as_ref().map(|c| c.covenant_id));
+    let outpoint = TransactionOutpoint::new(parent.id(), 0);
+    let target = p2pk_spk_from_key(&recovery_keypair().x_only_public_key().0.serialize());
+    let amount = output.value - 100_000;
+    let object = serde_json::json!([{
+        "global":{"version":0,"txVersion":0,"inputCount":1,"outputCount":1,"fallbackLockTime":0,"proprietaries":{}},
+        "inputs":[{"utxoEntry":{"amount":entry.amount,"scriptPublicKey":hex::encode(versioned(&entry.script_public_key)),
+            "blockDaaScore":entry.block_daa_score,"isCoinbase":false,"covenantId":entry.covenant_id.map(|id|id.to_string())},
+            "previousOutpoint":{"transactionId":parent.id().to_string(),"index":0},"sequence":0,"sigOpCount":1,
+            "sighashType":1,"partialSigs":{},"redeemScript":null,
+            "proprietaries":{"kasSignerDerivation":{"chain":"receive","index":recipient_index}}}],
+        "outputs":[{"amount":amount,"scriptPublicKey":hex::encode(versioned(&target)),"proprietaries":{}}]
+    }]);
+    let mut wire = b"PSKB".to_vec();
+    wire.extend_from_slice(hex::encode(serde_json::to_vec(&object).unwrap()).as_bytes());
+    let signed = kassee_web::sign_testnet10_funding_pskb(&hex::encode(wire), mnemonic).unwrap();
+    kassee_web::verify_standard_p2pk_signatures_native(&signed).unwrap();
+    let input = TransactionInput::new(outpoint, kassee_web::finalized_v2_sigscript_native(&signed).unwrap(), 0, 1);
+    let next = Transaction::new(0, vec![input], vec![TransactionOutput::new(amount, target)],
+        0, SubnetworkId::default(), 0, vec![]);
+    assert!(run_vm(&next, &entry).is_ok(), "Recipient cannot spend terminal vault output");
+    let mut wrong = next.clone();
+    wrong.inputs[0].signature_script[1] ^= 1;
+    wrong.finalize();
+    assert!(run_vm(&wrong, &entry).is_err(), "Bad recipient signature must fail");
+}
+
+fn assert_external_pending_candidate(tx: &Transaction, entry: &UtxoEntry, root: &[u8], destination: &[u8]) {
+    let original = &tx.inputs[0].signature_script;
+    let output = tx.outputs[0].script_public_key.script();
+    let inspect = |script: &[u8], output: &[u8]| kassee_web::inspect_pending_candidate_native(root, script, output);
+    assert_eq!(inspect(original, output).unwrap(), destination);
+    // OP_PUSHDATA4 and nonminimal OP_PUSHDATA1 both preserve the real VM stack.
+    assert_eq!(original[0], 36);
+    for header in [vec![0x4c, 36], vec![0x4d, 36, 0], vec![0x4e, 36, 0, 0, 0]] {
+        let mut alternative = header;
+        alternative.extend_from_slice(&original[1..]);
+        let mut altered_tx = tx.clone();
+        altered_tx.inputs[0].signature_script = alternative.clone();
+        altered_tx.finalize();
+        assert!(run_vm(&altered_tx, entry).is_ok(), "Push encoding must execute in pinned engine");
+        assert_eq!(inspect(&alternative, output).unwrap(), destination);
+    }
+    // Negative zero is false under the pinned engine's stack boolean rules.
+    let mut negative_zero = original[..37].to_vec();
+    assert_eq!(original[37], 0);
+    negative_zero.extend_from_slice(&[1, 0x80]);
+    negative_zero.extend_from_slice(&original[38..]);
+    let mut altered_tx = tx.clone();
+    altered_tx.inputs[0].signature_script = negative_zero.clone();
+    altered_tx.finalize();
+    assert!(run_vm(&altered_tx, entry).is_ok());
+    assert_eq!(inspect(&negative_zero, output).unwrap(), destination);
+    for kind in [1, 2, 4, 0x81, 0x82, 0x84] {
+        // A candidate decoder must not filter valid sighash modes. These bytes
+        // are intentionally not authenticated here; acceptance is a later gate.
+        let mut alternative = original.clone();
+        assert_eq!(alternative[38], 65);
+        alternative[103] = kind;
+        assert_eq!(inspect(&alternative, output).unwrap(), destination);
+    }
+    for malformed in [vec![], original[..original.len()-1].to_vec(), [vec![0x61], original.clone()].concat(),
+        [vec![0], original.clone()].concat(), vec![0x4e, 0xff, 0xff, 0xff, 0xff]] {
+        assert!(inspect(&malformed, output).is_err());
+    }
+    let mut wrong = output.to_vec(); wrong[2] ^= 1;
+    assert!(inspect(original, &wrong).is_err());
+    let mut wrong = original.clone(); wrong[1] ^= 1;
+    assert!(inspect(&wrong, output).is_err());
+    let mut wrong = original.clone(); wrong[37] = 0x51;
+    assert!(inspect(&wrong, output).is_err());
+}
+
+fn discovery_body(tx: &Transaction) -> serde_json::Value {
+    serde_json::json!({"version":tx.version,"lockTime":tx.lock_time,"subnetworkId":hex::encode(tx.subnetwork_id),
+        "gas":tx.gas,"payload":hex::encode(&tx.payload),
+        "inputs":tx.inputs.iter().map(|i|serde_json::json!({"previousOutpoint":{
+            "transactionId":i.previous_outpoint.transaction_id.to_string(),"index":i.previous_outpoint.index},
+            "sequence":i.sequence.to_string(),"signatureScript":hex::encode(&i.signature_script)})).collect::<Vec<_>>(),
+        "outputs":tx.outputs.iter().map(|o|serde_json::json!({"amount":o.value,"scriptPublicKey":{
+            "version":o.script_public_key.version(),"scriptPublicKey":hex::encode(o.script_public_key.script())},
+            "covenant":o.covenant.as_ref().map(|c|serde_json::json!({"authorizingInput":c.authorizing_input,"covenantId":c.covenant_id.to_string()}))})).collect::<Vec<_>>()})
+}
+
+#[test]
+fn discovery_transaction_ids_match_pinned_v0_and_v1_hashing() {
+    for version in [0,1] {
+        for sequence in [0,1,u64::MAX] {
+            for payload in [vec![],vec![1,2,3,4,255]] {
+                let mut tx = transaction(p2pk_spk(11), INPUT_VALUE-FEE, sequence, Hash::from_u64_word(42));
+                tx.version=version;tx.lock_time=12345;tx.payload=payload;
+                tx.inputs.push(TransactionInput::new(TransactionOutpoint::new(Hash::from_u64_word(5),7),vec![9;65],u64::MAX,1));
+                tx.outputs.push(TransactionOutput::new(100_000,p2pk_spk(12)));
+                if version==0 {tx.outputs[0].covenant=None;}
+                tx.finalize();
+                assert_eq!(kassee_web::discovery_transaction_id_native(&discovery_body(&tx).to_string()).unwrap(),tx.id().to_string());
+                let mut body=discovery_body(&tx);body["inputs"][0]["sequence"]=serde_json::json!(sequence);
+                assert_eq!(kassee_web::discovery_transaction_id_native(&body.to_string()).unwrap(),tx.id().to_string());
+                body.as_object_mut().unwrap().remove("lockTime");
+                assert!(kassee_web::discovery_transaction_id_native(&body.to_string()).is_err());
+            }
+        }
+    }
+    if let Ok(path)=std::env::var("KASSIGNER_PUBLIC_BLOCK") {
+        let block:serde_json::Value=serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut checked=0;
+        for tx in block["transactions"].as_array().unwrap() {
+            if tx["inputs"].as_array().is_some_and(|i| !i.is_empty()) {
+                assert_eq!(kassee_web::discovery_transaction_id_native(&tx.to_string()).unwrap(),
+                    tx["verboseData"]["transactionId"].as_str().unwrap());
+                checked+=1;
+            }
+        }
+        assert!(checked>0,"Live fixture must contain non-coinbase transactions");
+        println!("Verified {checked} public live Testnet transaction bodies");
+    }
+
+}
+
+#[test]
+fn actual_time_lock_builder_claim_is_discoverable_without_output_covenant() {
+    let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let secret = kassee_web::testnet_test_vector_private_key(mnemonic, 0, 0).unwrap();
+    let owner = Keypair::from_secret_key(secp256k1::SECP256K1, &SecretKey::from_slice(&secret).unwrap());
+    let owner_key = owner.x_only_public_key().0.serialize();
+    let destination_key = recovery_keypair().x_only_public_key().0.serialize();
+    let destination = p2pk_spk_from_key(&destination_key);
+    let address = kassee_web::encode_p2pk_address(&hex::encode(destination_key),Some("testnet-10".into())).unwrap();
+    for version in [1,2] {
+        let root = if version == 1 {
+            build_time_locked_destination_script(&owner_key,&versioned(&destination),UNLOCK_DAA,10_000_000,&[3;8]).unwrap()
+        } else {
+            build_time_locked_destination_script_v2(&owner_key,&versioned(&destination),UNLOCK_DAA,10_000_000,&[3;8]).unwrap()
+        };
+        let mut parent = transaction(pay_to_script_hash_script(&root),INPUT_VALUE,0,Hash::from_u64_word(42));
+        parent.outputs[0].covenant=None;
+        parent.populate_genesis_covenants(&[GenesisCovenantGroup::new(0,vec![0])]).unwrap(); parent.finalize();
+        let covenant=parent.outputs[0].covenant.as_ref().unwrap().covenant_id;
+        let entry=UtxoEntry::new(INPUT_VALUE,parent.outputs[0].script_public_key.clone(),1000,false,Some(covenant));
+        let source=serde_json::json!({"tx_id":parent.id().to_string(),"index":0,"amount":INPUT_VALUE,
+            "script_public_key":entry.script_public_key.script(),"block_daa_score":1000,"covenant_id":covenant.to_string()});
+        let wire=kassee_web::create_time_locked_claim_pskb_versioned(&source.to_string(),&hex::encode(owner_key),
+            &address,UNLOCK_DAA,&hex::encode([3;8]),FEE,version).unwrap();
+        let signed=kassee_web::sign_testnet10_time_locked_claim_pskb(&wire,mnemonic,0).unwrap();
+        let bytes=hex::decode(&wire).unwrap();
+        let object:serde_json::Value=serde_json::from_slice(&hex::decode(&bytes[4..]).unwrap()).unwrap();
+        assert!(object[0]["outputs"][0]["covenantBinding"].is_null());
+        let mut claim=transaction(destination.clone(),INPUT_VALUE-FEE,0,covenant);
+        claim.inputs[0].previous_outpoint=TransactionOutpoint::new(parent.id(),0);
+        claim.lock_time=UNLOCK_DAA; claim.outputs[0].covenant=None;
+        claim.inputs[0].signature_script=kassee_web::finalized_v2_sigscript_native(&signed).unwrap(); claim.finalize();
+        assert!(run_vm(&claim,&entry).is_ok());
+        let result=kassee_web::verify_time_locked_terminal_native(&hex::encode(root),&discovery_body(&parent).to_string(),
+            &discovery_body(&claim).to_string(),&claim.id().to_string(),&parent.id().to_string(),Some(0),INPUT_VALUE,&covenant.to_string()).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&result).unwrap()["outcome"],"timeLockedClaim");
+    }
+}
+
+#[test]
+fn external_time_lock_claim_binds_saved_funding_and_committed_destination() {
+    let fixture=Fixture::new();
+    let destination=p2pk_spk_from_key(&recovery_keypair().x_only_public_key().0.serialize());
+    for version in [1,2] {
+        let root=if version==1 {build_time_locked_destination_script(&fixture.owner_pubkey,&versioned(&destination),UNLOCK_DAA,10_000_000,&[3;8]).unwrap()}
+            else {build_time_locked_destination_script_v2(&fixture.owner_pubkey,&versioned(&destination),UNLOCK_DAA,10_000_000,&[3;8]).unwrap()};
+        let mut parent=transaction(pay_to_script_hash_script(&root),INPUT_VALUE,0,fixture.covenant_id);
+        parent.outputs[0].covenant=None;
+        parent.populate_genesis_covenants(&[GenesisCovenantGroup::new(0,vec![0])]).unwrap();parent.finalize();
+        let covenant=parent.outputs[0].covenant.as_ref().unwrap().covenant_id;
+        let entry=UtxoEntry::new(INPUT_VALUE,parent.outputs[0].script_public_key.clone(),1000,false,Some(covenant));
+        let mut ambiguous=parent.clone();
+        ambiguous.outputs.push(ambiguous.outputs[0].clone());
+        for output in &mut ambiguous.outputs { output.covenant=None; }
+        ambiguous.populate_genesis_covenants(&[GenesisCovenantGroup::new(0,vec![0,1])]).unwrap();ambiguous.finalize();
+        let ambiguous_cov=ambiguous.outputs[0].covenant.as_ref().unwrap().covenant_id;
+        let ambiguous_entry=UtxoEntry::new(INPUT_VALUE,ambiguous.outputs[0].script_public_key.clone(),1000,false,Some(ambiguous_cov));
+        let mut known_claim=transaction(destination.clone(),INPUT_VALUE-FEE,0,ambiguous_cov);
+        known_claim.inputs[0].previous_outpoint=TransactionOutpoint::new(ambiguous.id(),0);
+        known_claim.lock_time=UNLOCK_DAA;
+        known_claim.outputs[0].covenant=None;
+        sign_pending(&mut known_claim,&ambiguous_entry,&fixture.owner,&root);
+        assert!(run_vm(&known_claim,&ambiguous_entry).is_ok());
+        let verify_index=|index|kassee_web::verify_time_locked_terminal_native(&hex::encode(&root),&discovery_body(&ambiguous).to_string(),
+            &discovery_body(&known_claim).to_string(),&known_claim.id().to_string(),&ambiguous.id().to_string(),index,INPUT_VALUE,&ambiguous_cov.to_string());
+        assert!(verify_index(None).unwrap_err().contains("not unique"));
+        assert!(verify_index(Some(0)).is_ok());
+        for fee in [0,FEE] {
+            let mut claim=transaction(destination.clone(),INPUT_VALUE-fee,0,covenant);
+            claim.inputs[0].previous_outpoint=TransactionOutpoint::new(parent.id(),0);
+            claim.lock_time=UNLOCK_DAA;
+            claim.outputs[0].covenant=None;
+            sign_pending(&mut claim,&entry,&fixture.owner,&root);
+            assert!(run_vm(&claim,&entry).is_ok());
+            let parent_body=discovery_body(&parent);let body=discovery_body(&claim);
+            let verify=|body:&serde_json::Value,id:&str,index,amount,cov:&str|
+                kassee_web::verify_time_locked_terminal_native(&hex::encode(&root),&parent_body.to_string(),&body.to_string(),id,
+                    &parent.id().to_string(),index,amount,cov);
+            for index in [None,Some(0)] {
+                let result:serde_json::Value=serde_json::from_str(&verify(&body,&claim.id().to_string(),index,INPUT_VALUE,&covenant.to_string()).unwrap()).unwrap();
+                assert_eq!(result["transaction_id"],claim.id().to_string());
+                assert_eq!(result["source_outpoint"],format!("{}:0",parent.id()));
+                assert_eq!(result["outcome"],"timeLockedClaim");
+            }
+            let mut tagged = claim.clone();
+            tagged.outputs[0].covenant = parent.outputs[0].covenant.clone();
+            sign_pending(&mut tagged,&entry,&fixture.owner,&root);
+            assert!(run_vm(&tagged,&entry).is_ok());
+            assert!(verify(&discovery_body(&tagged),&tagged.id().to_string(),Some(0),INPUT_VALUE,&covenant.to_string()).is_ok());
+            assert!(verify(&body,&"00".repeat(32),Some(0),INPUT_VALUE,&covenant.to_string()).is_err());
+            assert!(verify(&body,&claim.id().to_string(),Some(1),INPUT_VALUE,&covenant.to_string()).is_err());
+            assert!(verify(&body,&claim.id().to_string(),None,INPUT_VALUE+1,&covenant.to_string()).is_err());
+            assert!(verify(&body,&claim.id().to_string(),None,INPUT_VALUE,&"00".repeat(32)).is_err());
+            for mutation in 0..5 {
+                let mut changed=body.clone();
+                match mutation {
+                    0=>changed["outputs"][0]["scriptPublicKey"]["scriptPublicKey"]=serde_json::json!(hex::encode(fixture.approved_spk.script())),
+                    1=>changed["outputs"][0]["covenant"]=serde_json::json!({"authorizingInput":0,"covenantId":"00".repeat(32)}),
+                    2=>changed["outputs"][0]["covenant"]=serde_json::json!({"authorizingInput":1,"covenantId":covenant.to_string()}),
+                    3=>changed["outputs"][0]["amount"]=serde_json::json!(1),
+                    _=>changed["inputs"][0]["previousOutpoint"]["index"]=serde_json::json!(1),
+                }
+                let id=kassee_web::discovery_transaction_id_native(&changed.to_string()).unwrap();
+                assert!(verify(&changed,&id,None,INPUT_VALUE,&covenant.to_string()).is_err(),"time-lock mutation {mutation}");
+            }
+        }
+    }
+}
+
+#[test]
+fn external_discovery_binds_real_source_and_transition_ids() {
+    let fixture=Fixture::new();
+    let mut fixtures=Vec::new();
+    let recipient = |n| p2pk_spk_from_key(&Keypair::from_secret_key(secp256k1::SECP256K1,
+        &SecretKey::from_slice(&[n;32]).unwrap()).x_only_public_key().0.serialize());
+    let approved=recipient(32);let destination=recipient(33);let recovery=recipient(31);
+    for (version,emergency) in [(2,false),(2,true),(3,true)] {
+        let root=if version==3 {build_protected_vault_script_v3(&fixture.owner_pubkey,&[versioned(&approved)],
+            &versioned(&recovery),DELAY_DAA,10_000_000).unwrap()}
+        else {build_protected_vault_script_with_recovery(&fixture.owner_pubkey,&[versioned(&approved)],
+            &versioned(&recovery),DELAY_DAA,10_000_000,emergency).unwrap()};
+        let pending=if version==3 {build_protected_vault_pending_script_v3(&fixture.owner_pubkey,
+            &versioned(&destination),&versioned(&recovery),DELAY_DAA,10_000_000).unwrap()}
+        else {build_protected_vault_pending_script_with_recovery(&fixture.owner_pubkey,
+            &versioned(&destination),&versioned(&recovery),DELAY_DAA,10_000_000).unwrap()};
+        let mut parent=transaction(pay_to_script_hash_script(&root),INPUT_VALUE,0,fixture.covenant_id);
+        parent.payload=vec![1,2,3];parent.outputs[0].covenant=None;
+        parent.populate_genesis_covenants(&[GenesisCovenantGroup::new(0,vec![0])]).unwrap();parent.finalize();
+        let covenant=parent.outputs[0].covenant.as_ref().unwrap().covenant_id;
+        let source=UtxoEntry::new(INPUT_VALUE,parent.outputs[0].script_public_key.clone(),1000,false,Some(covenant));
+        let mut spend=transaction(pay_to_script_hash_script(&pending),INPUT_VALUE-FEE,u64::MAX,covenant);
+        spend.inputs[0].previous_outpoint=TransactionOutpoint::new(parent.id(),0);
+        spend.payload=vec![7,8];spend.lock_time=123;
+        sign_v2_vault(&mut spend,&source,&fixture.owner,&root,Some(false),Some(&versioned(&destination)),emergency);
+        assert!(run_vm(&spend,&source).is_ok());
+        let parent_body=discovery_body(&parent);let body=discovery_body(&spend);
+        let verify=|p:&serde_json::Value,s:&serde_json::Value,id:&str|
+            kassee_web::verify_external_pending_native(&hex::encode(&root),&p.to_string(),&s.to_string(),id);
+        let found:serde_json::Value=serde_json::from_str(&verify(&parent_body,&body,&spend.id().to_string()).unwrap()).unwrap();
+        assert_eq!(found["transaction_id"],spend.id().to_string());
+        assert_eq!(found["source_outpoint"],format!("{}:0",parent.id()));
+        assert_eq!(found["covenant_id"],covenant.to_string());
+        assert_eq!(found["amount"],INPUT_VALUE-FEE);
+        fixtures.push(serde_json::json!({"root":hex::encode(&root),"parent":parent_body,"spend":body,
+            "id":spend.id().to_string(),"expected":found}));
+        for (recover,terminal_fee) in [(false,0),(false,FEE),(true,0),(true,FEE)] {
+            if recover && !emergency { continue; }
+            let recovery_key=Keypair::from_secret_key(secp256k1::SECP256K1,&SecretKey::from_slice(&[31;32]).unwrap());
+            let mut terminal=transaction(if recover {recovery.clone()} else {approved.clone()},INPUT_VALUE-terminal_fee,u64::MAX,covenant);
+            terminal.inputs[0].previous_outpoint=TransactionOutpoint::new(parent.id(),0);
+            sign_v2_vault(&mut terminal,&source,if recover {&recovery_key} else {&fixture.owner},&root,
+                if recover {None} else {Some(true)},None,emergency);
+            assert!(run_vm(&terminal,&source).is_ok());
+            let terminal_body=discovery_body(&terminal);
+            let source_id=format!("{}:0",parent.id());
+            let verify_root=|p:&serde_json::Value,t:&serde_json::Value,id:&str,source_id:&str|
+                kassee_web::verify_root_terminal_native(&hex::encode(&root),&p.to_string(),&t.to_string(),id,source_id);
+            let result:serde_json::Value=serde_json::from_str(&verify_root(&parent_body,&terminal_body,&terminal.id().to_string(),&source_id).unwrap()).unwrap();
+            assert_eq!(result["outcome"],if recover {"recovery"} else {"approved"});
+            let receipt:serde_json::Value=serde_json::from_str(&kassee_web::inspect_external_root_terminal(
+                &hex::encode(&root),&parent_body.to_string(),&terminal_body.to_string(),
+                &terminal.id().to_string(),&source_id).unwrap()).unwrap();
+            assert_eq!(receipt,result,"Historical receipt inspection must use the same pinned body authentication");
+            assert!(verify_root(&parent_body,&terminal_body,&"00".repeat(32),&source_id).is_err());
+            assert!(verify_root(&parent_body,&terminal_body,&terminal.id().to_string(),&format!("{}:1",parent.id())).is_err());
+            for mutation in 0..7 {
+                let mut changed=terminal_body.clone();
+                match mutation {
+                    0=>changed["outputs"][0]["amount"]=serde_json::json!(INPUT_VALUE+1),
+                    1=>changed["outputs"][0]["covenant"]=serde_json::Value::Null,
+                    2=>changed["outputs"][0]["covenant"]["covenantId"]=serde_json::json!("00".repeat(32)),
+                    3=>changed["outputs"][0]["scriptPublicKey"]["scriptPublicKey"]=serde_json::json!(hex::encode(destination.script())),
+                    4=>changed["inputs"][0]["previousOutpoint"]["index"]=serde_json::json!(1),
+                    5=>changed["outputs"][0]["covenant"]["authorizingInput"]=serde_json::json!(1),
+                    _=>changed["outputs"][0]["amount"]=serde_json::json!(1),
+                }
+                let id=kassee_web::discovery_transaction_id_native(&changed.to_string()).unwrap();
+                assert!(verify_root(&parent_body,&changed,&id,&source_id).is_err(),"root terminal mutation {mutation}");
+            }
+        }
+        // A terminal body is authenticated independently of its mutable witness.
+        // Node acceptance is still required by the production async gate.
+        let pending_entry=UtxoEntry::new(INPUT_VALUE-FEE,spend.outputs[0].script_public_key.clone(),1200,false,Some(covenant));
+        let recovery_key=Keypair::from_secret_key(secp256k1::SECP256K1,&SecretKey::from_slice(&[31;32]).unwrap());
+        for (recover,terminal_fee) in [(false,0),(true,0),(false,FEE),(true,FEE)] {
+            let mut terminal=transaction(if recover {recovery.clone()} else {destination.clone()},INPUT_VALUE-FEE-terminal_fee,
+                if recover {u64::MAX} else {DELAY_DAA},covenant);
+            terminal.inputs[0].previous_outpoint=TransactionOutpoint::new(spend.id(),0);
+            sign_v2_pending(&mut terminal,&pending_entry,if recover {&recovery_key} else {&fixture.owner},&pending,recover);
+            assert!(run_vm(&terminal,&pending_entry).is_ok());
+            let terminal_body=discovery_body(&terminal);
+            let source=format!("{}:0",spend.id());
+            let verify_terminal=|p:&serde_json::Value,t:&serde_json::Value,id:&str,source:&str|
+                kassee_web::verify_pending_terminal_native(&hex::encode(&root),found["destination_address"].as_str().unwrap(),
+                    &p.to_string(),&t.to_string(),id,source);
+            let result:serde_json::Value=serde_json::from_str(&verify_terminal(&body,&terminal_body,&terminal.id().to_string(),&source).unwrap()).unwrap();
+            assert_eq!(result["outcome"],if recover {"recovery"} else {"delayCompleted"});
+            assert!(verify_terminal(&body,&terminal_body,&"00".repeat(32),&source).is_err());
+            assert!(verify_terminal(&body,&terminal_body,&terminal.id().to_string(),&format!("{}:1",spend.id())).is_err());
+            for mutation in 0..6 {
+                let mut changed=terminal_body.clone();
+                match mutation {
+                    0=>changed["outputs"][0]["amount"]=serde_json::json!(INPUT_VALUE),
+                    1=>changed["outputs"][0]["covenant"]=serde_json::Value::Null,
+                    2=>changed["outputs"][0]["covenant"]["covenantId"]=serde_json::json!("00".repeat(32)),
+                    3=>changed["outputs"][0]["scriptPublicKey"]["scriptPublicKey"]=serde_json::json!(hex::encode(approved.script())),
+                    4=>changed["inputs"][0]["previousOutpoint"]["index"]=serde_json::json!(1),
+                    _=>changed["outputs"][0]["amount"]=serde_json::json!(1),
+                }
+                let id=kassee_web::discovery_transaction_id_native(&changed.to_string()).unwrap();
+                assert!(verify_terminal(&body,&changed,&id,&source).is_err(),"terminal mutation {mutation}");
+            }
+        }
+        let live=serde_json::json!({"tx_id":spend.id().to_string(),"index":0,"amount":INPUT_VALUE-FEE,
+            "script_public_key":spend.outputs[0].script_public_key.script(),"block_daa_score":1200,
+            "covenant_id":covenant.to_string()});
+        let match_live=|entries:serde_json::Value|kassee_web::match_external_pending_native(&hex::encode(&root),
+            &parent_body.to_string(),&body.to_string(),&spend.id().to_string(),&entries.to_string());
+        let verified:serde_json::Value=serde_json::from_str(&match_live(serde_json::json!([live.clone()])).unwrap()).unwrap();
+        assert_eq!(verified["pending_block_daa_score"],1200);
+        assert!(match_live(serde_json::json!([])).is_err());
+        assert!(match_live(serde_json::json!([live.clone(),live.clone()])).is_err());
+        for (field,value) in [("tx_id",serde_json::json!("00".repeat(32))),("index",serde_json::json!(1)),
+            ("amount",serde_json::json!(1)),("script_public_key",serde_json::json!([])),
+            ("block_daa_score",serde_json::json!(0)),("covenant_id",serde_json::Value::Null),
+            ("covenant_id",serde_json::json!("00".repeat(32)))] {
+            let mut wrong=live.clone();wrong[field]=value;
+            assert!(match_live(serde_json::json!([wrong])).is_err(),"Live match must reject {field}");
+        }
+
+        assert!(verify(&parent_body,&body,&"00".repeat(32)).is_err());
+        let mut changed=parent_body.clone();changed["outputs"][0]["amount"]=serde_json::json!(INPUT_VALUE+1);
+        assert!(verify(&changed,&body,&spend.id().to_string()).is_err());
+        for mutation in 0..7 {
+            let mut changed=body.clone();
+            match mutation {
+                0=>changed["outputs"][0]["covenant"]["covenantId"]=serde_json::json!("00".repeat(32)),
+                1=>changed["outputs"][0]["covenant"]["authorizingInput"]=serde_json::json!(1),
+                2=>changed["outputs"][0]["amount"]=serde_json::json!(INPUT_VALUE+1),
+                3=>changed["outputs"][0]["amount"]=serde_json::json!(1),
+                4=>changed["outputs"][0]["scriptPublicKey"]["scriptPublicKey"]=serde_json::json!("aa20".to_owned()+&"00".repeat(32)+"87"),
+                5=>changed["inputs"][0]["previousOutpoint"]["index"]=serde_json::json!(7),
+                _=>changed["inputs"][0]["signatureScript"]=serde_json::json!("00"),
+            }
+            // Recompute the claimed ID so semantic checks, not only hash mismatch,
+            // reject the mutated candidate. A live node must still anchor the ID.
+            let id=kassee_web::discovery_transaction_id_native(&changed.to_string()).unwrap();
+            assert!(verify(&parent_body,&changed,&id).is_err(),"mutation {mutation}");
+        }
+    }
+    if let Ok(path)=std::env::var("KASSIGNER_DISCOVERY_FIXTURES") {
+        std::fs::write(path,serde_json::to_vec(&fixtures).unwrap()).unwrap();
+    }
+
+}
+
+fn assert_policy_matches_production(wire: &str, signed: &str, tx: &Transaction, entry: &UtxoEntry) {
+    use kaspa_consensus_core::mass::{MassCalculator, transaction_estimated_serialized_size};
+    let quote: serde_json::Value = serde_json::from_str(
+        &kassee_web::vault_transaction_policy(wire, 100.0, false).unwrap()).unwrap();
+    let signed_quote: serde_json::Value = serde_json::from_str(
+        &kassee_web::vault_transaction_policy(signed, 100.0, false).unwrap()).unwrap();
+    assert_eq!(quote, signed_quote, "Unsigned witness sizing must match the signed finalizer");
+    let calculator = MassCalculator::new(1, 10, 1_000_000_000_000);
+    let non_contextual = calculator.calc_non_contextual_masses(tx);
+    let populated = PopulatedTransaction::new(tx, vec![entry.clone()]);
+    let contextual = calculator.calc_contextual_masses(&populated).unwrap();
+    assert_eq!(quote["serialized_size"].as_u64(), Some(transaction_estimated_serialized_size(tx)));
+    assert_eq!(quote["compute_mass"].as_u64(), Some(non_contextual.compute_mass));
+    assert_eq!(quote["transient_mass"].as_u64(), Some(non_contextual.transient_mass));
+    assert_eq!(quote["storage_mass"].as_u64(), Some(contextual.storage_mass));
+    assert_eq!(quote["minimum_relay_fee"].as_u64(),
+        Some(non_contextual.compute_mass.max(non_contextual.transient_mass / 2) * 100));
+}
+
+/// Requires the public-vector outputs generated by hardware-vault-context.mjs.
+/// Ignored by default rather than reporting success without actual firmware results.
+#[test]
+#[ignore = "Generate actual firmware host-signing results and set KASSIGNER_HARDWARE_CONTEXT_RESULTS"]
+fn actual_firmware_context_signatures_execute_in_production_consensus() {
+    let file = std::env::var("KASSIGNER_HARDWARE_CONTEXT_RESULTS")
+        .expect("Run hardware-vault-context.mjs first and supply its result file");
+    let fixtures: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(fixtures.len(), 123, "All hardware context cases must be present");
+    let hash = |s: &str| Hash::from_slice(&hex::decode(s).unwrap());
+    let spk = |s: &str| {
+        let bytes = hex::decode(s).unwrap();
+        ScriptPublicKey::from_vec(u16::from_be_bytes(bytes[..2].try_into().unwrap()), bytes[2..].to_vec())
+    };
+    let mut ids = std::collections::HashSet::new();
+    for fixture in fixtures {
+        assert!(ids.insert(fixture["id"].as_str().unwrap().to_owned()), "Duplicate hardware fixture");
+        let merged = fixture["merged"].as_str().unwrap();
+        let wire = hex::decode(merged).unwrap();
+        let root: serde_json::Value = serde_json::from_slice(&hex::decode(&wire[4..]).unwrap()).unwrap();
+        let object = &root[0]; let input = &object["inputs"][0]; let output = &object["outputs"][0];
+        let entry = &input["utxoEntry"];
+        let source = UtxoEntry::new(entry["amount"].as_u64().unwrap(), spk(entry["scriptPublicKey"].as_str().unwrap()),
+            entry["blockDaaScore"].as_u64().unwrap(), false, Some(hash(entry["covenantId"].as_str().unwrap())));
+        let sequence = input["sequence"].as_u64().unwrap();
+        let mut tx = transaction(spk(output["scriptPublicKey"].as_str().unwrap()), output["amount"].as_u64().unwrap(),
+            sequence, hash(entry["covenantId"].as_str().unwrap()));
+        tx.inputs[0].previous_outpoint = TransactionOutpoint::new(hash(input["previousOutpoint"]["transactionId"].as_str().unwrap()),
+            input["previousOutpoint"]["index"].as_u64().unwrap() as u32);
+        tx.inputs[0].signature_script = kassee_web::finalized_v2_sigscript_native(merged).unwrap();
+        tx.lock_time = object["global"]["fallbackLockTime"].as_u64().unwrap_or(0);
+        tx.outputs[0].covenant = if output["covenantBinding"].is_null() { None } else {
+            Some(CovenantBinding::new(output["covenantBinding"]["authorizingInput"].as_u64().unwrap() as u16,
+                hash(output["covenantBinding"]["covenantId"].as_str().unwrap())))
+        };
+        tx.finalize();
+        let history: serde_json::Value = serde_json::from_str(&kassee_web::finalized_history_body_native(merged).unwrap()).unwrap();
+        assert_eq!(history["transactionID"].as_str().unwrap(), tx.id().to_string(), "History/broadcast identity for {}", fixture["id"]);
+        assert_eq!(history["body"]["inputs"][0]["signatureScript"].as_str().unwrap(), hex::encode(&tx.inputs[0].signature_script));
+        assert!(run_vm(&tx, &source).is_ok(), "Actual firmware signature failed for {}", fixture["id"]);
+        if input["proprietaries"]["protectedVaultV2Path"].as_str() == Some("beginDelay") {
+            let root = hex::decode(input["redeemScript"].as_str().unwrap()).unwrap();
+            let destination = tx.inputs[0].signature_script[1..37].to_vec();
+            assert_external_pending_candidate(&tx, &source, &root, &destination);
+        }
+    }
+}
+
+#[test]
+fn corrected_time_lock_spends_small_balances_without_relaxing_the_lock_or_destination() {
+    let fixture = Fixture::new();
+    let max_fee = 10_000_000;
+    let script = build_time_locked_destination_script_v2(
+        &fixture.owner_pubkey,
+        &versioned(&fixture.approved_spk),
+        UNLOCK_DAA,
+        max_fee,
+        &[3; 8],
+    )
+    .unwrap();
+    let legacy = build_time_locked_destination_script(
+        &fixture.owner_pubkey,
+        &versioned(&fixture.approved_spk),
+        UNLOCK_DAA,
+        max_fee,
+        &[3; 8],
+    )
+    .unwrap();
+    for amount in [100_000, max_fee - 1, max_fee, max_fee + 1] {
+        let entry = UtxoEntry::new(
+            amount,
+            pay_to_script_hash_script(&script),
+            1_000,
+            false,
+            None,
+        );
+        let mut tx = transaction(
+            fixture.approved_spk.clone(),
+            amount - 10_000,
+            0,
+            fixture.covenant_id,
+        );
+        tx.outputs[0].covenant = None;
+        tx.lock_time = UNLOCK_DAA;
+        sign_pending(&mut tx, &entry, &fixture.owner, &script);
+        assert!(run_vm(&tx, &entry).is_ok(), "amount {amount}");
+
+        tx.lock_time = UNLOCK_DAA - 1;
+        sign_pending(&mut tx, &entry, &fixture.owner, &script);
+        assert!(run_vm(&tx, &entry).is_err());
+        tx.lock_time = UNLOCK_DAA;
+        tx.outputs[0].script_public_key = fixture.other_spk.clone();
+        sign_pending(&mut tx, &entry, &fixture.owner, &script);
+        assert!(run_vm(&tx, &entry).is_err());
+        tx.outputs[0].script_public_key = fixture.approved_spk.clone();
+        tx.inputs[0].sequence = u64::MAX;
+        sign_pending(&mut tx, &entry, &fixture.owner, &script);
+        assert!(run_vm(&tx, &entry).is_err());
+
+        let old_entry = UtxoEntry::new(
+            amount,
+            pay_to_script_hash_script(&legacy),
+            1_000,
+            false,
+            None,
+        );
+        tx.inputs[0].sequence = 0;
+        sign_pending(&mut tx, &old_entry, &fixture.owner, &legacy);
+        assert_eq!(run_vm(&tx, &old_entry).is_ok(), amount >= max_fee);
+    }
+}
+
+#[test]
+fn corrected_vault_small_balances_support_every_path_and_both_pending_exits() {
+    let fixture = Fixture::new();
+    let recovery = recovery_keypair();
+    let recovery_spk = p2pk_spk_from_key(&recovery.x_only_public_key().0.serialize());
+    let destination = versioned(&fixture.other_spk);
+    let max_fee = 10_000_000;
+    let fee = 10_000;
+    let script = build_protected_vault_script_v3(
+        &fixture.owner_pubkey,
+        &[versioned(&fixture.approved_spk)],
+        &versioned(&recovery_spk),
+        DELAY_DAA,
+        max_fee,
+    )
+    .unwrap();
+    let pending = build_protected_vault_pending_script_v3(
+        &fixture.owner_pubkey,
+        &destination,
+        &versioned(&recovery_spk),
+        DELAY_DAA,
+        max_fee,
+    )
+    .unwrap();
+    // Includes the reported 0.101 -> 0.096 KAS pending-output regression.
+    for (amount, first_fee) in [
+        (100_000, fee),
+        (9_999_999, fee),
+        (10_000_000, fee),
+        (10_100_000, 500_000),
+    ] {
+        let entry = UtxoEntry::new(
+            amount,
+            pay_to_script_hash_script(&script),
+            1_000,
+            false,
+            Some(fixture.covenant_id),
+        );
+        let mut approved = transaction(
+            fixture.approved_spk.clone(),
+            amount - first_fee,
+            0,
+            fixture.covenant_id,
+        );
+        sign_v2_vault(
+            &mut approved,
+            &entry,
+            &fixture.owner,
+            &script,
+            Some(true),
+            None,
+            true,
+        );
+        assert!(run_vm(&approved, &entry).is_ok());
+        let mut emergency = transaction(
+            recovery_spk.clone(),
+            amount - first_fee,
+            0,
+            fixture.covenant_id,
+        );
+        sign_v2_vault(&mut emergency, &entry, &recovery, &script, None, None, true);
+        assert!(run_vm(&emergency, &entry).is_ok());
+        let mut delayed = transaction(
+            pay_to_script_hash_script(&pending),
+            amount - first_fee,
+            0,
+            fixture.covenant_id,
+        );
+        sign_v2_vault(
+            &mut delayed,
+            &entry,
+            &fixture.owner,
+            &script,
+            Some(false),
+            Some(&destination),
+            true,
+        );
+        assert!(run_vm(&delayed, &entry).is_ok());
+
+        let pending_entry = UtxoEntry::new(
+            amount - first_fee,
+            pay_to_script_hash_script(&pending),
+            2_000,
+            false,
+            Some(fixture.covenant_id),
+        );
+        let mut mature = transaction(
+            fixture.other_spk.clone(),
+            amount - first_fee - fee,
+            DELAY_DAA,
+            fixture.covenant_id,
+        );
+        sign_v2_pending(&mut mature, &pending_entry, &fixture.owner, &pending, false);
+        assert!(run_vm(&mature, &pending_entry).is_ok());
+        mature.inputs[0].sequence = DELAY_DAA - 1;
+        sign_v2_pending(&mut mature, &pending_entry, &fixture.owner, &pending, false);
+        assert!(run_vm(&mature, &pending_entry).is_err());
+        mature.inputs[0].sequence = 1 << 63;
+        sign_v2_pending(&mut mature, &pending_entry, &fixture.owner, &pending, false);
+        assert!(run_vm(&mature, &pending_entry).is_err());
+
+        let mut cancel = transaction(
+            recovery_spk.clone(),
+            amount - first_fee - fee,
+            0,
+            fixture.covenant_id,
+        );
+        sign_v2_pending(&mut cancel, &pending_entry, &recovery, &pending, true);
+        assert!(run_vm(&cancel, &pending_entry).is_ok());
+        cancel.outputs[0].script_public_key = fixture.other_spk.clone();
+        sign_v2_pending(&mut cancel, &pending_entry, &recovery, &pending, true);
+        assert!(run_vm(&cancel, &pending_entry).is_err());
+    }
+}
+
+#[test]
+fn corrected_fee_check_accepts_the_exact_cap_and_rejects_burning_or_creating_value() {
+    let fixture = Fixture::new();
+    let recovery = recovery_keypair();
+    let recovery_spk = p2pk_spk_from_key(&recovery.x_only_public_key().0.serialize());
+    let amount = 30_000_000;
+    let cap = 10_000_000;
+    let vault = build_protected_vault_script_v3(
+        &fixture.owner_pubkey,
+        &[versioned(&fixture.approved_spk)],
+        &versioned(&recovery_spk),
+        DELAY_DAA,
+        cap,
+    )
+    .unwrap();
+    let pending = build_protected_vault_pending_script_v3(
+        &fixture.owner_pubkey,
+        &versioned(&fixture.other_spk),
+        &versioned(&recovery_spk),
+        DELAY_DAA,
+        cap,
+    )
+    .unwrap();
+    let time = build_time_locked_destination_script_v2(
+        &fixture.owner_pubkey,
+        &versioned(&fixture.approved_spk),
+        UNLOCK_DAA,
+        cap,
+        &[3; 8],
+    )
+    .unwrap();
+    for (output_amount, accepted) in [
+        (amount, true),
+        (amount - cap, true),
+        (amount - cap - 1, false),
+        (0, false),
+        (amount + 1, false),
+    ] {
+        for path in 0..6 {
+            let (redeem, destination, sequence) = match path {
+                0 => (&vault, fixture.approved_spk.clone(), 0),
+                1 => (&vault, recovery_spk.clone(), 0),
+                2 => (&vault, pay_to_script_hash_script(&pending), 0),
+                3 => (&pending, fixture.other_spk.clone(), DELAY_DAA),
+                4 => (&pending, recovery_spk.clone(), 0),
+                _ => (&time, fixture.approved_spk.clone(), 0),
+            };
+            let entry = UtxoEntry::new(
+                amount,
+                pay_to_script_hash_script(redeem),
+                1_000,
+                false,
+                Some(fixture.covenant_id),
+            );
+            let mut tx = transaction(destination, output_amount, sequence, fixture.covenant_id);
+            match path {
+                0 => sign_v2_vault(
+                    &mut tx,
+                    &entry,
+                    &fixture.owner,
+                    redeem,
+                    Some(true),
+                    None,
+                    true,
+                ),
+                1 => sign_v2_vault(&mut tx, &entry, &recovery, redeem, None, None, true),
+                2 => sign_v2_vault(
+                    &mut tx,
+                    &entry,
+                    &fixture.owner,
+                    redeem,
+                    Some(false),
+                    Some(&versioned(&fixture.other_spk)),
+                    true,
+                ),
+                3 => sign_v2_pending(&mut tx, &entry, &fixture.owner, redeem, false),
+                4 => sign_v2_pending(&mut tx, &entry, &recovery, redeem, true),
+                _ => {
+                    tx.outputs[0].covenant = None;
+                    tx.lock_time = UNLOCK_DAA;
+                    sign_pending(&mut tx, &entry, &fixture.owner, redeem);
+                }
+            }
+            assert_eq!(
+                run_vm(&tx, &entry).is_ok(),
+                accepted,
+                "path {path}, output {output_amount}"
+            );
+        }
+    }
+}
+
+#[test]
+fn corrected_vault_rejects_wrong_keys_destinations_bindings_and_transaction_shapes() {
+    let fixture = Fixture::new();
+    let recovery = recovery_keypair();
+    let recovery_spk = p2pk_spk_from_key(&recovery.x_only_public_key().0.serialize());
+    let approved: Vec<_> = (11..16).map(p2pk_spk).collect();
+    let script = build_protected_vault_script_v3(
+        &fixture.owner_pubkey,
+        &approved.iter().map(versioned).collect::<Vec<_>>(),
+        &versioned(&recovery_spk),
+        DELAY_DAA,
+        MAX_FEE,
+    )
+    .unwrap();
+    let entry = UtxoEntry::new(
+        INPUT_VALUE,
+        pay_to_script_hash_script(&script),
+        1_000,
+        false,
+        Some(fixture.covenant_id),
+    );
+    for destination in &approved {
+        let mut tx = transaction(
+            destination.clone(),
+            INPUT_VALUE - FEE,
+            0,
+            fixture.covenant_id,
+        );
+        sign_v2_vault(
+            &mut tx,
+            &entry,
+            &fixture.owner,
+            &script,
+            Some(true),
+            None,
+            true,
+        );
+        assert!(run_vm(&tx, &entry).is_ok());
+    }
+    for mutation in 0..5 {
+        let mut tx = transaction(
+            approved[0].clone(),
+            INPUT_VALUE - FEE,
+            0,
+            fixture.covenant_id,
+        );
+        match mutation {
+            0 => tx.outputs[0].script_public_key = p2pk_spk(99),
+            1 => tx.outputs[0].covenant = None,
+            2 => tx.outputs.push(TransactionOutput::new(1, p2pk_spk(99))),
+            3 => tx.inputs.push(tx.inputs[0].clone()),
+            _ => {}
+        }
+        sign_v2_vault(
+            &mut tx,
+            &entry,
+            if mutation == 4 {
+                &recovery
+            } else {
+                &fixture.owner
+            },
+            &script,
+            Some(true),
+            None,
+            true,
+        );
+        // The script checks input count before reading any extra UTXO.
+        let populated = PopulatedTransaction::new(&tx, vec![entry.clone(); tx.inputs.len()]);
+        let covenants = CovenantsContext::from_tx(&populated).unwrap();
+        let cache = Cache::new(10_000);
+        let reused = SigHashReusedValuesUnsync::new();
+        let ctx = EngineCtx::new(&cache)
+            .with_reused(&reused)
+            .with_covenants_ctx(&covenants);
+        let mut vm = TxScriptEngine::from_transaction_input(
+            &populated,
+            &tx.inputs[0],
+            0,
+            &entry,
+            ctx,
+            EngineFlags::default(),
+        );
+        assert!(vm.execute().is_err(), "mutation {mutation}");
+    }
+    let destination = versioned(&p2pk_spk(99));
+    let substituted = build_protected_vault_pending_script_v3(
+        &fixture.owner_pubkey,
+        &versioned(&p2pk_spk(98)),
+        &versioned(&recovery_spk),
+        DELAY_DAA,
+        MAX_FEE,
+    )
+    .unwrap();
+    let mut tx = transaction(
+        pay_to_script_hash_script(&substituted),
+        INPUT_VALUE - FEE,
+        0,
+        fixture.covenant_id,
+    );
+    sign_v2_vault(
+        &mut tx,
+        &entry,
+        &fixture.owner,
+        &script,
+        Some(false),
+        Some(&destination),
+        true,
+    );
+    assert!(run_vm(&tx, &entry).is_err());
+}
 
 #[test]
 fn time_locked_destination_rejects_early_wrong_destination_and_excess_fee() {
@@ -92,7 +1032,7 @@ fn time_locked_claim_builder_and_hot_signer_execute_in_consensus_vm() {
         secp256k1::SECP256K1, &SecretKey::from_slice(&secret).unwrap()
     );
     let owner = keypair.x_only_public_key().0.serialize();
-    let destination = p2pk_spk(11);
+    let destination = p2pk_spk_from_key(&recovery_keypair().x_only_public_key().0.serialize());
     let destination_address = kassee_web::encode_p2pk_address(
         &hex::encode(&versioned(&destination)[3..35]), Some("testnet-10".into())
     ).unwrap();
@@ -875,7 +1815,7 @@ fn sign_pending(tx: &mut Transaction, entry: &UtxoEntry, owner: &Keypair, redeem
 
 fn signature(tx: &Transaction, entry: &UtxoEntry, owner: &Keypair) -> Vec<u8> {
     let reused = SigHashReusedValuesUnsync::new();
-    let mutable = MutableTransaction::with_entries(tx.clone(), vec![entry.clone()]);
+    let mutable = MutableTransaction::with_entries(tx.clone(), vec![entry.clone(); tx.inputs.len()]);
     let hash = calc_schnorr_signature_hash(&mutable.as_verifiable(), 0, SIG_HASH_ALL, &reused);
     let message = Message::from_digest_slice(hash.as_bytes().as_slice()).unwrap();
     let mut signature = owner.sign_schnorr(message).as_ref().to_vec();
@@ -891,10 +1831,7 @@ fn run_vm(tx: &Transaction, entry: &UtxoEntry) -> Result<(), TxScriptError> {
     let ctx = EngineCtx::new(&sig_cache)
         .with_reused(&reused)
         .with_covenants_ctx(&covenants);
-    let flags = EngineFlags {
-        covenants_enabled: true,
-        ..Default::default()
-    };
+    let flags = EngineFlags::default();
     let mut vm =
         TxScriptEngine::from_transaction_input(&populated, &tx.inputs[0], 0, entry, ctx, flags);
     vm.execute()
@@ -911,4 +1848,33 @@ fn versioned(spk: &ScriptPublicKey) -> Vec<u8> {
     let mut bytes = spk.version().to_be_bytes().to_vec();
     bytes.extend_from_slice(spk.script());
     bytes
+}
+
+/// Check every path at the cap and one sompi above it in production consensus.
+#[test]
+fn ten_kas_ceiling_is_enforced_on_all_six_paths() {
+    let owner=Keypair::from_secret_key(secp256k1::SECP256K1,&SecretKey::from_slice(&[7;32]).unwrap());
+    let recovery=recovery_keypair();let key=owner.x_only_public_key().0.serialize();
+    let approved=p2pk_spk(32);let target=p2pk_spk(33);
+    let recovery_spk=p2pk_spk_from_key(&recovery.x_only_public_key().0.serialize());
+    let cap=1_000_000_000;let amount=3_000_000_000;let id=Hash::from_u64_word(42);
+    let root=build_protected_vault_script_v3(&key,&[versioned(&approved)],&versioned(&recovery_spk),DELAY_DAA,cap).unwrap();
+    let pending=build_protected_vault_pending_script_v3(&key,&versioned(&target),&versioned(&recovery_spk),DELAY_DAA,cap).unwrap();
+    let time=build_time_locked_destination_script_v2(&key,&versioned(&target),UNLOCK_DAA,cap,&[3;8]).unwrap();
+    for fee in [cap,cap+1] {for action in 1..=6 {
+        let script=if action==1 {&time}else if action>=5 {&pending}else {&root};
+        let entry=UtxoEntry::new(amount,pay_to_script_hash_script(script),1000,false,Some(id));
+        let output=match action {2=>approved.clone(),3=>pay_to_script_hash_script(&pending),4|6=>recovery_spk.clone(),_=>target.clone()};
+        let mut tx=transaction(output,amount-fee,if action==5 {DELAY_DAA}else{0},id);
+        match action {
+            1=>{tx.lock_time=UNLOCK_DAA;tx.outputs[0].covenant=None;
+                let sig=signature(&tx,&entry,&owner);tx.inputs[0].signature_script=ScriptBuilder::new().add_data(&sig).unwrap().add_data(script).unwrap().drain();tx.finalize();},
+            2=>sign_v2_vault(&mut tx,&entry,&owner,script,Some(true),None,true),
+            3=>sign_v2_vault(&mut tx,&entry,&owner,script,Some(false),Some(&versioned(&target)),true),
+            4=>sign_v2_vault(&mut tx,&entry,&recovery,script,None,None,true),
+            5=>sign_v2_pending(&mut tx,&entry,&owner,script,false),
+            6=>sign_v2_pending(&mut tx,&entry,&recovery,script,true),_=>unreachable!(),
+        }
+        assert_eq!(run_vm(&tx,&entry).is_ok(),fee==cap,"action {action}, fee {fee}");
+    }}
 }

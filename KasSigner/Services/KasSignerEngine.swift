@@ -17,6 +17,9 @@ struct TimeLockedDestinationDescriptor: Decodable {
     let nonceHex: String
     let redeemScriptHex: String
     let vaultAddress: String
+    var scriptVersion: Int? = nil
+    var fundingDescriptorJSON: String? = nil
+    var effectiveScriptVersion: Int { scriptVersion ?? 1 }
 
     enum CodingKeys: String, CodingKey {
         case ownerDerivationIndex = "owner_derivation_index"
@@ -27,6 +30,7 @@ struct TimeLockedDestinationDescriptor: Decodable {
         case nonceHex = "nonce_hex"
         case redeemScriptHex = "redeem_script_hex"
         case vaultAddress = "vault_address"
+        case scriptVersion = "script_version"
     }
 }
 
@@ -62,20 +66,27 @@ enum StandardSendFee {
                   guard let script = $0.scriptHex else { return false }
                   return !script.isEmpty && script.count.isMultiple(of: 2) && script.allSatisfy(\.isHexDigit)
               }),
-              let computeFee = estimate(inputCount: inputs.count,
-                  outputScriptLengths: outputs.map { ($0.scriptHex?.count ?? 0) / 2 }, rate: rate)
+              let relayFee = estimate(inputCount: inputs.count,
+                  outputScriptLengths: outputs.map { ($0.scriptHex?.count ?? 0) / 2 }, rate: 0),
+              rate.isFinite, rate >= 0,
+              inputs.allSatisfy({ $0.covenantID.map { $0.count == 64 && $0.allSatisfy(\.isHexDigit) } ?? true })
         else { return nil }
         let amountsIn = inputs.compactMap(\.amountSompi)
         let amountsOut = outputs.compactMap(\.amountSompi)
         guard amountsIn.count == inputs.count, amountsOut.count == outputs.count,
               amountsIn.allSatisfy({ $0 > 0 }), amountsOut.allSatisfy({ $0 > 0 }) else { return nil }
-        // Same plurality-one storage calculation as kspt::storage_mass_estimate.
+        // Match pinned Rusty Kaspa's plurality-based storage mass and the
+        // builder's truncating fee-rate conversion, including tagged inputs.
         let c: UInt64 = 1_000_000_000_000
-        let harmonicOut = amountsOut.reduce(UInt64(0)) { $0 + c / $1 }
-        let relaxed = inputs.count == 1 || outputs.count == 1 || (inputs.count == 2 && outputs.count == 2)
+        let inputPluralities = inputs.map { $0.covenantID == nil ? UInt64(1) : UInt64(2) }
+        let outputPluralities = outputs.map { $0.covenantID == nil ? UInt64(1) : UInt64(2) }
+        let inCount = inputPluralities.reduce(0, +)
+        let outCount = outputPluralities.reduce(0, +)
+        let harmonicOut = zip(amountsOut, outputPluralities).reduce(UInt64(0)) { $0 + c * $1.1 * $1.1 / $1.0 }
+        let relaxed = inCount == 1 || outCount == 1 || (inCount == 2 && outCount == 2)
         var inputTerm: UInt64 = 0
         if relaxed {
-            inputTerm = amountsIn.reduce(UInt64(0)) { $0 + c / $1 }
+            inputTerm = zip(amountsIn, inputPluralities).reduce(UInt64(0)) { $0 + c * $1.1 * $1.1 / $1.0 }
         } else {
             var total: UInt64 = 0
             for amount in amountsIn {
@@ -83,12 +94,34 @@ enum StandardSendFee {
                 guard !sum.overflow else { return nil }
                 total = sum.partialValue
             }
-            inputTerm = UInt64(inputs.count) * (c / max(1, total / UInt64(inputs.count)))
+            inputTerm = inCount * (c / max(1, total / inCount))
         }
         let storage = harmonicOut > inputTerm ? harmonicOut - inputTerm : 0
-        let storageFee = ceil(Double(storage) * rate)
-        guard storageFee.isFinite, storageFee >= 0, storageFee < Double(UInt64.max) else { return nil }
-        return max(computeFee, UInt64(storageFee))
+        let compute = 94 + 1_118 * inputs.count + outputs.reduce(0) {
+            let length = ($1.scriptHex?.count ?? 0) / 2
+            return $0 + 18 + length + 10 * (2 + length)
+        }
+        let quotedFee = Double(max(UInt64(compute), storage)) * rate
+        guard quotedFee.isFinite, quotedFee >= 0, quotedFee < Double(UInt64.max) else { return nil }
+        return max(relayFee, UInt64(quotedFee))
+    }
+}
+
+struct PreparedVaultTransaction {
+    let pskb: String
+    let feeSompi: UInt64
+    let requiresLowerFeeConfirmation: Bool
+}
+
+struct VaultTransactionPolicy: Decodable {
+    let recommendedFee: UInt64
+    let minimumRelayFee: UInt64
+    let actualFee: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case recommendedFee = "recommended_fee"
+        case minimumRelayFee = "minimum_relay_fee"
+        case actualFee = "actual_fee"
     }
 }
 
@@ -129,6 +162,7 @@ struct SendDraftInput: Encodable, Hashable {
     let index: UInt32
     let amountSompi: UInt64
     let scriptPublicKey: String
+    let covenantID: String?
     let blockDAAScore: UInt64
     let derivationChain: String
     let derivationIndex: UInt32
@@ -165,6 +199,10 @@ struct SendDraftInput: Encodable, Hashable {
             throw SendDraftError.unresolvedInputDerivation(outpoint: utxo.id)
         }
 
+        if let id = utxo.covenantID, id.count != 64 || !id.allSatisfy(\.isHexDigit) {
+            throw SendDraftError.invalidCovenantID
+        }
+        self.covenantID = utxo.covenantID?.lowercased()
         self.transactionID = transactionID.lowercased()
         self.index = utxo.index
         self.amountSompi = utxo.amount
@@ -179,6 +217,7 @@ struct SendDraftInput: Encodable, Hashable {
         case index
         case amountSompi = "amount"
         case scriptPublicKey = "script_public_key"
+        case covenantID = "covenant_id"
         case blockDAAScore = "block_daa_score"
         case derivationChain = "derivation_chain"
         case derivationIndex = "derivation_index"
@@ -308,6 +347,7 @@ enum SendDraftError: LocalizedError {
     case tooManySelectedInputs
     case invalidTransactionID
     case invalidScriptPublicKey
+    case invalidCovenantID
     case zeroValueInput
     case duplicateOutpoint
     case inputTotalOverflow
@@ -331,6 +371,8 @@ enum SendDraftError: LocalizedError {
             return "A transaction can use at most 8 selected UTXOs."
         case .invalidTransactionID:
             return "A selected UTXO has an invalid transaction ID."
+        case .invalidCovenantID:
+            return "A selected input has an invalid covenant ID."
         case .invalidScriptPublicKey:
             return "A selected UTXO has an invalid script public key."
         case .zeroValueInput:
@@ -410,6 +452,7 @@ struct PSKTSummaryInput: Decodable, Equatable {
     let index: UInt32?
     let sequence: UInt64?
     let amountSompi: UInt64?
+    let covenantID: String?
     let scriptHex: String?
     let redeemScriptHex: String?
     let signaturesPresent: Int?
@@ -417,12 +460,13 @@ struct PSKTSummaryInput: Decodable, Equatable {
     init(
         txID: String?, index: UInt32?, amountSompi: UInt64? = nil,
         scriptHex: String? = nil, signaturesPresent: Int? = nil,
-        sequence: UInt64? = nil, redeemScriptHex: String? = nil
+        sequence: UInt64? = nil, redeemScriptHex: String? = nil, covenantID: String? = nil
     ) {
         self.txID = txID
         self.index = index
         self.sequence = sequence
         self.amountSompi = amountSompi
+        self.covenantID = covenantID
         self.scriptHex = scriptHex
         self.redeemScriptHex = redeemScriptHex
         self.signaturesPresent = signaturesPresent
@@ -433,6 +477,7 @@ struct PSKTSummaryInput: Decodable, Equatable {
         case index = "prev_index"
         case sequence
         case amountSompi = "amount_sompi"
+        case covenantID = "covenant_id"
         case scriptHex = "script_hex"
         case redeemScriptHex = "redeem_script_hex"
         case signaturesPresent = "sigs_present"
@@ -663,39 +708,22 @@ final class KasSignerEngine: NSObject, ObservableObject {
     func importKpub(_ kpub: String, network: KaspaNetwork = .mainnet) async throws -> WalletImportResult {
         try await ensureReady()
 
-        let payload = try JSONSerialization.data(
-            withJSONObject: ["kpub": kpub, "network": network.rawValue]
-        )
-
-        guard let json = String(data: payload, encoding: .utf8) else {
-            throw EngineError.invalidResponse
+        let publicKey = network == .testnet10 ? try KpubQRPayload.canonicalTestnetKpub(kpub)
+            : kpub.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Reject an invalid public account without emitting an uncaught global
+        // JavaScript error that would mark the entire runtime unavailable.
+        let result = try await webView.callAsyncJavaScript(
+            """
+            try { return { ok: true, value: window.kaspi.importKpub(payload) }; }
+            catch (error) { return { ok: false, error: String(error?.message ?? error) }; }
+            """,
+            arguments: ["payload": ["kpub": publicKey, "network": network.rawValue]],
+            in: nil, contentWorld: .page)
+        guard let envelope = result as? [String: Any] else { throw EngineError.invalidResponse }
+        guard envelope["ok"] as? Bool == true else {
+            throw EngineError.javascript(envelope["error"] as? String ?? "The public account is invalid.")
         }
-
-        let response: String = try await withCheckedThrowingContinuation {
-            continuation in
-
-            webView.evaluateJavaScript(
-                "window.kaspi.importKpub(\(json))"
-            ) { result, error in
-                if let error {
-                    continuation.resume(
-                        throwing: EngineError.javascript(
-                            error.localizedDescription
-                        )
-                    )
-                    return
-                }
-
-                guard let text = result as? String else {
-                    continuation.resume(
-                        throwing: EngineError.invalidResponse
-                    )
-                    return
-                }
-
-                continuation.resume(returning: text)
-            }
-        }
+        guard let response = envelope["value"] as? String else { throw EngineError.invalidResponse }
 
         guard
             let data = response.data(using: .utf8),
@@ -709,6 +737,10 @@ final class KasSignerEngine: NSObject, ObservableObject {
             throw EngineError.invalidResponse
         }
 
+        guard wallet.kpub == publicKey,
+              (wallet.receiveAddresses + wallet.changeAddresses).allSatisfy({ $0.hasPrefix(network.addressPrefix) }) else {
+            throw EngineError.invalidResponse
+        }
         return wallet
     }
 
@@ -761,17 +793,21 @@ final class KasSignerEngine: NSObject, ObservableObject {
         approvedAddresses: [String],
         recoveryAddress: String,
         emergencyAnytime: Bool,
-        delayDAA: UInt64
+        delayDAA: UInt64,
+        scriptVersion: Int = 2
     ) async throws -> ProtectedVaultDescriptor {
-        guard profile.network == KaspaNetwork.testnet10.rawValue else {
+        guard [KaspaNetwork.mainnet.rawValue, KaspaNetwork.testnet10.rawValue].contains(profile.network) else {
             throw EngineError.javascript(
-                "Protected Vaults are not yet available on Mainnet."
+                "Unsupported vault network."
             )
+        }
+        guard [2, 3, 4].contains(scriptVersion) else {
+            throw EngineError.javascript("Unsupported covenant version.")
         }
         try await ensureReady()
 
         let result = try await webView.callAsyncJavaScript(
-            "return window.kaspi.deriveProtectedVault(kpub, receiveIndex, approvedAddresses, recoveryAddress, delayDAA, emergencyAnytime, network);",
+            "return window.kaspi.deriveProtectedVault(kpub, receiveIndex, approvedAddresses, recoveryAddress, delayDAA, emergencyAnytime, network, scriptVersion);",
             arguments: [
                 "kpub": profile.kpub,
                 "receiveIndex": receiveIndex,
@@ -779,7 +815,8 @@ final class KasSignerEngine: NSObject, ObservableObject {
                 "recoveryAddress": recoveryAddress,
                 "emergencyAnytime": emergencyAnytime,
                 "delayDAA": String(delayDAA),
-                "network": profile.network
+                "network": profile.network,
+                "scriptVersion": scriptVersion
             ],
             in: nil,
             contentWorld: .page
@@ -789,7 +826,167 @@ final class KasSignerEngine: NSObject, ObservableObject {
             throw EngineError.invalidResponse
         }
         let data = try JSONSerialization.data(withJSONObject: json)
-        return try JSONDecoder().decode(ProtectedVaultDescriptor.self, from: data)
+        var descriptor = try JSONDecoder().decode(ProtectedVaultDescriptor.self, from: data)
+        descriptor.fundingDescriptorJSON = String(data: data, encoding: .utf8)
+        return descriptor
+    }
+
+    func inspectExternalPending(root: String, parent: String, spend: String, transactionID: String,
+        nodeConfiguration: [String: Any]) async throws -> ExternalPendingWithdrawalCandidate? {
+        try await ensureReady()
+        let result = try await webView.callAsyncJavaScript("""
+            try { return {value: window.kaspi.inspectExternalPending(root, parent, spend, transactionID, nodeConfig)}; }
+            catch (error) { return {error: String(error)}; }
+            """, arguments: ["root": root, "parent": parent, "spend": spend, "transactionID": transactionID,
+                              "nodeConfig": nodeConfiguration], in: nil, contentWorld: .page)
+        guard let response = result as? [String: Any] else { throw EngineError.invalidResponse }
+        if response["error"] != nil { throw ExternalVaultDiscoveryError.incompleteHistory }
+        guard let json = response["value"] as? String else { throw EngineError.invalidResponse }
+        return try JSONDecoder().decode(ExternalPendingWithdrawalCandidate?.self, from: Data(json.utf8))
+    }
+
+    func verifyExternalPending(root: String, parent: String, spend: String, transactionID: String,
+                               nodeConfiguration: [String: Any]) async throws -> VerifiedExternalPendingWithdrawal? {
+        try await ensureReady()
+        let result = try await webView.callAsyncJavaScript("""
+            try { return {value: await window.kaspi.verifyExternalPending(root, parent, spend, transactionID, nodeConfig)}; }
+            catch (error) { return {error: String(error)}; }
+            """, arguments: ["root": root, "parent": parent, "spend": spend, "transactionID": transactionID,
+                              "nodeConfig": nodeConfiguration], in: nil, contentWorld: .page)
+        guard let response = result as? [String: Any] else { throw EngineError.invalidResponse }
+        if response["error"] != nil { throw ExternalVaultDiscoveryError.incompleteHistory }
+        guard let json = response["value"] as? String else { throw EngineError.invalidResponse }
+        return try JSONDecoder().decode(VerifiedExternalPendingWithdrawal?.self, from: Data(json.utf8))
+    }
+
+    func verifyExternalPendingCompletion(root: String, pending: ProtectedVault.PendingWithdrawal,
+        parent: String, spend: String, transactionID: String, blockHash: String,
+        nodeConfiguration: [String: Any]) async throws -> VerifiedExternalPendingCompletion? {
+        try await ensureReady()
+        guard let source = pending.pendingOutpoint else { throw ExternalVaultDiscoveryError.incompleteHistory }
+        let result = try await webView.callAsyncJavaScript("""
+            try { return {value: await window.kaspi.verifyExternalPendingCompletion(root, destination, address, parent, spend, transactionID, source, blockHash, nodeConfig)}; }
+            catch (error) { return {error: String(error)}; }
+            """, arguments: ["root": root, "destination": pending.destinationAddress, "address": pending.pendingAddress,
+                              "parent": parent, "spend": spend, "transactionID": transactionID, "source": source,
+                              "blockHash": blockHash, "nodeConfig": nodeConfiguration], in: nil, contentWorld: .page)
+        guard let response = result as? [String: Any] else { throw EngineError.invalidResponse }
+        if response["error"] != nil { throw ExternalVaultDiscoveryError.incompleteHistory }
+        guard let json = response["value"] as? String else { throw EngineError.invalidResponse }
+        return try JSONDecoder().decode(VerifiedExternalPendingCompletion?.self, from: Data(json.utf8))
+    }
+
+    func vaultLiveOutputScript(redeem: String, address: String, network: KaspaNetwork) async throws -> [UInt8] {
+        try await ensureReady()
+        let result = try await webView.callAsyncJavaScript("return window.kaspi.vaultLiveOutputScript(root, address, network);",
+            arguments: ["root": redeem, "address": address, "network": network.rawValue], in: nil, contentWorld: .page)
+        guard let hex = result as? String, hex.count == 70 else { throw EngineError.invalidResponse }
+        var bytes: [UInt8] = []
+        var index = hex.startIndex
+        while index < hex.endIndex {
+            let end = hex.index(index, offsetBy: 2)
+            guard let byte = UInt8(hex[index..<end], radix: 16) else { throw EngineError.invalidResponse }
+            bytes.append(byte); index = end
+        }
+        return bytes
+    }
+
+    func finalizedVaultHistoryBody(_ wire: String) async throws -> VaultHistoryBody {
+        try await ensureReady()
+        let result = try await webView.callAsyncJavaScript("return window.kaspi.finalizedVaultHistoryBody(wire);",
+            arguments: ["wire": wire], in: nil, contentWorld: .page)
+        guard let json = result as? String,
+              let object = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+              let id = object["transactionID"] as? String, let body = object["body"] as? [String: Any] else { throw EngineError.invalidResponse }
+        return .init(transactionID: id, body: try ExternalVaultDiscoveryClient.encodeBody(body))
+    }
+
+    func verifyVaultHistoryBody(_ body: String, transactionID: String) async throws -> String {
+        try await ensureReady()
+        let result = try await webView.callAsyncJavaScript("return window.kaspi.verifyVaultHistoryBody(body, id);",
+            arguments: ["body": body, "id": transactionID], in: nil, contentWorld: .page)
+        guard let body = result as? String else { throw EngineError.invalidResponse }
+        return body
+    }
+
+    func fetchVaultHistoryBody(id: String, blocks: [String], nodeConfiguration: [String: Any]) async throws -> String {
+        try await ensureReady()
+        guard ExternalVaultDiscoveryClient.validID(id), !blocks.isEmpty, blocks.count <= 100,
+              blocks.allSatisfy(ExternalVaultDiscoveryClient.validID) else {
+            throw ExternalVaultDiscoveryError.incompleteHistory
+        }
+        for block in blocks {
+            let result = try await webView.callAsyncJavaScript("""
+                try { return {value: await window.kaspi.fetchVaultHistoryBody(id, block, nodeConfig)}; }
+                catch (_) { return {error: true}; }
+                """, arguments: ["id": id, "block": block, "nodeConfig": nodeConfiguration], in: nil, contentWorld: .page)
+            if let response = result as? [String: Any], let body = response["value"] as? String { return body }
+        }
+        throw ExternalVaultDiscoveryError.incompleteHistory
+    }
+
+    func externalTransactionIsAccepted(id: String, blocks: [String], nodeConfiguration: [String:Any]) async throws -> Bool {
+        try await ensureReady()
+        guard !blocks.isEmpty, blocks.count <= 100, blocks.allSatisfy(ExternalVaultDiscoveryClient.validID) else {
+            throw ExternalVaultDiscoveryError.incompleteHistory
+        }
+        for block in blocks {
+            let result = try await webView.callAsyncJavaScript(
+                "return await window.kaspi.externalTransactionIsAccepted(id, block, nodeConfig);",
+                arguments: ["id": id, "block": block, "nodeConfig": nodeConfiguration], in: nil, contentWorld: .page)
+            guard let accepted = result as? Bool else { throw EngineError.invalidResponse }
+            if accepted { return true }
+        }
+        return false
+    }
+
+    func inspectExternalRootCompletion(root: String, parent: String, spend: String,
+        transactionID: String, source: String) async throws -> VerifiedExternalRootCompletion {
+        try await ensureReady()
+        let result = try await webView.callAsyncJavaScript("""
+            try { return {value: window.kaspi.inspectExternalRootCompletion(root, parent, spend, transactionID, source)}; }
+            catch (error) { return {error: String(error)}; }
+            """, arguments: ["root": root, "parent": parent, "spend": spend, "transactionID": transactionID, "source": source],
+            in: nil, contentWorld: .page)
+        guard let response = result as? [String:Any], let json = response["value"] as? String else {
+            throw ExternalVaultDiscoveryError.incompleteHistory
+        }
+        return try JSONDecoder().decode(VerifiedExternalRootCompletion.self, from: Data(json.utf8))
+    }
+
+    func verifyExternalRootCompletion(root: String, address: String, parent: String, spend: String,
+        transactionID: String, source: String, blockHash: String,
+        nodeConfiguration: [String: Any]) async throws -> VerifiedExternalRootCompletion? {
+        try await ensureReady()
+        let result = try await webView.callAsyncJavaScript("""
+            try { return {value: await window.kaspi.verifyExternalRootCompletion(root, address, parent, spend, transactionID, source, blockHash, nodeConfig)}; }
+            catch (error) { return {error: String(error)}; }
+            """, arguments: ["root": root, "address": address, "parent": parent, "spend": spend,
+                              "transactionID": transactionID, "source": source, "blockHash": blockHash,
+                              "nodeConfig": nodeConfiguration], in: nil, contentWorld: .page)
+        guard let response = result as? [String: Any] else { throw EngineError.invalidResponse }
+        if response["error"] != nil { throw ExternalVaultDiscoveryError.incompleteHistory }
+        guard let json = response["value"] as? String else { throw EngineError.invalidResponse }
+        return try JSONDecoder().decode(VerifiedExternalRootCompletion?.self, from: Data(json.utf8))
+    }
+
+    func verifyExternalTimeLockedClaim(draft: TimeLockedVaultSetupDraft, parent: String, spend: String,
+        transactionID: String, blockHash: String, nodeConfiguration: [String:Any]) async throws -> VerifiedExternalTimeLockedClaim? {
+        try await ensureReady()
+        guard let root = draft.redeemScriptHex, let address = draft.vaultAddress,
+              let funding = draft.fundingTransactionID, let amount = draft.amountSompi,
+              let covenant = draft.covenantID else { throw ExternalVaultDiscoveryError.incompleteHistory }
+        let result = try await webView.callAsyncJavaScript("""
+            try { return {value: await window.kaspi.verifyExternalTimeLockedClaim(root, address, parent, spend, transactionID, funding, index, amount, covenant, blockHash, nodeConfig)}; }
+            catch (error) { return {error: String(error)}; }
+            """, arguments: ["root": root, "address": address, "parent": parent, "spend": spend,
+                              "transactionID": transactionID, "funding": funding, "index": draft.fundingOutputIndex.map(String.init) ?? "",
+                              "amount": String(amount), "covenant": covenant, "blockHash": blockHash, "nodeConfig": nodeConfiguration],
+            in: nil, contentWorld: .page)
+        guard let response = result as? [String:Any] else { throw EngineError.invalidResponse }
+        if response["error"] != nil { throw ExternalVaultDiscoveryError.incompleteHistory }
+        guard let json = response["value"] as? String else { throw EngineError.invalidResponse }
+        return try JSONDecoder().decode(VerifiedExternalTimeLockedClaim?.self, from: Data(json.utf8))
     }
 
     func getTestnet10DAAScore(nodeConfiguration: [String: Any]) async throws -> UInt64 {
@@ -811,28 +1008,35 @@ final class KasSignerEngine: NSObject, ObservableObject {
         receiveIndex: Int,
         destination: String,
         locktimeDAA: UInt64,
-        nonceHex: String? = nil
+        nonceHex: String? = nil,
+        scriptVersion: Int = 1
     ) async throws -> TimeLockedDestinationDescriptor {
-        guard profile.network == KaspaNetwork.testnet10.rawValue else {
-            throw EngineError.javascript("Time-Locked UTXOs are limited to Testnet 10.")
+        guard [KaspaNetwork.mainnet.rawValue, KaspaNetwork.testnet10.rawValue].contains(profile.network) else {
+            throw EngineError.javascript("Unsupported vault network.")
+        }
+        guard [1, 2, 3].contains(scriptVersion) else {
+            throw EngineError.javascript("Unsupported covenant version.")
         }
         try await ensureReady()
         let result = try await webView.callAsyncJavaScript(
-            "return window.kaspi.deriveTimeLockedDestination(kpub, index, destination, locktime, network, nonceHex);",
+            "return window.kaspi.deriveTimeLockedDestination(kpub, index, destination, locktime, network, nonceHex, scriptVersion);",
             arguments: [
                 "kpub": profile.kpub,
                 "index": receiveIndex,
                 "destination": destination,
                 "locktime": String(locktimeDAA),
                 "network": profile.network,
-                "nonceHex": nonceHex ?? ""
+                "nonceHex": nonceHex ?? "",
+                "scriptVersion": scriptVersion
             ],
             in: nil,
             contentWorld: .page
         )
         guard let json = result as? [String: Any] else { throw EngineError.invalidResponse }
         let data = try JSONSerialization.data(withJSONObject: json)
-        return try JSONDecoder().decode(TimeLockedDestinationDescriptor.self, from: data)
+        var descriptor = try JSONDecoder().decode(TimeLockedDestinationDescriptor.self, from: data)
+        descriptor.fundingDescriptorJSON = String(data: data, encoding: .utf8)
+        return descriptor
     }
 
 
@@ -1039,17 +1243,185 @@ final class KasSignerEngine: NSObject, ObservableObject {
 
 
 
+    func vaultTransactionPolicy(_ wire: String, rate: Double = 100,
+                                requireRelayFee: Bool = true) async throws -> VaultTransactionPolicy {
+        try await ensureReady()
+        let result = try await webView.callAsyncJavaScript(
+            """
+            try {
+                return { ok: true, value: window.kaspi.vaultTransactionPolicy(wire, rate, requireRelayFee) };
+            } catch (error) {
+                return { ok: false, error: String(error?.message ?? error) };
+            }
+            """,
+            arguments: ["wire": wire, "rate": rate, "requireRelayFee": requireRelayFee],
+            in: nil, contentWorld: .page)
+        guard let response = result as? [String: Any] else { throw EngineError.invalidResponse }
+        guard response["ok"] as? Bool == true else {
+            throw EngineError.javascript(response["error"] as? String ?? "Vault transaction policy check failed.")
+        }
+        guard let json = response["value"] as? String, let data = json.data(using: .utf8) else {
+            throw EngineError.invalidResponse
+        }
+        return try JSONDecoder().decode(VaultTransactionPolicy.self, from: data)
+    }
+
+    func prepareVaultTransaction(
+        rate: Double, maximumFee: UInt64 = 10_000_000, relayMinimumOnly: Bool = false,
+        build: (UInt64) async throws -> String
+    ) async throws -> (pskb: String, feeSompi: UInt64) {
+        var fee: UInt64 = 1
+        // Output-dependent storage mass changes when fees change. Rebuild and
+        // recheck the actual output, retaining the smallest sufficient iterate.
+        for _ in 0..<32 {
+            guard fee <= maximumFee else {
+                throw EngineError.javascript("The required fee exceeds this vault's maximum fee. Try again later.")
+            }
+            let wire = try await build(fee)
+            let policy = try await vaultTransactionPolicy(wire, rate: rate, requireRelayFee: false)
+            let required = relayMinimumOnly ? policy.minimumRelayFee : policy.recommendedFee
+            if required <= fee {
+                _ = try await vaultTransactionPolicy(wire)
+                return (wire, fee)
+            }
+            fee = required
+        }
+        throw EngineError.javascript("A safe vault fee could not be calculated for this balance.")
+    }
+
+    /// Funding has no covenant spend-fee cap. Price its actual tagged outputs,
+    /// retaining an already reviewed sufficient fee when the live quote falls.
+    func prepareVaultFundingTransaction(
+        initialFee: UInt64, rate: Double?,
+        build: (UInt64) async throws -> String
+    ) async throws -> (pskb: String, feeSompi: UInt64) {
+        guard initialFee > 0, rate.map({ $0.isFinite && $0 > 0 }) ?? true else {
+            throw EngineError.javascript("Invalid funding fee or network fee rate.")
+        }
+        var fee = initialFee
+        for _ in 0..<32 {
+            let wire = try await build(fee)
+            let policy = try await vaultTransactionPolicy(wire, rate: rate ?? 100, requireRelayFee: false)
+            let required = rate == nil ? policy.minimumRelayFee : policy.recommendedFee
+            if fee >= required {
+                _ = try await vaultTransactionPolicy(wire)
+                return (wire, fee)
+            }
+            guard rate != nil else {
+                throw EngineError.javascript("Fee too low. Required: \(required) sompi. Update the custom fee.")
+            }
+            fee = required
+        }
+        throw EngineError.javascript("A safe funding fee could not be calculated for this balance.")
+    }
+
+    func prepareVaultTransactionWithFeeOption(
+        rate: Double?, maximumFee: UInt64 = 10_000_000,
+        build: (UInt64) async throws -> String
+    ) async throws -> PreparedVaultTransaction {
+        var normalError: Error?
+        if let rate {
+            guard rate.isFinite, rate >= 0 else {
+                throw EngineError.javascript("The node returned an invalid fee rate.")
+            }
+            do {
+                let normal = try await prepareVaultTransaction(rate: rate, maximumFee: maximumFee, build: build)
+                return PreparedVaultTransaction(pskb: normal.pskb, feeSompi: normal.feeSompi,
+                                                requiresLowerFeeConfirmation: false)
+            } catch {
+                normalError = error
+            }
+        }
+        do {
+            let relay = try await prepareVaultTransaction(rate: 100, maximumFee: maximumFee,
+                relayMinimumOnly: true, build: build)
+            return PreparedVaultTransaction(pskb: relay.pskb, feeSompi: relay.feeSompi,
+                                            requiresLowerFeeConfirmation: true)
+        } catch {
+            throw normalError ?? error
+        }
+    }
+
+    func validateProtectedVaultPendingExits(
+        _ wire: String, vault: ProtectedVault, destination: String, network: KaspaNetwork
+    ) async throws {
+        guard let address = vault.vaultAddress,
+              CovenantNetworkPolicy.hasExpectedAddressPrefix(address, network: network),
+              CovenantNetworkPolicy.hasExpectedAddressPrefix(destination, network: network) else {
+            throw EngineError.javascript("The pending withdrawal does not match the selected network.")
+        }
+        let summary = try await summarizePSKB(wire, network: network)
+        guard let output = summary.outputs?.first, let amount = output.amountSompi,
+              let script = output.scriptHex, script.count.isMultiple(of: 2),
+              script.allSatisfy(\.isHexDigit), let covenantID = output.covenantID else {
+            throw EngineError.javascript("The pending withdrawal output could not be verified.")
+        }
+        let bytes = stride(from: 0, to: script.count, by: 2).compactMap {
+            UInt8(script.dropFirst($0).prefix(2), radix: 16)
+        }
+        // Prospective output for sizing only. Never signed or broadcast.
+        let pending = WalletUTXO(txID: String(repeating: "0", count: 64), index: 0,
+            amount: amount, scriptPublicKey: bytes, blockDAAScore: 0, covenantID: covenantID)
+        for path in ["mature", "cancel"] {
+            _ = try await prepareVaultTransaction(rate: 100, maximumFee: vault.maximumFeeSompi, relayMinimumOnly: true) { fee in
+                try await self.buildProtectedVaultV2PendingSpendPSKB(
+                    utxo: pending, vault: vault, committedDestination: destination,
+                    path: path, feeSompi: fee)
+            }
+        }
+    }
+
+    func buildProtectedVaultFundingPSKB(
+        profile: WalletProfile,
+        selectedInputs: [WalletUTXO],
+        vault: ProtectedVault,
+        amountSompi: UInt64,
+        feeSompi: UInt64,
+        changeIndex: Int? = nil,
+        requireRelayFee: Bool = true
+    ) async throws -> String {
+        guard let index = vault.ownerDerivationIndex,
+              let recovery = vault.recoveryAddress,
+              let recoveryPath = vault.recoveryPath else {
+            throw EngineError.javascript("Vault rules are incomplete.")
+        }
+        // Preserve the existing creation minimum while fee-policy work remains.
+        guard amountSompi >= 10_000_000 else {
+            throw EngineError.javascript("Vault deposit must be at least 0.1 \(KaspaNetwork(rawValue: profile.network)?.currencySymbol ?? "KAS").")
+        }
+        let descriptor = try await deriveProtectedVault(
+            profile: profile, receiveIndex: index,
+            approvedAddresses: vault.approvedAddresses, recoveryAddress: recovery,
+            emergencyAnytime: recoveryPath == .emergencyAnytime,
+            delayDAA: try protectedVaultDelayDAA(vault),
+            scriptVersion: vault.effectiveScriptVersion
+        )
+        guard descriptor.ownerPublicKey.caseInsensitiveCompare(vault.ownerPublicKey ?? "") == .orderedSame,
+              descriptor.redeemScriptHex.caseInsensitiveCompare(vault.redeemScriptHex ?? "") == .orderedSame,
+              descriptor.vaultAddress.caseInsensitiveCompare(vault.vaultAddress ?? "") == .orderedSame,
+              let fundingJSON = descriptor.fundingDescriptorJSON else {
+            throw EngineError.javascript("Saved vault rules do not match the funding address.")
+        }
+        return try await buildProtectedVaultFundingPSKB(
+            profile: profile, selectedInputs: selectedInputs,
+            vaultAddress: descriptor.vaultAddress, amountSompi: amountSompi,
+            feeSompi: feeSompi, changeIndex: changeIndex, descriptorJSON: fundingJSON, requireRelayFee: requireRelayFee
+        )
+    }
+
     func buildProtectedVaultFundingPSKB(
         profile: WalletProfile,
         selectedInputs: [WalletUTXO],
         vaultAddress: String,
         amountSompi: UInt64,
         feeSompi: UInt64,
-        changeIndex: Int? = nil
+        changeIndex: Int? = nil,
+        descriptorJSON: String? = nil,
+        requireRelayFee: Bool = true
     ) async throws -> String {
-        guard profile.network == KaspaNetwork.testnet10.rawValue else {
+        guard [KaspaNetwork.mainnet.rawValue, KaspaNetwork.testnet10.rawValue].contains(profile.network) else {
             throw EngineError.javascript(
-                "Protected Vaults are not yet available on Mainnet."
+                "Unsupported vault network."
             )
         }
         try await ensureReady()
@@ -1072,7 +1444,7 @@ final class KasSignerEngine: NSObject, ObservableObject {
             """
             try {
                 const value = await window.kaspi.buildProtectedVaultFundingPSKB(
-                    wallet, vaultAddress, amountSompi, feeSompi, utxosJSON
+                    wallet, vaultAddress, amountSompi, feeSompi, utxosJSON, descriptorJSON
                 );
                 return { ok: true, value };
             } catch (error) {
@@ -1084,7 +1456,8 @@ final class KasSignerEngine: NSObject, ObservableObject {
                 "vaultAddress": vaultAddress,
                 "amountSompi": String(amountSompi),
                 "feeSompi": String(feeSompi),
-                "utxosJSON": utxosJSON
+                "utxosJSON": utxosJSON,
+                "descriptorJSON": descriptorJSON ?? ""
             ],
             in: nil,
             contentWorld: .page
@@ -1099,6 +1472,7 @@ final class KasSignerEngine: NSObject, ObservableObject {
               normalized.allSatisfy(\.isHexDigit) else {
             throw EngineError.javascript("The tagged funding PSKB was not valid hexadecimal.")
         }
+        _ = try await vaultTransactionPolicy(normalized, requireRelayFee: requireRelayFee)
         return normalized
     }
 
@@ -1106,6 +1480,9 @@ final class KasSignerEngine: NSObject, ObservableObject {
         utxo: WalletUTXO, descriptor: TimeLockedDestinationDescriptor,
         feeSompi: UInt64
     ) async throws -> String {
+        guard [1, 2, 3].contains(descriptor.effectiveScriptVersion) else {
+            throw EngineError.javascript("Unsupported covenant version.")
+        }
         try await ensureReady()
         let data = try JSONEncoder().encode(utxo)
         guard let utxoJSON = String(data: data, encoding: .utf8) else {
@@ -1115,7 +1492,7 @@ final class KasSignerEngine: NSObject, ObservableObject {
             """
             try {
                 const value = window.kaspi.buildTimeLockedClaimPSKB(
-                    utxoJSON, ownerPublicKey, destination, locktimeDAA, nonceHex, feeSompi
+                    utxoJSON, ownerPublicKey, destination, locktimeDAA, nonceHex, feeSompi, scriptVersion
                 );
                 return { ok: true, value };
             } catch (error) {
@@ -1128,6 +1505,7 @@ final class KasSignerEngine: NSObject, ObservableObject {
                 "destination": descriptor.destinationAddress,
                 "locktimeDAA": String(descriptor.locktimeDAA),
                 "nonceHex": descriptor.nonceHex,
+                "scriptVersion": descriptor.effectiveScriptVersion,
                 "feeSompi": String(feeSompi)
             ], in: nil, contentWorld: .page
         )
@@ -1218,6 +1596,9 @@ final class KasSignerEngine: NSObject, ObservableObject {
         path: String,
         feeSompi: UInt64
     ) async throws -> String {
+        guard [2, 3, 4].contains(vault.effectiveScriptVersion) else {
+            throw EngineError.javascript("Unsupported covenant version.")
+        }
         try await ensureReady()
         guard let owner = vault.ownerPublicKey,
               let recovery = vault.recoveryAddress,
@@ -1227,12 +1608,13 @@ final class KasSignerEngine: NSObject, ObservableObject {
         let utxoJSON = String(decoding: try JSONEncoder().encode(utxo), as: UTF8.self)
         let delayDAA = try protectedVaultDelayDAA(vault)
         let result = try await webView.callAsyncJavaScript(
-            "return window.kaspi.buildProtectedVaultV2SpendPSKB(utxoJSON, owner, approved, recovery, destination, delayDAA, emergency, path, fee);",
+            "return window.kaspi.buildProtectedVaultV2SpendPSKB(utxoJSON, owner, approved, recovery, destination, delayDAA, emergency, path, fee, scriptVersion);",
             arguments: [
                 "utxoJSON": utxoJSON, "owner": owner,
                 "approved": vault.approvedAddresses, "recovery": recovery,
                 "destination": destination, "delayDAA": String(delayDAA),
                 "emergency": recoveryPath == .emergencyAnytime,
+                "scriptVersion": vault.effectiveScriptVersion,
                 "path": path, "fee": String(feeSompi)
             ], in: nil, contentWorld: .page
         )
@@ -1247,6 +1629,9 @@ final class KasSignerEngine: NSObject, ObservableObject {
         path: String,
         feeSompi: UInt64
     ) async throws -> String {
+        guard [2, 3, 4].contains(vault.effectiveScriptVersion) else {
+            throw EngineError.javascript("Unsupported covenant version.")
+        }
         try await ensureReady()
         guard let owner = vault.ownerPublicKey, let recovery = vault.recoveryAddress else {
             throw EngineError.javascript("Vault recovery rules are missing.")
@@ -1254,11 +1639,12 @@ final class KasSignerEngine: NSObject, ObservableObject {
         let utxoJSON = String(decoding: try JSONEncoder().encode(utxo), as: UTF8.self)
         let delayDAA = try protectedVaultDelayDAA(vault)
         let result = try await webView.callAsyncJavaScript(
-            "return window.kaspi.buildProtectedVaultV2PendingSpendPSKB(utxoJSON, owner, recovery, destination, delayDAA, path, fee);",
+            "return window.kaspi.buildProtectedVaultV2PendingSpendPSKB(utxoJSON, owner, recovery, destination, delayDAA, path, fee, scriptVersion);",
             arguments: [
                 "utxoJSON": utxoJSON, "owner": owner, "recovery": recovery,
                 "destination": committedDestination, "delayDAA": String(delayDAA),
-                "path": path, "fee": String(feeSompi)
+                "path": path, "fee": String(feeSompi),
+                "scriptVersion": vault.effectiveScriptVersion
             ], in: nil, contentWorld: .page
         )
         guard let signed = result as? String, !signed.isEmpty else { throw EngineError.invalidResponse }
@@ -1269,15 +1655,19 @@ final class KasSignerEngine: NSObject, ObservableObject {
         vault: ProtectedVault,
         destination: String
     ) async throws -> ProtectedVaultPendingDescriptor {
+        guard [2, 3, 4].contains(vault.effectiveScriptVersion) else {
+            throw EngineError.javascript("Unsupported covenant version.")
+        }
         try await ensureReady()
         guard let owner = vault.ownerPublicKey, let recovery = vault.recoveryAddress else {
             throw EngineError.javascript("Vault recovery rules are missing.")
         }
         let delayDAA = try protectedVaultDelayDAA(vault)
         let result = try await webView.callAsyncJavaScript(
-            "return window.kaspi.deriveProtectedVaultPendingWithRecovery(owner, destination, recovery, delayDAA);",
+            "return window.kaspi.deriveProtectedVaultPendingWithRecovery(owner, destination, recovery, delayDAA, scriptVersion);",
             arguments: ["owner": owner, "destination": destination,
-                        "recovery": recovery, "delayDAA": String(delayDAA)],
+                        "recovery": recovery, "delayDAA": String(delayDAA),
+                        "scriptVersion": vault.effectiveScriptVersion],
             in: nil, contentWorld: .page
         )
         guard let json = result as? [String: Any] else { throw EngineError.invalidResponse }
@@ -1287,7 +1677,7 @@ final class KasSignerEngine: NSObject, ObservableObject {
         )
     }
 
-    private func protectedVaultDelayDAA(_ vault: ProtectedVault) throws -> UInt64 {
+    func protectedVaultDelayDAA(_ vault: ProtectedVault) throws -> UInt64 {
         guard (0...365).contains(vault.delayDays),
               (0...23).contains(vault.delayHours),
               (0...59).contains(vault.delayMinutes) else {
@@ -1370,6 +1760,67 @@ final class KasSignerEngine: NSObject, ObservableObject {
         return normalized
     }
 
+
+    func prepareVaultSigningPSKB(_ wireHex: String, chain: UInt32, index: UInt32, network: KaspaNetwork, signingKpub: String) async throws -> String {
+        try await ensureReady()
+        let result = try await webView.callAsyncJavaScript(
+            """
+            try { return { value: window.kaspi.prepareVaultSigningPSKB(wireHex, chain, index, network, kpub) }; }
+            catch (error) { return { error: String(error?.message ?? error) }; }
+            """,
+            arguments: ["wireHex": wireHex, "chain": chain, "index": index, "network": network.rawValue, "kpub": signingKpub],
+            in: nil, contentWorld: .page
+        )
+        guard let response = result as? [String: Any] else { throw EngineError.invalidResponse }
+        if let error = response["error"] as? String { throw EngineError.javascript(error) }
+        guard let wire = response["value"] as? String, wire.lowercased().hasPrefix("50534b42"),
+              wire.count.isMultiple(of: 2), wire.allSatisfy(\.isHexDigit) else {
+            throw EngineError.invalidResponse
+        }
+        return wire.lowercased()
+    }
+
+    func deriveVaultSigningPublicKey(kpub: String, chain: UInt32, index: UInt32) async throws -> String {
+        try await ensureReady()
+        let result = try await webView.callAsyncJavaScript(
+            "return window.kaspi.deriveVaultSigningPublicKey(kpub, chain, index);",
+            arguments: ["kpub": kpub, "chain": chain, "index": index],
+            in: nil, contentWorld: .page
+        )
+        guard let key = result as? String, key.count == 64, key.allSatisfy(\.isHexDigit) else {
+            throw EngineError.invalidResponse
+        }
+        return key.lowercased()
+    }
+
+    func prepareNetworkSigningPSKB(_ wireHex: String, profile: WalletProfile, network: KaspaNetwork) async throws -> String {
+        guard profile.network == network.rawValue else {
+            throw EngineError.javascript("The signing account does not match the selected network.")
+        }
+        try await ensureReady()
+        let wallet: [String: Any] = [
+            "kpub": profile.kpub,
+            "receive_addresses": profile.receiveAddresses,
+            "change_addresses": profile.changeAddresses,
+            "next_receive_index": profile.nextReceiveIndex,
+            "next_change_index": profile.nextChangeIndex
+        ]
+        let result = try await webView.callAsyncJavaScript(
+            """
+            try {
+                return { ok: true, value: window.kaspi.prepareNetworkSigningPSKB(wireHex, wallet, signingNetwork) };
+            } catch (error) {
+                return { ok: false, error: String(error?.message ?? error) };
+            }
+            """,
+            arguments: ["wireHex": wireHex, "wallet": wallet, "signingNetwork": network == .mainnet ? 0 : 1], in: nil, contentWorld: .page
+        )
+        guard let response = result as? [String: Any] else { throw EngineError.invalidResponse }
+        guard response["ok"] as? Bool == true, let value = response["value"] as? String else {
+            throw EngineError.javascript(response["error"] as? String ?? "Could not prepare signing request.")
+        }
+        return value
+    }
 
     func relayPSKBToKSPT(
         _ wireHex: String

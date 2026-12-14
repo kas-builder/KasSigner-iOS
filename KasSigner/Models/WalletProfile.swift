@@ -1,11 +1,21 @@
 import Foundation
 import CryptoKit
 
+enum WalletSigningMode: String, Codable {
+    case external
+    case localTestnet
+}
+
 struct WalletProfile: Identifiable, Codable, Equatable {
     let id: UUID
     var name: String
     let kpub: String
     let network: String
+    let signingMode: WalletSigningMode
+
+    var isLocalTestnetWallet: Bool {
+        network == KaspaNetwork.testnet10.rawValue && signingMode == .localTestnet
+    }
     let importedAt: Date
     var receiveAddresses: [String]
     var changeAddresses: [String]
@@ -40,12 +50,14 @@ struct WalletProfile: Identifiable, Codable, Equatable {
         lastHistoricalDiscoveryAt: Date? = nil,
         requiresInitialDiscovery: Bool = false,
         requiresInitialHistorySync: Bool = false,
-        requiresTestnetVaultRecovery: Bool = false
+        requiresTestnetVaultRecovery: Bool = false,
+        signingMode: WalletSigningMode? = nil
     ) {
         self.id = id
         self.name = name
         self.kpub = kpub
         self.network = network
+        self.signingMode = signingMode ?? (network == KaspaNetwork.testnet10.rawValue ? .localTestnet : .external)
         self.importedAt = importedAt
         self.receiveAddresses = receiveAddresses
         self.changeAddresses = changeAddresses
@@ -63,6 +75,7 @@ struct WalletProfile: Identifiable, Codable, Equatable {
         case name
         case kpub
         case network
+        case signingMode
         case importedAt
         case receiveAddresses
         case changeAddresses
@@ -81,6 +94,8 @@ struct WalletProfile: Identifiable, Codable, Equatable {
         name = try container.decode(String.self, forKey: .name)
         kpub = try container.decode(String.self, forKey: .kpub)
         network = try container.decode(String.self, forKey: .network)
+        signingMode = try container.decodeIfPresent(WalletSigningMode.self, forKey: .signingMode)
+            ?? (network == KaspaNetwork.testnet10.rawValue ? .localTestnet : .external)
         importedAt = try container.decode(Date.self, forKey: .importedAt)
         receiveAddresses = try container.decode([String].self, forKey: .receiveAddresses)
         changeAddresses = try container.decode([String].self, forKey: .changeAddresses)

@@ -20,11 +20,97 @@ private func vaultSummaryHeader(isArchived: Bool) -> some View {
     }
 }
 
+struct SetupDraftAddressValidationRequest: Equatable {
+    let address: String
+    let network: String
+
+    init(address: String, network: String) {
+        self.address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "kaspatest://", with: "kaspatest:", options: [.caseInsensitive])
+            .replacingOccurrences(of: "kaspa://", with: "kaspa:", options: [.caseInsensitive])
+        self.network = network
+    }
+}
+
+struct SetupDraftAddressValidationState {
+    private(set) var result: AddressValidationResult?
+    private(set) var isValidating = false
+    private var token: UUID?
+
+    mutating func begin() -> UUID {
+        let token = UUID()
+        self.token = token
+        result = nil
+        isValidating = true
+        return token
+    }
+
+    @discardableResult
+    mutating func complete(_ result: AddressValidationResult, token: UUID) -> Bool {
+        guard self.token == token else { return false }
+        self.result = result
+        self.token = nil
+        isValidating = false
+        return true
+    }
+
+    mutating func cancel(token: UUID) {
+        guard self.token == token else { return }
+        self.token = nil
+        isValidating = false
+    }
+}
+
+@MainActor
+private func revalidateSetupDraftAddress(
+    address: Binding<String>, state: Binding<SetupDraftAddressValidationState>,
+    network: String, engine: KasSignerEngine
+) async {
+    let request = SetupDraftAddressValidationRequest(address: address.wrappedValue, network: network)
+    guard !request.address.isEmpty else {
+        state.wrappedValue = SetupDraftAddressValidationState()
+        return
+    }
+    let token = state.wrappedValue.begin()
+    defer { state.wrappedValue.cancel(token: token) }
+    do {
+        try await Task.sleep(for: .milliseconds(250))
+        let result = try await engine.validateAddress(request.address)
+        try Task.checkCancellation()
+        guard request == SetupDraftAddressValidationRequest(address: address.wrappedValue, network: network) else { return }
+        if state.wrappedValue.complete(result, token: token), result.valid, result.network == network,
+           let normalized = result.normalized, normalized != address.wrappedValue {
+            address.wrappedValue = normalized
+        }
+    } catch is CancellationError {
+        // Cancellation leaves the field unchecked; the next appearance restarts it.
+    } catch {
+        guard !Task.isCancelled,
+              request == SetupDraftAddressValidationRequest(address: address.wrappedValue, network: network) else { return }
+        state.wrappedValue.complete(AddressValidationResult(
+            valid: false, network: nil, normalized: nil, reason: error.localizedDescription), token: token)
+    }
+}
+
+private struct SetupDraftAddressRevalidation: ViewModifier {
+    @Binding var address: String
+    @Binding var state: SetupDraftAddressValidationState
+    let network: String
+    @EnvironmentObject private var engine: KasSignerEngine
+
+    func body(content: Content) -> some View {
+        content.task(id: SetupDraftAddressValidationRequest(address: address, network: network)) {
+            await revalidateSetupDraftAddress(address: $address, state: $state, network: network, engine: engine)
+        }
+    }
+}
+
 private struct ProtectedVaultAddressDraft: Identifiable {
     let id = UUID()
     var address = ""
-    var validation: AddressValidationResult?
-    var isValidating = false
+    var validationState = SetupDraftAddressValidationState()
+    var validation: AddressValidationResult? { validationState.result }
+    var isValidating: Bool { validationState.isValidating }
 
     init(address: String = "") {
         self.address = address
@@ -34,70 +120,12 @@ private struct ProtectedVaultAddressDraft: Identifiable {
 private struct ProtectedVaultAddressDisplayCard: View {
     let title: String
     let address: String
-    var embedded = false
-    var compact = false
-
-    @EnvironmentObject private var copyFeedbackCenter: CopyFeedbackCenter
 
     var body: some View {
-        if compact {
-            Button {
-                PrivatePasteboard.copy(address)
-                copyFeedbackCenter.showCopied(address)
-            } label: {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(title)
-                        .font(.subheadline)
-                        .foregroundStyle(.primary)
-
-                    Text(address)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    Color(.secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                )
-            }
-            .buttonStyle(SubtlePressButtonStyle())
-            .accessibilityLabel("Copy \(title)")
-        } else {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(title)
-                .font(.headline.weight(.semibold))
-
-            Button {
-                PrivatePasteboard.copy(address)
-                copyFeedbackCenter.showCopied(address)
-            } label: {
-                Text(address)
-                    .font(.body.monospaced().weight(.regular))
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
-                    .background(
-                        Color(.tertiarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    )
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(Color.primary.opacity(0.07), lineWidth: 1)
-                    }
-            }
-            .buttonStyle(SubtlePressButtonStyle())
-            .accessibilityLabel("Copy \(title)")
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(embedded ? 0 : 16)
-        .background(embedded ? Color.clear : Color(.secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        }
+        SendReviewAddressCard(
+            title: title, address: address,
+            accessibilityLabel: "Copy \(title)"
+        )
     }
 }
 
@@ -170,38 +198,42 @@ private struct ProtectedVaultButtonStyle: ButtonStyle {
     }
 }
 
-private struct ProtectedVaultSecurityCheck: Identifiable {
+struct ProtectedVaultSecurityCheck: Identifiable {
     let title: String
     let passed: Bool?
 
     var id: String { title }
 }
 
-private struct ProtectedVaultSecurityChecksCard: View {
+struct ProtectedVaultSecurityChecksCard: View {
     let checks: [ProtectedVaultSecurityCheck]
     var showsTitle = true
 
     private let accentColor = Color(red: 0.20, green: 0.62, blue: 0.57)
 
+    private var usesRoomierSpacing: Bool { checks.count == 6 || checks.count == 8 }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: usesRoomierSpacing ? 16 : 12) {
             if showsTitle {
                 Text("Security Checks")
                     .font(.title3.weight(.semibold))
             }
 
-            ForEach(Array(checks.enumerated()), id: \.offset) { index, check in
-                if index > 0 {
-                    Divider()
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(checks.enumerated()), id: \.offset) { index, check in
+                    if index > 0 {
+                        Divider()
+                            .padding(.vertical, usesRoomierSpacing ? 10 : 6)
+                    }
+                    HStack(alignment: .top, spacing: 12) {
+                        statusIcon(for: check.passed)
+                            .frame(width: 20, height: 20)
+                        Text(check.title)
+                            .font(.subheadline)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
-                HStack(alignment: .top, spacing: 12) {
-                    statusIcon(for: check.passed)
-                        .frame(width: 20, height: 20)
-                    Text(check.title)
-                        .font(.subheadline)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(.vertical, 3)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -235,6 +267,7 @@ private struct ProtectedVaultRuleSelection {
     var delayHours = 0
     var delayMinutes = 0
     var recoveryPath: RecoveryPath = .emergencyAnytime
+    var scriptVersion = CovenantCreationPolicy.protectedScriptVersion
 }
 
 private func protectedVaultRuleSelection(from draft: ProtectedVaultSetupDraft) -> ProtectedVaultRuleSelection {
@@ -251,7 +284,8 @@ private func protectedVaultRuleSelection(from draft: ProtectedVaultSetupDraft) -
         delayDays: draft.delayDays,
         delayHours: draft.delayHours,
         delayMinutes: draft.delayMinutes,
-        recoveryPath: draft.recoveryPath
+        recoveryPath: draft.recoveryPath,
+        scriptVersion: draft.effectiveScriptVersion
     )
 }
 
@@ -268,10 +302,77 @@ enum SendTransactionType: String, CaseIterable, Identifiable, Codable, Hashable 
     var id: Self { self }
 }
 
+private struct VaultFundingRetryAlert: ViewModifier {
+    @ObservedObject var coordinator: VaultFundingRetryCoordinator
+    let retry: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .alert(coordinator.notice?.rawValue ?? "Funding retry failed", isPresented: Binding(
+                get: { coordinator.notice != nil },
+                set: { if !$0 { coordinator.notice = nil } }
+            )) {
+                if coordinator.notice == .failed {
+                    Button("Retry", action: retry)
+                    Button("Cancel", role: .cancel) { }
+                } else {
+                    Button("OK", role: .cancel) { }
+                }
+            }
+            .onDisappear { coordinator.cancel() }
+    }
+}
+
+@MainActor
+private func retrySavedVaultFunding(id: UUID, profileID: UUID, type: VaultArchiveRecordType,
+                                   coordinator: VaultFundingRetryCoordinator, store: ProtectedVaultStore,
+                                   engine: KasSignerEngine, preferences: AppPreferences,
+                                   walletStore: WalletStore, appLock: AppLockService,
+                                   syncService: WalletSyncService, refresh: () async -> Void) async {
+    let network = preferences.network
+    let node = preferences.nodeConfiguration
+    let context = VaultRefreshCoordinator.Context(network: network.rawValue, node: node)
+    guard let profile = walletStore.profiles.first(where: { $0.id == profileID && $0.network == network.rawValue }) else {
+        coordinator.notice = .failed; return
+    }
+    func checkContext() throws {
+        try CovenantNetworkPolicy.requireCurrentReview(context,
+            current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+            accountID: profileID, selectedAccountID: walletStore.selectedProfileID)
+    }
+    await coordinator.retry(id: id, type: type, profile: profile, network: network,
+        store: store, engine: engine, node: node, verifyContext: checkContext,
+        authorize: { await appLock.authorizeTransactionBroadcast() }, onSubmitted: { attempt, transactionID in
+            do {
+                let summary = try await engine.summarizePSKB(attempt.signedPSKB, network: network)
+                try checkContext()
+                let changes = (summary.outputs ?? []).compactMap { output in
+                    profile.changeAddresses.firstIndex { $0.caseInsensitiveCompare(output.address ?? "") == .orderedSame }
+                }
+                let walletSaved = walletStore.recordBroadcastedTransaction(profileID: profileID, transactionID: transactionID,
+                    destination: attempt.vaultAddress, amountSompi: attempt.amountSompi, feeSompi: attempt.feeSompi,
+                    committedChangeIndices: changes)
+                let ownerSaved: Bool
+                if type == .timeLocked, let index = store.timeLockedSetupDraft(id: id)?.ownerDerivationIndex {
+                    ownerSaved = walletStore.recordSelectedReceiveAddress(profileID: profileID, index: Int(index))
+                } else { ownerSaved = true }
+                if !walletSaved || !ownerSaved || store.storageError != nil { coordinator.notice = .recordPending }
+            } catch {
+                coordinator.notice = .recordPending
+            }
+            guard (try? checkContext()) != nil else { return }
+            await syncService.refreshAfterBroadcast(profileID: profileID, walletStore: walletStore,
+                protectedVaultStore: store, engine: engine, preferences: preferences)
+            guard (try? checkContext()) != nil else { return }
+            await refresh()
+        })
+}
+
 private struct ProtectedVaultDraftExitPrompt: ViewModifier {
     @Binding var isPresented: Bool
     let draftID: UUID?
     let makeDraft: () -> ProtectedVaultSetupDraft
+    @State private var actionError: String?
 
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var protectedVaultStore: ProtectedVaultStore
@@ -294,12 +395,16 @@ private struct ProtectedVaultDraftExitPrompt: ViewModifier {
             }
             .alert("Leave Vault Setup?", isPresented: $isPresented) {
                 Button("Save as Draft") {
-                    protectedVaultStore.saveSetupDraft(makeDraft())
+                    guard protectedVaultStore.saveSetupDraft(makeDraft()) else {
+                        actionError = protectedVaultStore.storageError ?? "The draft could not be saved. Retry before leaving."
+                        return
+                    }
                     dismiss()
                 }
                 Button("Cancel Draft", role: .destructive) {
-                    if let draftID {
-                        protectedVaultStore.removeSetupDraft(id: draftID)
+                    if let draftID, !protectedVaultStore.cancelProtectedDraft(id: draftID) {
+                        actionError = protectedVaultStore.storageError ?? "This vault has funding activity and cannot be deleted as a draft."
+                        return
                     }
                     dismiss()
                 }
@@ -307,13 +412,20 @@ private struct ProtectedVaultDraftExitPrompt: ViewModifier {
             } message: {
                 Text("Save your vault setup to continue later, or cancel and remove this draft.")
             }
+            .alert("Draft Could Not Be Updated", isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
+                if protectedVaultStore.canRetryStorage {
+                    Button("Retry Vault Storage") { _ = protectedVaultStore.retryStorage() }
+                }
+                Button("OK", role: .cancel) { actionError = nil }
+            } message: { Text(actionError ?? "") }
     }
 }
 
 struct WalletHomeView: View {
     private struct VaultBroadcastReceipt: Identifiable {
         let id = UUID()
-        let vaultID: UUID
+        let returnContext: VaultBroadcastReturnContext
+        var vaultID: UUID { returnContext.vaultID }
         let transactionID: String
         let localRecordWarning: String?
     }
@@ -338,7 +450,7 @@ struct WalletHomeView: View {
         var title: String {
             switch self {
             case .mainnetProgrammableUTXO:
-                return "Not Built on Mainnet"
+                return "Account Network Mismatch"
             case .vaultRecordWarning:
                 return "Local Record Needs Attention"
             }
@@ -347,7 +459,7 @@ struct WalletHomeView: View {
         var message: String {
             switch self {
             case .mainnetProgrammableUTXO:
-                return "Programmable UTXOs and Protected Vaults are not yet available on Mainnet."
+                return "Select the account’s network to continue."
             case .vaultRecordWarning(let warning):
                 return warning
             }
@@ -383,10 +495,10 @@ struct WalletHomeView: View {
         case timeLockedSetupDraft(UUID, isArchived: Bool)
         case protectedVaultRules(UUID)
         case protectedVaultSetupDraft(UUID)
-        case protectedVaultDetail(UUID, isArchived: Bool)
+        case protectedVaultDetail(UUID, isArchived: Bool, showPendingWithdrawal: Bool = true)
         case spendProtectedVault(UUID)
         case fundProtectedVault(UUID)
-        case reviewVaultFunding(UUID)
+        case reviewVaultFunding(ProtectedVaultFundingSession)
     }
 
     @State private var navigationPath = NavigationPath()
@@ -396,7 +508,6 @@ struct WalletHomeView: View {
     @State private var showingSendFlow = false
     @State private var protectedVaultFundingSelections: [UUID: [WalletUTXO]] = [:]
     @State private var protectedVaultFundingFeeSelections: [UUID: ProtectedVaultFundingFeeSelection] = [:]
-    @State private var protectedVaultDraftsAwaitingFunding: [UUID: ProtectedVault] = [:]
     @Environment(\.legibilityWeight) private var legibilityWeight
     @EnvironmentObject private var walletStore: WalletStore
     @EnvironmentObject private var engine: KasSignerEngine
@@ -417,6 +528,7 @@ struct WalletHomeView: View {
     @State private var contextVaultRenameText = ""
     @State private var showingContextVaultRename = false
     @State private var showingContextVaultRemoval = false
+    @State private var vaultActionError: String?
     @State private var isArchivedVaultsExpanded = false
 
     var body: some View {
@@ -501,23 +613,23 @@ struct WalletHomeView: View {
                     }
                 case .programmableUTXOTypes(let profileID):
                     if let profile = walletStore.profiles.first(where: { $0.id == profileID }) {
-                        if profile.network == KaspaNetwork.testnet10.rawValue {
+                        if profile.network == preferences.network.rawValue {
                             programmableUTXOTypeSelection(profile)
                         } else {
-                            mainnetVaultUnavailableView
+                            vaultNetworkUnavailableView
                         }
                     } else {
                         unavailableAccountView
                     }
                 case .timeLockedUTXORules(let profileID):
                     if let profile = walletStore.profiles.first(where: { $0.id == profileID }) {
-                        if profile.network == KaspaNetwork.testnet10.rawValue {
+                        if profile.network == preferences.network.rawValue {
                             TimeLockedUTXORulesView(
                                 profile: profile,
                                 onFundingComplete: presentTimeLockedBroadcast
                             )
                         } else {
-                            mainnetVaultUnavailableView
+                            vaultNetworkUnavailableView
                         }
                     } else {
                         unavailableAccountView
@@ -525,7 +637,7 @@ struct WalletHomeView: View {
                 case .timeLockedSetupDraft(let draftID, let isArchived):
                     if let draft = protectedVaultStore.timeLockedSetupDraft(id: draftID),
                        let profile = walletStore.profiles.first(where: { $0.id == draft.profileID }) {
-                        if profile.network == KaspaNetwork.testnet10.rawValue {
+                        if profile.network == preferences.network.rawValue {
                             TimeLockedVaultSetupDraftResumeView(
                                 draft: draft,
                                 profile: profile,
@@ -533,22 +645,25 @@ struct WalletHomeView: View {
                                 onFundingComplete: presentTimeLockedBroadcast
                             )
                         } else {
-                            mainnetVaultUnavailableView
+                            vaultNetworkUnavailableView
                         }
                     } else {
                         ContentUnavailableView("Draft Unavailable", systemImage: "doc.text.magnifyingglass")
                     }
                 case .protectedVaultRules(let profileID):
                     if let profile = walletStore.profiles.first(where: { $0.id == profileID }) {
-                        if profile.network == KaspaNetwork.testnet10.rawValue {
+                        if profile.network == preferences.network.rawValue {
                             ProtectedVaultRulesView(profile: profile) { vault, selectedUTXOs, feeSelection in
                                 protectedVaultFundingSelections[vault.id] = selectedUTXOs
                                 protectedVaultFundingFeeSelections[vault.id] = feeSelection
-                                protectedVaultDraftsAwaitingFunding[vault.id] = vault
-                                navigationPath.append(WalletRoute.reviewVaultFunding(vault.id))
+                                var fundingPreferences = vault.fundingPreferences ?? ProtectedVaultFundingPreferences()
+                                fundingPreferences.feeChoiceRawValue = feeSelection.choice.rawValue
+                                fundingPreferences.customFeeText = feeSelection.customFeeText
+                                navigationPath.append(WalletRoute.reviewVaultFunding(.init(
+                                    vault: vault, selectedUTXOs: selectedUTXOs, preferences: fundingPreferences)))
                             }
                         } else {
-                            mainnetVaultUnavailableView
+                            vaultNetworkUnavailableView
                         }
                     } else {
                         unavailableAccountView
@@ -556,30 +671,33 @@ struct WalletHomeView: View {
                 case .protectedVaultSetupDraft(let draftID):
                     if let draft = protectedVaultStore.setupDraft(id: draftID),
                        let profile = walletStore.profiles.first(where: { $0.id == draft.profileID }) {
-                        if profile.network == KaspaNetwork.testnet10.rawValue {
+                        if profile.network == preferences.network.rawValue {
                             ProtectedVaultSetupDraftResumeView(draft: draft, profile: profile) { vault, selectedUTXOs, feeSelection in
                                 protectedVaultFundingSelections[vault.id] = selectedUTXOs
                                 protectedVaultFundingFeeSelections[vault.id] = feeSelection
-                                protectedVaultDraftsAwaitingFunding[vault.id] = vault
-                                navigationPath.append(WalletRoute.reviewVaultFunding(vault.id))
+                                var fundingPreferences = vault.fundingPreferences ?? ProtectedVaultFundingPreferences()
+                                fundingPreferences.feeChoiceRawValue = feeSelection.choice.rawValue
+                                fundingPreferences.customFeeText = feeSelection.customFeeText
+                                navigationPath.append(WalletRoute.reviewVaultFunding(.init(
+                                    vault: vault, selectedUTXOs: selectedUTXOs, preferences: fundingPreferences)))
                             }
                         } else {
-                            mainnetVaultUnavailableView
+                            vaultNetworkUnavailableView
                         }
                     } else {
                         ContentUnavailableView("Draft Unavailable", systemImage: "doc.text.magnifyingglass")
                     }
-                case .protectedVaultDetail(let vaultID, let isArchived):
+                case .protectedVaultDetail(let vaultID, let isArchived, let showPendingWithdrawal):
                     if let vault = protectedVaultStore.vaults.first(where: { $0.id == vaultID }),
                        let profile = walletStore.profiles.first(where: { $0.id == vault.profileID }) {
-                        if profile.network == KaspaNetwork.testnet10.rawValue {
+                        if profile.network == preferences.network.rawValue {
                             Group {
-                                if vault.status == .pendingWithdrawal && !isArchived {
+                                if vault.status == .pendingWithdrawal && !isArchived && showPendingWithdrawal {
                                     TestnetProtectedVaultSpendView(vaultID: vaultID) { transactionID, warning, startedDelay in
                                         if startedDelay {
                                             showDelayProgress(vaultID: vaultID, warning: warning)
                                         } else {
-                                            presentVaultBroadcast(vaultID: vaultID, transactionID: transactionID, warning: warning)
+                                            presentVaultBroadcast(vaultID: vaultID, profile: profile, transactionID: transactionID, warning: warning)
                                         }
                                     }
                                 } else {
@@ -591,7 +709,7 @@ struct WalletHomeView: View {
                                 }
                             }
                         } else {
-                            mainnetVaultUnavailableView
+                            vaultNetworkUnavailableView
                         }
                     } else {
                         ContentUnavailableView("Vault Unavailable", systemImage: "lock.slash")
@@ -599,12 +717,12 @@ struct WalletHomeView: View {
                 case .spendProtectedVault(let vaultID):
                     if let vault = protectedVaultStore.vaults.first(where: { $0.id == vaultID }),
                        let profile = walletStore.profiles.first(where: { $0.id == vault.profileID }),
-                       profile.network == KaspaNetwork.testnet10.rawValue {
+                       profile.network == preferences.network.rawValue {
                         TestnetProtectedVaultSpendView(vaultID: vaultID) { transactionID, warning, startedDelay in
                             if startedDelay {
                                 showDelayProgress(vaultID: vaultID, warning: warning)
                             } else {
-                                presentVaultBroadcast(vaultID: vaultID, transactionID: transactionID, warning: warning)
+                                presentVaultBroadcast(vaultID: vaultID, profile: profile, transactionID: transactionID, warning: warning)
                             }
                         }
                     } else {
@@ -613,7 +731,7 @@ struct WalletHomeView: View {
                 case .fundProtectedVault(let vaultID):
                     if let vault = protectedVaultStore.vaults.first(where: { $0.id == vaultID }),
                        let profile = walletStore.profiles.first(where: { $0.id == vault.profileID }) {
-                        if profile.network == KaspaNetwork.testnet10.rawValue {
+                        if profile.network == preferences.network.rawValue {
                             if vault.status == .localDraft {
                                 VaultFundingUTXOSelectionView(
                                     vault: vault,
@@ -621,7 +739,7 @@ struct WalletHomeView: View {
                                     initialFeeSelection: protectedVaultFundingFeeSelections[vaultID]
                                         ?? ProtectedVaultFundingFeeSelection(),
                                     onBroadcast: { transactionID, warning in
-                                        presentVaultBroadcast(vaultID: vaultID, transactionID: transactionID, warning: warning)
+                                        presentVaultBroadcast(vaultID: vaultID, profile: profile, transactionID: transactionID, warning: warning)
                                     }
                                 )
                             } else {
@@ -632,28 +750,28 @@ struct WalletHomeView: View {
                                     initialFeeSelection: protectedVaultFundingFeeSelections[vaultID]
                                         ?? ProtectedVaultFundingFeeSelection(),
                                     onBroadcast: { transactionID, warning in
-                                        presentVaultBroadcast(vaultID: vaultID, transactionID: transactionID, warning: warning)
+                                        presentVaultBroadcast(vaultID: vaultID, profile: profile, transactionID: transactionID, warning: warning)
                                     }
                                 )
                             }
                         } else {
-                            mainnetVaultUnavailableView
+                            vaultNetworkUnavailableView
                         }
                     } else {
                         ContentUnavailableView("Vault Unavailable", systemImage: "lock.slash")
                     }
-                case .reviewVaultFunding(let vaultID):
-                    if let vault = protectedVaultStore.vaults.first(where: { $0.id == vaultID })
-                        ?? protectedVaultDraftsAwaitingFunding[vaultID],
-                       let profile = walletStore.profiles.first(where: { $0.id == vault.profileID }),
-                       let selectedUTXOs = protectedVaultFundingSelections[vaultID] {
-                        if profile.network == KaspaNetwork.testnet10.rawValue {
+                case .reviewVaultFunding(let session):
+                    let vaultID = session.vault.id
+                    let vault = protectedVaultStore.vaults.first(where: { $0.id == vaultID }) ?? session.vault
+                    if let profile = walletStore.profiles.first(where: { $0.id == vault.profileID }) {
+                        if profile.network == preferences.network.rawValue {
                             ReviewVaultFundingView(
                                 vault: vault,
                                 profile: profile,
-                                selectedUTXOs: selectedUTXOs,
-                                initialFeeSelection: protectedVaultFundingFeeSelections[vaultID]
-                                    ?? ProtectedVaultFundingFeeSelection(),
+                                selectedUTXOs: session.selectedUTXOs,
+                                initialFeeSelection: ProtectedVaultFundingFeeSelection(
+                                    choice: VaultFundingFeeChoice(rawValue: session.preferences.feeChoiceRawValue) ?? .normal,
+                                    customFeeText: session.preferences.customFeeText),
                                 onDraftBuilt: { builtVault in
                                     if !protectedVaultStore.vaults.contains(where: { $0.id == builtVault.id }) {
                                         guard let index = builtVault.ownerDerivationIndex,
@@ -664,17 +782,18 @@ struct WalletHomeView: View {
                                         guard protectedVaultStore.add(builtVault) else {
                                             return false
                                         }
+                                    } else if !protectedVaultStore.updateLocalFundingDraft(builtVault) {
+                                        return false
                                     }
-                                    protectedVaultStore.removeSetupDraft(id: builtVault.id)
-                                    protectedVaultDraftsAwaitingFunding.removeValue(forKey: builtVault.id)
+                                    guard protectedVaultStore.removeSetupDraft(id: builtVault.id) else { return false }
                                     return true
                                 },
                                 onBroadcast: { transactionID, warning in
-                                    presentVaultBroadcast(vaultID: vaultID, transactionID: transactionID, warning: warning)
+                                    presentVaultBroadcast(vaultID: vaultID, profile: profile, transactionID: transactionID, warning: warning)
                                 }
                             )
                         } else {
-                            mainnetVaultUnavailableView
+                            vaultNetworkUnavailableView
                         }
                     } else {
                         ContentUnavailableView(
@@ -691,10 +810,12 @@ struct WalletHomeView: View {
                 transactionID: receipt.transactionID,
                 localRecordWarning: receipt.localRecordWarning
             ) {
-                vaultBroadcastReceipt = nil
-                if hasSavedVaultTransaction(receipt.transactionID, vaultID: receipt.vaultID) {
+                let vault = protectedVaultStore.vaults.first { $0.id == receipt.vaultID }
+                if receipt.returnContext.canReturn(to: vault, selectedProfileID: walletStore.selectedProfileID,
+                    network: preferences.network.rawValue) {
                     navigateToVaultStatus(receipt.vaultID)
                 }
+                vaultBroadcastReceipt = nil
             }
         }
         .fullScreenCover(item: $timeLockedBroadcastReceipt) { receipt in
@@ -729,9 +850,9 @@ struct WalletHomeView: View {
         }
     }
 
-    private func presentVaultBroadcast(vaultID: UUID, transactionID: String, warning: String?) {
+    private func presentVaultBroadcast(vaultID: UUID, profile: WalletProfile, transactionID: String, warning: String?) {
         vaultBroadcastReceipt = VaultBroadcastReceipt(
-            vaultID: vaultID,
+            returnContext: .init(vaultID: vaultID, profileID: profile.id, network: profile.network),
             transactionID: transactionID,
             localRecordWarning: warning
         )
@@ -753,26 +874,17 @@ struct WalletHomeView: View {
         testnetBroadcastReceipt = TestnetBroadcastReceipt(transactionID: transactionID)
     }
 
-    private func hasSavedVaultTransaction(_ transactionID: String, vaultID: UUID) -> Bool {
-        guard let vault = protectedVaultStore.vaults.first(where: { $0.id == vaultID }) else {
-            return false
-        }
-        return vault.fundingTransactionID == transactionID
-            || vault.approvedWithdrawalTransactionID == transactionID
-            || vault.pendingWithdrawals.contains { $0.completionTransactionID == transactionID }
-    }
-
     private func hasSavedTimeLockedFunding(_ transactionID: String, draftID: UUID) -> Bool {
         protectedVaultStore.timeLockedSetupDraft(id: draftID)?.fundingTransactionID
             == transactionID
     }
 
-    private func navigateToVaultStatus(_ vaultID: UUID) {
+    private func navigateToVaultStatus(_ vaultID: UUID, showPendingWithdrawal: Bool = false) {
         guard let profileID = protectedVaultStore.vaults.first(where: { $0.id == vaultID })?.profileID
         else { return }
         navigationPath = NavigationPath()
         navigationPath.append(WalletRoute.programmableUTXOTypes(profileID))
-        navigationPath.append(WalletRoute.protectedVaultDetail(vaultID, isArchived: false))
+        navigationPath.append(WalletRoute.protectedVaultDetail(vaultID, isArchived: false, showPendingWithdrawal: showPendingWithdrawal))
     }
 
     private func navigateToTimeLockedVaultStatus(draftID: UUID, profileID: UUID) {
@@ -783,7 +895,7 @@ struct WalletHomeView: View {
     }
 
     private func showDelayProgress(vaultID: UUID, warning: String?) {
-        navigateToVaultStatus(vaultID)
+        navigateToVaultStatus(vaultID, showPendingWithdrawal: true)
         if let warning {
             walletHomeAlert = .vaultRecordWarning(warning)
         }
@@ -883,11 +995,7 @@ struct WalletHomeView: View {
                 }
 
                 Button {
-                    if profile.network == KaspaNetwork.testnet10.rawValue {
-                        navigationPath.append(WalletRoute.programmableUTXOTypes(profile.id))
-                    } else {
-                        walletHomeAlert = .mainnetProgrammableUTXO
-                    }
+                    navigationPath.append(WalletRoute.programmableUTXOTypes(profile.id))
                 } label: {
                     Text("Create Programmable UTXO")
                         .font(.headline)
@@ -1032,11 +1140,11 @@ struct WalletHomeView: View {
         }
     }
 
-    private var mainnetVaultUnavailableView: some View {
+    private var vaultNetworkUnavailableView: some View {
         ContentUnavailableView(
-            "Not Built on Mainnet",
+            "Account Network Mismatch",
             systemImage: "lock.shield",
-            description: Text("Programmable UTXOs and Protected Vaults are not yet available on Mainnet.")
+            description: Text("Select the account’s network to continue.")
         )
     }
 
@@ -1046,6 +1154,13 @@ struct WalletHomeView: View {
                 Section {
                     Label(storageError, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
+                    if protectedVaultStore.canRetryStorage {
+                        Button("Retry Vault Storage") {
+                            if protectedVaultStore.retryStorage() {
+                                Task { await protectedVaultStore.refreshProgrammableUTXOs(profile: profile, engine: engine, preferences: preferences) }
+                            }
+                        }
+                    }
                 }
             }
             Section("Types") {
@@ -1064,6 +1179,7 @@ struct WalletHomeView: View {
                 }
                 .disabled(protectedVaultStore.storageError != nil)
             }
+            .disabled(profile.network != preferences.network.rawValue || protectedVaultStore.storageError != nil)
 
             Section("Vaults") {
                 let vaults = protectedVaultStore.vaults(for: profile.id)
@@ -1079,21 +1195,15 @@ struct WalletHomeView: View {
                     + setupDrafts.map(VaultListItem.setupDraft)
                     + timeLockedDrafts.map(VaultListItem.timeLockedSetupDraft))
                     .sorted { lhs, rhs in
-                        VaultLastOpenedOrder.precedes(
-                            id: lhs.id,
-                            createdAt: lhs.createdAt,
-                            lastOpenedAt: protectedVaultStore.lastOpenedAt(id: lhs.id, profileID: profile.id),
-                            id: rhs.id,
-                            createdAt: rhs.createdAt,
-                            lastOpenedAt: protectedVaultStore.lastOpenedAt(id: rhs.id, profileID: profile.id)
-                        )
+                        if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+                        return lhs.id.uuidString < rhs.id.uuidString
                     }
 
                 ForEach(items) { item in
                     switch item {
                     case .vault(let vault):
                         Button {
-                            openVault(.protectedVaultDetail(vault.id, isArchived: false), itemID: vault.id, profileID: vault.profileID)
+                            navigationPath.append(WalletRoute.protectedVaultDetail(vault.id, isArchived: false))
                         } label: {
                             vaultNavigationLabel { activeVaultCard(vault) }
                         }
@@ -1124,7 +1234,7 @@ struct WalletHomeView: View {
                         }
                     case .setupDraft(let draft):
                         Button {
-                            openVault(.protectedVaultSetupDraft(draft.id), itemID: draft.id, profileID: draft.profileID)
+                            navigationPath.append(WalletRoute.protectedVaultSetupDraft(draft.id))
                         } label: {
                             vaultNavigationLabel { setupDraftCard(draft) }
                         }
@@ -1141,7 +1251,7 @@ struct WalletHomeView: View {
                         }
                     case .timeLockedSetupDraft(let draft):
                         Button {
-                            openVault(.timeLockedSetupDraft(draft.id, isArchived: false), itemID: draft.id, profileID: draft.profileID)
+                            navigationPath.append(WalletRoute.timeLockedSetupDraft(draft.id, isArchived: false))
                         } label: {
                             vaultNavigationLabel { timeLockedSetupDraftCard(draft) }
                         }
@@ -1274,6 +1384,12 @@ struct WalletHomeView: View {
 
         }
         .navigationTitle("Programmable UTXOs")
+        .task(id: profile.id) {
+            await protectedVaultStore.refreshProgrammableUTXOs(profile: profile, engine: engine, preferences: preferences)
+        }
+        .refreshable {
+            await protectedVaultStore.refreshProgrammableUTXOs(profile: profile, engine: engine, preferences: preferences)
+        }
         .navigationBarTitleDisplayMode(.large)
         .confirmationDialog(
             contextVaultRemovalTitle,
@@ -1281,22 +1397,21 @@ struct WalletHomeView: View {
             titleVisibility: .visible
         ) {
             Button(contextVaultRemovalAction, role: contextVaultRemovalIsDelete ? .destructive : nil) {
+                let saved: Bool
                 if let contextVault {
-                    if contextVault.status == .localDraft {
-                        protectedVaultStore.remove(id: contextVault.id)
-                    } else {
-                        _ = protectedVaultStore.setArchived(true, for: contextVault.id, type: .protected)
-                    }
-                }
-                if let contextTimeLockedDraft {
-                    if contextTimeLockedDraft.fundingTransactionID == nil {
-                        protectedVaultStore.removeTimeLockedSetupDraft(id: contextTimeLockedDraft.id)
-                    } else {
-                        _ = protectedVaultStore.setArchived(true, for: contextTimeLockedDraft.id, type: .timeLocked)
-                    }
-                }
-                if let contextProtectedVaultSetupDraft {
-                    protectedVaultStore.removeSetupDraft(id: contextProtectedVaultSetupDraft.id)
+                    saved = contextVault.status == .localDraft
+                        ? protectedVaultStore.cancelProtectedDraft(id: contextVault.id)
+                        : protectedVaultStore.setArchived(true, for: contextVault.id, type: .protected)
+                } else if let contextTimeLockedDraft {
+                    saved = contextTimeLockedDraft.fundingTransactionID == nil
+                        ? protectedVaultStore.removeTimeLockedSetupDraft(id: contextTimeLockedDraft.id)
+                        : protectedVaultStore.setArchived(true, for: contextTimeLockedDraft.id, type: .timeLocked)
+                } else if let contextProtectedVaultSetupDraft {
+                    saved = protectedVaultStore.cancelProtectedDraft(id: contextProtectedVaultSetupDraft.id)
+                } else { saved = true }
+                guard saved else {
+                    vaultActionError = protectedVaultStore.storageError ?? "The vault changed and could not be removed. Refresh its status before trying again."
+                    return
                 }
                 contextVault = nil
                 contextTimeLockedDraft = nil
@@ -1305,6 +1420,9 @@ struct WalletHomeView: View {
         } message: {
             Text(contextVaultRemovalMessage)
         }
+        .alert("Vault Could Not Be Updated", isPresented: Binding(get: { vaultActionError != nil }, set: { if !$0 { vaultActionError = nil } })) {
+            Button("OK", role: .cancel) { vaultActionError = nil }
+        } message: { Text(vaultActionError ?? "") }
         .alert("Rename Vault", isPresented: $showingContextVaultRename) {
             TextField("Vault name", text: $contextVaultRenameText)
                 .textInputAutocapitalization(.words)
@@ -1372,6 +1490,9 @@ struct WalletHomeView: View {
     }
 
     private func activeVaultCard(_ vault: ProtectedVault) -> some View {
+        let refresh = protectedVaultStore.refreshState(for: vault.id)
+        let pendingTitle = vault.status == .fundingBroadcast ? vault.fundingAttempt.map { $0.acknowledged ? "Awaiting Confirmation" : "Funding Unconfirmed" } : nil
+        let title = pendingTitle ?? refresh.statusTitle(lastKnown: vault.status == .active ? "Active" : vault.status.title)
         let statusColor: Color = switch vault.status {
         case .active: .green
         case .pendingWithdrawal, .incompatibleFunding: .red
@@ -1393,30 +1514,34 @@ struct WalletHomeView: View {
                     Spacer()
 
                     HStack(spacing: 4) {
-                        if vault.status == .spent {
+                        if vault.status == .spent && !refresh.isStale {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.caption.weight(.semibold))
                         }
-                        Text(vault.status == .active ? "Active" : vault.status.title)
+                        Text(title)
                             .font(.system(size: UIFont.preferredFont(forTextStyle: .caption1).pointSize * 1.05, weight: .semibold))
                             .lineLimit(2)
                             .multilineTextAlignment(.trailing)
                     }
-                    .foregroundStyle(statusColor)
+                    .foregroundStyle(title == "Unavailable" ? .orange : statusColor)
                     .frame(width: 132, alignment: .trailing)
                     .fixedSize(horizontal: false, vertical: true)
                 }
 
-                Text("\((vault.lockedAmount ?? vault.amount).formatted()) \(preferences.network.currencySymbol)")
+                Text("\(KasAmountFormat.decimal(vault.lockedAmount ?? vault.amount)) \(preferences.network.currencySymbol)")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
+                if refresh.isStale {
+                    Label(refresh.lastSuccessfulInfo == nil ? "Status not verified · refresh needed" : "Refresh needed · showing last known status", systemImage: "exclamationmark.triangle")
+                        .font(.caption).foregroundStyle(.orange)
+                }
             }
 
         }
         .padding(.vertical, 6)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(
-                    "\(vault.displayName), \(vault.status.title), \((vault.lockedAmount ?? vault.amount).formatted()) \(preferences.network.currencySymbol)"
+                    "\(vault.displayName), \(title), \(KasAmountFormat.decimal(vault.lockedAmount ?? vault.amount)) \(preferences.network.currencySymbol)"
         )
     }
 
@@ -1472,8 +1597,11 @@ struct WalletHomeView: View {
     private func timeLockedSetupDraftCard(_ draft: TimeLockedVaultSetupDraft) -> some View {
         let funded = draft.fundingTransactionID != nil
         let spent = draft.claimTransactionID != nil
+        let refresh = protectedVaultStore.refreshState(for: draft.id)
+        let title = draft.fundingAttempt.map { $0.acknowledged ? "Awaiting Confirmation" : "Funding Unconfirmed" }
+            ?? (funded ? refresh.statusTitle(lastKnown: spent ? "Spent" : "Active") : "Setup Draft")
         let balanceSompi = spent ? 0 : (draft.amountSompi ?? 0)
-        let balanceText = "\((Decimal(balanceSompi) / Decimal(100_000_000)).formatted()) \(preferences.network.currencySymbol)"
+        let balanceText = "\(KasAmountFormat.transaction(balanceSompi)) \(preferences.network.currencySymbol)"
         return HStack(spacing: 12) {
             Label("Time Locked Vault", systemImage: "clock.badge.checkmark")
                 .labelStyle(.iconOnly)
@@ -1487,23 +1615,27 @@ struct WalletHomeView: View {
                         .font(.headline)
                     Spacer()
                     HStack(spacing: 4) {
-                        if spent {
+                        if spent && !refresh.isStale {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.caption.weight(.semibold))
                         }
-                        Text(spent ? "Spent" : funded ? "Active" : "Setup Draft")
+                        Text(title)
                             .font(.system(size: UIFont.preferredFont(forTextStyle: .caption1).pointSize * 1.05, weight: .semibold))
                     }
-                    .foregroundStyle(funded ? Color.green : Color.orange)
+                    .foregroundStyle(funded && draft.fundingAttempt == nil && title != "Unavailable" ? Color.green : Color.orange)
                 }
                 Text(funded ? balanceText : "Tap to resume setup")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
+                if refresh.isStale {
+                    Label(refresh.lastSuccessfulInfo == nil ? "Status not verified · refresh needed" : "Refresh needed · showing last known status", systemImage: "exclamationmark.triangle")
+                        .font(.caption).foregroundStyle(.orange)
+                }
             }
         }
         .padding(.vertical, 6)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(spent ? "\(draft.displayName), spent, \(balanceText), tap to view vault" : funded ? "\(draft.displayName), active, \(balanceText), tap to view vault" : "\(draft.displayName), Setup Draft, tap to resume setup")
+        .accessibilityLabel("\(draft.displayName), \(title), \(funded ? balanceText : "tap to resume setup")")
     }
 
     private var unavailableAccountView: some View {
@@ -1723,7 +1855,7 @@ private struct TimeLockedUTXORulesView: View {
         self.setupDraft = setupDraft
         self.onFundingComplete = onFundingComplete
         _unlockDate = State(initialValue: setupDraft?.unlockDate
-            ?? Calendar.current.date(byAdding: .day, value: 30, to: .now) ?? .now)
+            ?? Date.now.addingTimeInterval(5 * 60))
         _selectedUTXOs = State(initialValue: restoredUTXOs)
         _needsUTXOReselection = State(initialValue: needsUTXOReselection)
         _showingDetails = State(initialValue: setupDraft?.step == .fundingDetails && !needsUTXOReselection)
@@ -1811,7 +1943,7 @@ private struct TimeLockedUTXORulesView: View {
                 Text("Funding")
             } footer: {
                 if !selectedUTXOs.isEmpty {
-                    Text("Selected input total: \((Decimal(selectedInputTotal) / Decimal(100_000_000)).formatted()) TKAS")
+                    Text("Selected input total: \(KasAmountFormat.transaction(selectedInputTotal)) \(KaspaNetwork(rawValue: profile.network)?.currencySymbol ?? "KAS")")
                 }
             }
 
@@ -1873,8 +2005,9 @@ private struct TimeLockedUTXORulesView: View {
                 }
             }
             Button("Cancel Draft", role: .destructive) {
-                if let activeDraft {
-                    protectedVaultStore.removeTimeLockedSetupDraft(id: activeDraft.id)
+                if let activeDraft, !protectedVaultStore.removeTimeLockedSetupDraft(id: activeDraft.id) {
+                    draftSaveError = protectedVaultStore.storageError ?? "This vault has funding activity and cannot be deleted as a draft."
+                    return
                 }
                 dismiss()
             }
@@ -1952,7 +2085,8 @@ private struct TimeLockedUTXORulesView: View {
             covenantID: latestDraft?.covenantID,
             fundingTransactionID: latestDraft?.fundingTransactionID,
             claimTransactionID: latestDraft?.claimTransactionID,
-            step: step
+            step: step,
+            scriptVersion: latestDraft?.effectiveScriptVersion ?? CovenantCreationPolicy.timeLockedScriptVersion
         )
     }
 
@@ -2054,8 +2188,7 @@ private struct VaultTransactionCard: View {
         Section {
             VStack(alignment: .leading, spacing: 12) {
                 Text(title)
-                    .font(.headline.weight(.semibold))
-
+                    .font(.title3.weight(.semibold))
                 Link(destination: transactionURL) {
                     Text(transactionID)
                         .font(.body.monospaced())
@@ -2063,25 +2196,12 @@ private struct VaultTransactionCard: View {
                         .multilineTextAlignment(.leading)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(14)
-                        .background(
-                            Color(.tertiarySystemGroupedBackground),
-                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        )
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(Color.primary.opacity(0.07), lineWidth: 1)
-                        }
+                        .modifier(AppAddressBubble())
                 }
                 .accessibilityLabel("Open \(title.lowercased()) transaction \(transactionID)")
                 .tint(Color(red: 0.20, green: 0.62, blue: 0.57))
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(16)
-            .background(
-                Color(.secondarySystemGroupedBackground),
-                in: RoundedRectangle(cornerRadius: 15, style: .continuous)
-            )
+            .modifier(AppCardSurface())
         }
         .listRowInsets(EdgeInsets())
         .listRowBackground(Color.clear)
@@ -2100,16 +2220,25 @@ private struct TimeLockedVaultStatusView: View {
     @EnvironmentObject private var protectedVaultStore: ProtectedVaultStore
     @EnvironmentObject private var appLockService: AppLockService
     @EnvironmentObject private var walletStore: WalletStore
+    @EnvironmentObject private var syncService: WalletSyncService
+    @StateObject private var fundingRetry = VaultFundingRetryCoordinator()
     @State private var currentDAA: UInt64?
     @State private var vaultUTXO: WalletUTXO?
     @State private var feeSompi: UInt64?
+    @State private var claimFeeOption: PreparedVaultTransaction?
+    @State private var showingLowerFeeConfirmation = false
+    @State private var lowerFeeProposal: PreparedVaultTransaction?
     @State private var isRefreshing = false
     @State private var isPreparingClaim = false
     @State private var isBroadcastingClaim = false
-    @State private var showingClaimConfirmation = false
+    @State private var showingClaimReview = false
+    @State private var claimContext: VaultRefreshCoordinator.Context?
+    @State private var hardwareClaimSession: VaultHardwareSigningSession?
     @State private var claimPSKB: String?
     @State private var claimSummary: PSKTSummary?
+    @State private var claimReviewChecks: [ProtectedVaultSecurityCheck] = []
     @State private var claimTransactionID: String?
+    @State private var claimRecordSaveFailed = false
     @State private var showingBroadcastSuccess = false
     @State private var errorMessage: String?
     @State private var showingArchiveConfirmation = false
@@ -2132,33 +2261,42 @@ private struct TimeLockedVaultStatusView: View {
             ownerPublicKey: ownerPublicKey,
             destinationAddress: savedDraft.destination,
             locktimeDAA: locktimeDAA,
-            maximumClaimFeeSompi: 10_000_000,
+            maximumClaimFeeSompi: CovenantCreationPolicy.maximumFee(version: savedDraft.effectiveScriptVersion, timeLocked: true),
             nonceHex: nonceHex,
             redeemScriptHex: redeemScriptHex,
-            vaultAddress: vaultAddress
+            vaultAddress: vaultAddress,
+            scriptVersion: savedDraft.scriptVersion
         )
     }
 
     private var isUnlocked: Bool {
+        guard savedDraft.claimTransactionID == nil else { return false }
         guard let currentDAA, let locktimeDAA = savedDraft.locktimeDAA else { return false }
-        return currentDAA >= locktimeDAA
+        return CovenantDAAMaturity.timeLockIsSpendable(currentDAA: currentDAA, locktimeDAA: locktimeDAA)
     }
 
     private var statusLabel: String {
-        if savedDraft.claimTransactionID != nil { return "Spent" }
-        guard let locktimeDAA = savedDraft.locktimeDAA else {
-            return isRefreshing ? "Checking" : "Unavailable"
+        if protectedVaultStore.postBroadcastVerificationTokens[draft.id] != nil { return "Verifying Broadcast…" }
+        if savedDraft.claimIsAwaitingAcceptance { return "Broadcast Unconfirmed" }
+        let state = protectedVaultStore.refreshState(for: savedDraft.id)
+        if savedDraft.claimTransactionID != nil { return state.statusTitle(lastKnown: "Spent") }
+        if vaultUTXO != nil, let currentDAA, let locktime = savedDraft.locktimeDAA {
+            return CovenantDAAMaturity.timeLockIsSpendable(currentDAA: currentDAA, locktimeDAA: locktime) ? "Spendable" : "Locked"
         }
-        if let currentDAA {
-            return currentDAA >= locktimeDAA ? "Unlocked" : "Locked"
+        if let attempt = savedDraft.fundingAttempt { return attempt.acknowledged ? "Awaiting Confirmation" : "Funding Unconfirmed" }
+        if let locktime = savedDraft.locktimeDAA,
+           let score = state.lastSuccessfulInfo?.currentDAAScore {
+            let cached = CovenantDAAMaturity.timeLockIsSpendable(currentDAA: score, locktimeDAA: locktime) ? "Spendable" : "Locked"
+            return state.statusTitle(lastKnown: cached)
         }
-        return errorMessage == nil ? "Locked" : "Unavailable"
+        if state.lastSuccessfulInfo != nil { return "Funded" }
+        return isRefreshing ? "Checking" : "Unavailable"
     }
 
     private var statusColor: Color {
         switch statusLabel {
         case "Locked": .red
-        case "Unlocked", "Spent": .green
+        case "Spendable", "Spent": .green
         default: .secondary
         }
     }
@@ -2166,7 +2304,7 @@ private struct TimeLockedVaultStatusView: View {
     private var statusSymbol: String {
         switch statusLabel {
         case "Locked": "lock.fill"
-        case "Unlocked", "Spent": "checkmark.circle.fill"
+        case "Spendable", "Spent": "checkmark.circle.fill"
         case "Checking": "arrow.clockwise"
         default: "questionmark.circle"
         }
@@ -2187,7 +2325,7 @@ private struct TimeLockedVaultStatusView: View {
                 }
                 LabeledContent(
                     "Balance",
-                    value: formatKas(savedDraft.claimTransactionID == nil ? (savedDraft.amountSompi ?? 0) : 0)
+                    value: formatKas(vaultUTXO?.amount ?? (savedDraft.claimTransactionID == nil ? (savedDraft.amountSompi ?? 0) : 0))
                 )
                 LabeledContent(
                     "Unlock Date",
@@ -2249,16 +2387,25 @@ private struct TimeLockedVaultStatusView: View {
                 .padding(.top, -6)
             }
 
-            if let errorMessage {
+            ForEach((savedDraft.spendReceipts ?? []).filter { $0.invalidatedAt != nil && $0.transactionID != savedDraft.claimTransactionID }) { receipt in
+                VaultTransactionCard(title: receipt.isReverted ? "Reverted Vault Spend" : "Unconfirmed Vault Spend", transactionID: receipt.transactionID,
+                    transactionURL: preferences.explorer.transactionURL(receipt.transactionID, network: preferences.network))
+                    .padding(.top, -6)
+            }
+
+            if (protectedVaultStore.postBroadcastVerificationTokens[draft.id] == nil || claimRecordSaveFailed),
+               let errorMessage = errorMessage ?? protectedVaultStore.refreshState(for: savedDraft.id).errorMessage {
                 Section {
                     Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                         .font(.footnote)
                         .foregroundStyle(.red)
                 }
             }
-            if isRefreshing {
+            if protectedVaultStore.postBroadcastVerificationTokens[draft.id] != nil {
+                Section { ProgressView("Verifying broadcast…") }
+            } else if isRefreshing {
                 Section {
-                    ProgressView("Checking Testnet 10…")
+                    ProgressView("Checking \(preferences.network.title)…")
                 }
             }
         }
@@ -2280,7 +2427,8 @@ private struct TimeLockedVaultStatusView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!isUnlocked || vaultUTXO == nil || feeSompi == nil
+                .disabled(!CovenantNetworkPolicy.supports(preferences.network) || !isUnlocked || vaultUTXO == nil || feeSompi == nil
+                    || (vaultUTXO == nil && protectedVaultStore.refreshState(for: savedDraft.id).isStale)
                     || isRefreshing || isPreparingClaim || isBroadcastingClaim)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
@@ -2290,6 +2438,12 @@ private struct TimeLockedVaultStatusView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
+                    if protectedVaultStore.fundingAttempt(id: savedDraft.id, type: .timeLocked) != nil {
+                        Button("Retry Funding", systemImage: "arrow.clockwise") {
+                            Task { await retryFunding() }
+                        }
+                        .disabled(fundingRetry.isWorking || isRefreshing)
+                    }
                     Button("Rename Vault", systemImage: "pin") {
                         renameText = savedDraft.displayName
                         showingRenamePrompt = true
@@ -2314,13 +2468,11 @@ private struct TimeLockedVaultStatusView: View {
                 }
                 .accessibilityLabel("Vault Options")
             }
-            if savedDraft.claimTransactionID == nil {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Refresh", systemImage: "arrow.clockwise") {
-                        Task { await refresh() }
-                    }
-                    .disabled(isRefreshing)
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Refresh", systemImage: "arrow.clockwise") {
+                    Task { await refresh() }
                 }
+                .disabled(isRefreshing)
             }
         }
         .confirmationDialog(
@@ -2336,6 +2488,9 @@ private struct TimeLockedVaultStatusView: View {
         } message: {
             Text("Archiving hides this vault from Active Vaults. Its saved details remain available in Archived, and no on-chain funds are moved or recovered.")
         }
+        .modifier(VaultFundingRetryAlert(coordinator: fundingRetry, retry: {
+            Task { await retryFunding() }
+        }))
         .alert("Rename Vault", isPresented: $showingRenamePrompt) {
             TextField("Vault name", text: $renameText)
                 .textInputAutocapitalization(.words)
@@ -2347,11 +2502,29 @@ private struct TimeLockedVaultStatusView: View {
         } message: {
             Text("Choose a name for this vault.")
         }
-        .alert("Claim Time Locked Vault", isPresented: $showingClaimConfirmation) {
-            Button("Cancel", role: .cancel) { claimPSKB = nil; claimSummary = nil }
-            Button("Confirm & Authenticate") { Task { await signAndBroadcastClaim() } }
+        .alert("Lower Network Fee", isPresented: $showingLowerFeeConfirmation) {
+            Button("Cancel", role: .cancel) { lowerFeeProposal = nil }
+            Button("Use Lower Fee") {
+                let approved = lowerFeeProposal?.pskb
+                lowerFeeProposal = nil
+                Task { await prepareClaim(approvedLowerFeePSKB: approved) }
+            }
         } message: {
-            Text("You are about to send \(formatKas(claimSummary?.totalOutputSompi ?? 0)) from this Time Locked Vault.\n\nDestination: \(savedDraft.destination)\nClaim Fee: \(formatKas(feeSompi ?? 0))\n\nAuthenticate to continue.")
+            Text("The normal fee target is unavailable. Use \(formatKas(lowerFeeProposal?.feeSompi ?? 0)) instead? Confirmation may be delayed.")
+        }
+        .navigationDestination(isPresented: $showingClaimReview) {
+            if let session = hardwareClaimSession {
+                TimeLockedClaimReviewView(
+                    session: session,
+                    checks: claimReviewChecks,
+                    permitsLocalSigning: CovenantNetworkPolicy.permitsLocalSigning(preferences.network)
+                        && profile.isLocalTestnetWallet,
+                    onLocalBroadcast: { await signAndBroadcastClaim(); return errorMessage },
+                    onBroadcast: { signed in try await broadcastClaim(signedPSKB: signed) },
+                    onReviewChecks: { signed in try await verifySignedClaimReview(signed) },
+                    onComplete: { showingClaimReview = false }
+                )
+            }
         }
         .fullScreenCover(isPresented: $showingBroadcastSuccess) {
             if let claimTransactionID {
@@ -2360,95 +2533,102 @@ private struct TimeLockedVaultStatusView: View {
                 }
             }
         }
-        .task { await refresh() }
+        .task {
+            if savedDraft.claimIsAwaitingAcceptance {
+                if protectedVaultStore.postBroadcastVerificationTokens[draft.id] == nil {
+                    let context = VaultRefreshCoordinator.Context(network: preferences.network.rawValue, node: preferences.nodeConfiguration)
+                    let token = protectedVaultStore.beginPostBroadcastVerification(id: draft.id)
+                    await protectedVaultStore.verifyAfterBroadcast(id: draft.id, token: token, type: .timeLocked,
+                        context: context, engine: engine, preferences: preferences,
+                        isCurrentAccount: { walletStore.selectedProfileID == profile.id })
+                }
+            } else { await refresh() }
+        }
+        .refreshable { await refresh() }
+        .onChange(of: protectedVaultStore.refreshState(for: draft.id).lastSuccessfulInfo) { _, info in
+            guard info != nil, !protectedVaultStore.refreshState(for: draft.id).isStale else { return }
+            if !claimRecordSaveFailed { errorMessage = nil }
+            if savedDraft.claimTransactionID != nil {
+                vaultUTXO = nil; feeSompi = nil; claimFeeOption = nil
+            }
+        }
+    }
+
+    @MainActor private func retryFunding() async {
+        await retrySavedVaultFunding(id: savedDraft.id, profileID: savedDraft.profileID, type: .timeLocked,
+            coordinator: fundingRetry, store: protectedVaultStore, engine: engine, preferences: preferences,
+            walletStore: walletStore, appLock: appLockService, syncService: syncService,
+            refresh: { await refresh() })
     }
 
     @MainActor
     private func refresh() async {
-        guard savedDraft.claimTransactionID == nil else {
-            currentDAA = nil
-            vaultUTXO = nil
-            feeSompi = nil
-            return
-        }
         guard !isRefreshing else { return }
         isRefreshing = true
+        currentDAA = nil
+        vaultUTXO = nil
+        feeSompi = nil
+        claimFeeOption = nil
         errorMessage = nil
         defer { isRefreshing = false }
-        guard preferences.network == .testnet10, profile.network == KaspaNetwork.testnet10.rawValue,
+        guard profile.network == preferences.network.rawValue,
               let descriptor else {
-            errorMessage = "This vault is available on Testnet 10 only, and its saved rules must be complete."
+            errorMessage = "The vault account must match the selected network and its saved rules must be complete."
             return
         }
+        let context = VaultRefreshCoordinator.Context(network: preferences.network.rawValue, node: preferences.nodeConfiguration)
+        var phase = VaultRefreshFailure.Phase.status
         do {
-            async let score = engine.getTestnet10DAAScore(nodeConfiguration: preferences.nodeConfiguration)
-            async let sync = engine.syncAddress(descriptor.vaultAddress, nodeConfiguration: preferences.nodeConfiguration)
-            async let estimate = engine.getFeeEstimate(nodeConfiguration: preferences.nodeConfiguration)
-            let (currentScore, snapshot, feeEstimate) = try await (score, sync, estimate)
+            async let estimate = try? engine.getFeeEstimate(nodeConfiguration: preferences.nodeConfiguration)
+            let outputs = try await protectedVaultStore.refreshTimeLockedOnChain(
+                id: savedDraft.id, engine: engine, preferences: preferences)
+            let feeEstimate = await estimate
+            phase = .output
+            let script = try await engine.vaultLiveOutputScript(redeem: descriptor.redeemScriptHex,
+                address: descriptor.vaultAddress, network: preferences.network)
+            let selected = try VaultLiveOutputVerifier.timeLocked(outputs, draft: savedDraft, script: script)
+            try Task.checkCancellation()
+            guard context == .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration) else { return }
+            let currentScore = protectedVaultStore.refreshState(for: savedDraft.id).lastSuccessfulInfo?.currentDAAScore
             currentDAA = currentScore
-            vaultUTXO = snapshot.utxos.first {
-                $0.covenantID?.caseInsensitiveCompare(savedDraft.covenantID ?? "") == .orderedSame
-                    && $0.amount == savedDraft.amountSompi
-            }
-            let scaledFee = ceil(max(1, feeEstimate.normalSompiPerGram) * 3_000)
-            if scaledFee.isFinite, scaledFee >= 0, scaledFee < Double(UInt64.max) {
-                let estimatedFee = max(feeEstimate.suggestedFee, UInt64(scaledFee))
-                feeSompi = estimatedFee > 0 && estimatedFee <= descriptor.maximumClaimFeeSompi
-                    ? estimatedFee : nil
-            } else {
-                feeSompi = nil
-            }
-            if let utxo = vaultUTXO,
-               savedDraft.fundingOutputIndex == nil,
-               let separator = utxo.id.lastIndex(of: ":"),
-               let index = UInt32(utxo.id[utxo.id.index(after: separator)...]) {
-                var updatedDraft = savedDraft
-                updatedDraft.fundingOutputIndex = index
-                _ = protectedVaultStore.saveTimeLockedSetupDraft(updatedDraft)
-            }
-            if vaultUTXO == nil && savedDraft.claimTransactionID == nil {
-                guard let fundingTransactionID = savedDraft.fundingTransactionID,
-                      let amountSompi = savedDraft.amountSompi else {
-                    errorMessage = "The saved funding details are incomplete, so the vault's on-chain status cannot be verified."
+            vaultUTXO = selected
+            claimFeeOption = nil
+            feeSompi = nil
+            if let utxo = vaultUTXO {
+                phase = .fee
+                let prepared = try await engine.prepareVaultTransactionWithFeeOption(
+                    rate: feeEstimate?.normalSompiPerGram, maximumFee: descriptor.maximumClaimFeeSompi
+                ) { fee in
+                    try await engine.buildTimeLockedClaimPSKB(utxo: utxo, descriptor: descriptor, feeSompi: fee)
+                }
+                try Task.checkCancellation()
+                guard context == .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration) else {
+                    currentDAA = nil; vaultUTXO = nil
                     return
                 }
-                let claimTransactionID = try await Testnet10TimeLockedSpendClient()
-                    .confirmedClaimTransactionID(
-                        fundingTransactionID: fundingTransactionID,
-                        fundingOutputIndex: savedDraft.fundingOutputIndex,
-                        vaultAddress: descriptor.vaultAddress,
-                        destinationAddress: descriptor.destinationAddress,
-                        amountSompi: amountSompi,
-                        maximumFeeSompi: descriptor.maximumClaimFeeSompi
-                    )
-                if let claimTransactionID {
-                    guard protectedVaultStore.recordTimeLockedClaim(
-                        id: savedDraft.id,
-                        transactionID: claimTransactionID
-                    ) else {
-                        errorMessage = "Testnet 10 confirms this vault was spent, but the updated status could not be saved on this device."
-                        return
-                    }
-                    currentDAA = currentScore
-                    vaultUTXO = nil
-                    feeSompi = nil
-                    return
-                }
-                errorMessage = "No unspent funding output or confirmed vault spend is visible on Testnet 10 yet. Refresh again after the network index updates."
-            } else if feeSompi == nil && savedDraft.claimTransactionID == nil {
-                errorMessage = "The current fee exceeds this vault's maximum claim fee. Try again later."
+                claimFeeOption = prepared
+                feeSompi = prepared.feeSompi
+            }
+            if feeSompi == nil && savedDraft.claimTransactionID == nil {
+                errorMessage = "No verified unspent vault output is available for a claim. Refresh the vault status."
             }
         } catch {
-            errorMessage = "Could not verify the Testnet 10 DAA score, vault output, spend status, or fee. \(error.localizedDescription)"
+            guard !Task.isCancelled,
+                  context == .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration) else { return }
+            errorMessage = VaultRefreshFailure.message(error, phase: phase, storageError: protectedVaultStore.storageError)
         }
     }
 
     @MainActor
-    private func prepareClaim() async {
-        guard !isPreparingClaim, savedDraft.claimTransactionID == nil else { return }
+    private func prepareClaim(approvedLowerFeePSKB: String? = nil) async {
+        guard !isPreparingClaim else { return }
         isPreparingClaim = true
         errorMessage = nil
         claimPSKB = nil
+        claimReviewChecks = []
+        hardwareClaimSession = nil
+        claimContext = nil
+        let context = VaultRefreshCoordinator.Context(network: preferences.network.rawValue, node: preferences.nodeConfiguration)
         defer { isPreparingClaim = false }
         await refresh()
         guard isUnlocked, let descriptor, let utxo = vaultUTXO, let feeSompi else {
@@ -2456,10 +2636,15 @@ private struct TimeLockedVaultStatusView: View {
             return
         }
         do {
-            let pskb = try await engine.buildTimeLockedClaimPSKB(
-                utxo: utxo, descriptor: descriptor, feeSompi: feeSompi
-            )
-            let summary = try await engine.summarizePSKB(pskb, network: .testnet10)
+            guard let prepared = claimFeeOption else { throw KasSignerEngine.EngineError.invalidResponse }
+            if prepared.requiresLowerFeeConfirmation && prepared.pskb != approvedLowerFeePSKB {
+                lowerFeeProposal = prepared
+                showingLowerFeeConfirmation = true
+                return
+            }
+            let pskb = prepared.pskb
+            _ = try await engine.vaultTransactionPolicy(pskb)
+            let summary = try await engine.summarizePSKB(pskb, network: preferences.network)
             guard summary.transactionVersion == 1,
                   summary.lockTime == descriptor.locktimeDAA,
                   summary.inputCount == 1, summary.outputCount == 1,
@@ -2476,9 +2661,18 @@ private struct TimeLockedVaultStatusView: View {
                 errorMessage = "The claim transaction does not match this vault's saved rules."
                 return
             }
+            let session = try await VaultHardwareSigningSession.prepare(
+                originalPSKB: pskb, ownerProfileID: profile.id, signingKpub: profile.kpub,
+                chain: 0, index: descriptor.ownerDerivationIndex, network: preferences.network, engine: engine)
+            try CovenantNetworkPolicy.requireCurrentReview(context,
+                current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+                accountID: profile.id, selectedAccountID: walletStore.selectedProfileID)
             claimPSKB = pskb
             claimSummary = summary
-            showingClaimConfirmation = true
+            claimContext = context
+            claimReviewChecks = try await verifyClaimReview(pskb, requiresSignature: false)
+            hardwareClaimSession = session
+            showingClaimReview = true
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -2486,8 +2680,7 @@ private struct TimeLockedVaultStatusView: View {
 
     @MainActor
     private func signAndBroadcastClaim() async {
-        guard !isBroadcastingClaim, let claimPSKB, let claimSummary,
-              let descriptor, savedDraft.claimTransactionID == nil else { return }
+        guard !isBroadcastingClaim else { return }
         isBroadcastingClaim = true
         errorMessage = nil
         defer { isBroadcastingClaim = false }
@@ -2497,35 +2690,344 @@ private struct TimeLockedVaultStatusView: View {
             return
         }
         do {
-            let mnemonic = try TestnetSeedStore.load(for: profile.id)
-            let signed = try await engine.signTestnet10TimeLockedClaimPSKB(
-                claimPSKB, mnemonic: mnemonic, receiveIndex: descriptor.ownerDerivationIndex
-            )
-            let signedSummary = try await engine.summarizePSKB(signed, network: .testnet10)
-            try SignedProtectedVaultFundingVerifier.verify(unsigned: claimSummary, signed: signedSummary)
-            try await engine.verifyProtectedVaultApprovedSignature(signed)
-            let txid = try await engine.broadcastSignedPSKB(
-                signed, nodeConfiguration: preferences.nodeConfiguration
-            )
-            claimTransactionID = txid
-            let vaultSaved = protectedVaultStore.recordTimeLockedClaim(id: draft.id, transactionID: txid)
-            let walletSaved = walletStore.recordBroadcastedTransaction(
-                profileID: profile.id, transactionID: txid,
-                destination: descriptor.destinationAddress,
-                amountSompi: (claimSummary.totalOutputSompi ?? 0),
-                feeSompi: claimSummary.feeSompi ?? 0
-            )
-            if !vaultSaved || !walletSaved {
-                errorMessage = "Claim was broadcast, but its local record could not be fully saved. Keep transaction ID \(txid)."
-            }
+            _ = try await broadcastClaim(signedPSKB: nil)
+            showingClaimReview = false
             showingBroadcastSuccess = true
-        } catch {
-            errorMessage = error.localizedDescription
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    @MainActor
+    private func verifySignedClaimReview(_ signed: String) async throws -> [ProtectedVaultSecurityCheck] {
+        try await verifyClaimReview(signed, requiresSignature: true)
+    }
+
+    @MainActor
+    private func verifyClaimReview(_ signed: String, requiresSignature: Bool) async throws -> [ProtectedVaultSecurityCheck] {
+        guard let unsigned = claimSummary, let descriptor, let context = claimContext,
+              profile.network == preferences.network.rawValue else {
+            throw KasSignerEngine.EngineError.javascript("The claim changed. Prepare it again.")
         }
+        try CovenantNetworkPolicy.requireCurrentReview(context,
+            current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+            accountID: profile.id, selectedAccountID: walletStore.selectedProfileID)
+        let network = preferences.network
+        let node = preferences.nodeConfiguration
+        let summary = try await engine.summarizePSKB(signed, network: network)
+        if requiresSignature { try SignedProtectedVaultFundingVerifier.verify(unsigned: unsigned, signed: summary) }
+        else { try SignedProtectedVaultFundingVerifier.verifyTransactionContents(unsigned: unsigned, signed: summary) }
+        let derived = try await engine.deriveTimeLockedDestination(
+            profile: profile, receiveIndex: Int(descriptor.ownerDerivationIndex),
+            destination: savedDraft.destination, locktimeDAA: descriptor.locktimeDAA,
+            nonceHex: descriptor.nonceHex, scriptVersion: descriptor.effectiveScriptVersion)
+        guard derived.redeemScriptHex.caseInsensitiveCompare(descriptor.redeemScriptHex) == .orderedSame,
+              derived.vaultAddress.caseInsensitiveCompare(descriptor.vaultAddress) == .orderedSame,
+              derived.ownerPublicKey.caseInsensitiveCompare(descriptor.ownerPublicKey) == .orderedSame,
+              summary.lockTime == derived.locktimeDAA,
+              summary.outputs?.first?.address?.caseInsensitiveCompare(derived.destinationAddress) == .orderedSame else {
+            throw KasSignerEngine.EngineError.javascript("The signed destination or time lock does not match the saved vault rules.")
+        }
+        if requiresSignature { try await engine.verifyProtectedVaultApprovedSignature(signed) }
+        _ = try await engine.vaultTransactionPolicy(signed)
+        async let score = engine.getTestnet10DAAScore(nodeConfiguration: node)
+        async let live = engine.syncAddress(descriptor.vaultAddress, nodeConfiguration: node)
+        let (currentDAA, outputs) = try await (score, live)
+        let script = try await engine.vaultLiveOutputScript(redeem: derived.redeemScriptHex,
+            address: derived.vaultAddress, network: network)
+        guard let verified = try VaultLiveOutputVerifier.timeLocked(outputs.utxos, draft: savedDraft, script: script),
+              let input = summary.inputs?.first,
+              verified.txID.caseInsensitiveCompare(input.txID ?? "") == .orderedSame,
+              verified.index == input.index, summary.totalInputSompi == verified.amount else {
+            throw KasSignerEngine.EngineError.javascript("The vault output changed. Prepare the claim again.")
+        }
+        guard CovenantDAAMaturity.timeLockIsSpendable(currentDAA: currentDAA, locktimeDAA: derived.locktimeDAA) else {
+            throw KasSignerEngine.EngineError.javascript("The time lock has not matured. Refresh and try again.")
+        }
+        try Task.checkCancellation()
+        try CovenantNetworkPolicy.requireCurrentReview(context,
+            current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+            accountID: profile.id, selectedAccountID: walletStore.selectedProfileID)
+        // Returned only after every cryptographic, policy and live-node check succeeds.
+        return [
+            .init(title: "Transaction matches reviewed amounts and fee", passed: true),
+            .init(title: "Destination matches saved vault rules", passed: true),
+            .init(title: requiresSignature ? "Owner signature verified" : "Covenant matches saved vault rules", passed: true),
+            .init(title: "Vault input is verified and unspent", passed: true),
+            .init(title: "Time lock has matured", passed: true),
+            .init(title: "Covenant and fee policy verified", passed: true)
+        ]
+    }
+
+    @MainActor
+    private func broadcastClaim(signedPSKB: String?) async throws -> String {
+        guard profile.network == preferences.network.rawValue,
+              CovenantNetworkPolicy.supports(preferences.network), let claimPSKB, let claimSummary,
+              let descriptor, let context = claimContext else {
+            throw KasSignerEngine.EngineError.javascript("The claim changed. Prepare it again.")
+        }
+        try CovenantNetworkPolicy.requireCurrentReview(context,
+            current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+            accountID: profile.id, selectedAccountID: walletStore.selectedProfileID)
+        let nodeConfiguration = preferences.nodeConfiguration
+        let score = try await engine.getTestnet10DAAScore(nodeConfiguration: nodeConfiguration)
+        guard CovenantDAAMaturity.timeLockIsSpendable(currentDAA: score, locktimeDAA: descriptor.locktimeDAA) else {
+            throw KasSignerEngine.EngineError.javascript("The time lock has not matured. Refresh and try again.")
+        }
+        let latest = try await engine.syncAddress(descriptor.vaultAddress,
+            nodeConfiguration: nodeConfiguration)
+        let liveScript = try await engine.vaultLiveOutputScript(redeem: descriptor.redeemScriptHex,
+            address: descriptor.vaultAddress, network: preferences.network)
+        guard let verified = try VaultLiveOutputVerifier.timeLocked(latest.utxos, draft: savedDraft, script: liveScript),
+              let input = claimSummary.inputs?.first,
+              verified.txID.caseInsensitiveCompare(input.txID ?? "") == .orderedSame && verified.index == input.index else {
+            throw KasSignerEngine.EngineError.javascript("The vault output changed. Prepare the claim again.")
+        }
+        let signed: String
+        if let signedPSKB {
+            signed = signedPSKB
+        } else {
+            guard CovenantNetworkPolicy.permitsLocalSigning(preferences.network) else {
+                throw KasSignerEngine.EngineError.javascript("Sign this transaction with M5.")
+            }
+            let mnemonic = try TestnetSeedStore.load(for: profile.id)
+            signed = try await engine.signTestnet10TimeLockedClaimPSKB(
+                claimPSKB, mnemonic: mnemonic, receiveIndex: descriptor.ownerDerivationIndex)
+        }
+        let signedSummary = try await engine.summarizePSKB(signed, network: preferences.network)
+        try SignedProtectedVaultFundingVerifier.verify(unsigned: claimSummary, signed: signedSummary)
+        try await engine.verifyProtectedVaultApprovedSignature(signed)
+        _ = try await engine.vaultTransactionPolicy(signed)
+        try await protectedVaultStore.rememberSignedVaultTransaction(signed, profileID: profile.id, engine: engine)
+        guard context == .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration) else {
+            throw ExternalVaultDiscoveryError.changedDuringRefresh
+        }
+        try CovenantNetworkPolicy.requireCurrentReview(context,
+            current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+            accountID: profile.id, selectedAccountID: walletStore.selectedProfileID)
+        let txid = try await engine.broadcastSignedPSKB(
+            signed, nodeConfiguration: nodeConfiguration
+        )
+        claimTransactionID = txid
+        vaultUTXO = nil; feeSompi = nil; claimFeeOption = nil
+        let vaultSaved = protectedVaultStore.recordTimeLockedClaim(id: draft.id, transactionID: txid,
+            fundingOutputIndex: verified.index)
+        let walletSaved = walletStore.recordBroadcastedTransaction(
+            profileID: profile.id, transactionID: txid,
+            destination: descriptor.destinationAddress,
+            amountSompi: (claimSummary.totalOutputSompi ?? 0),
+            feeSompi: claimSummary.feeSompi ?? 0
+        )
+        claimRecordSaveFailed = !vaultSaved || !walletSaved
+        if claimRecordSaveFailed {
+            errorMessage = "Claim was broadcast, but its local record could not be fully saved. Keep transaction ID \(txid)."
+        }
+        if vaultSaved {
+            let token = protectedVaultStore.beginPostBroadcastVerification(id: draft.id)
+            Task {
+                await syncService.refreshAfterBroadcast(profileID: profile.id, walletStore: walletStore,
+                    protectedVaultStore: protectedVaultStore, engine: engine, preferences: preferences)
+                await protectedVaultStore.verifyAfterBroadcast(id: draft.id, token: token, type: .timeLocked,
+                    context: context, engine: engine, preferences: preferences,
+                    isCurrentAccount: { walletStore.selectedProfileID == profile.id })
+            }
+        }
+        return txid
     }
 
     private func formatKas(_ sompi: UInt64) -> String {
-        "\((Decimal(sompi) / Decimal(100_000_000)).formatted()) TKAS"
+        KasAmountFormat.transaction(sompi) + " " + (preferences.network.currencySymbol)
+    }
+}
+
+private struct TimeLockedClaimReviewView: View {
+    let session: VaultHardwareSigningSession
+    let checks: [ProtectedVaultSecurityCheck]
+    let permitsLocalSigning: Bool
+    let onLocalBroadcast: () async -> String?
+    let onBroadcast: (String) async throws -> String
+    let onReviewChecks: (String) async throws -> [ProtectedVaultSecurityCheck]
+    let onComplete: () -> Void
+    @State private var showingSigning = false
+    @State private var isSigningLocally = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                VerifiedTransactionSummaryCards(review: session.review)
+                ProtectedVaultSecurityChecksCard(checks: checks)
+                Button("Sign Transaction") { showingSigning = true }
+                    .modifier(ProtectedVaultActionButtonModifier(isProtectedVault: true))
+                    .disabled(isSigningLocally || checks.isEmpty || !checks.allSatisfy { $0.passed == true })
+                if permitsLocalSigning {
+                    Button {
+                        Task {
+                            isSigningLocally = true
+                            errorMessage = await onLocalBroadcast()
+                            isSigningLocally = false
+                        }
+                    } label: {
+                        if isSigningLocally { ProgressView() }
+                        else { BroadcastTransactionLabel() }
+                    }
+                    .modifier(ProtectedVaultActionButtonModifier(isProtectedVault: true))
+                    .disabled(isSigningLocally)
+                }
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .padding(.bottom, 24)
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle("Review Transaction")
+        .navigationBarBackButtonHidden(isSigningLocally)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
+        .navigationDestination(isPresented: $showingSigning) {
+            VerifiedSigningPreparationView(
+                review: session.review, protectedVaultMode: true,
+                protectedVaultApprovedSpend: true, vaultSigningNetwork: session.network,
+                onVaultBroadcast: onBroadcast,
+                onVaultReviewChecks: onReviewChecks,
+                onComplete: {
+                    showingSigning = false
+                    onComplete()
+                }
+            )
+        }
+    }
+}
+
+private struct VaultFundingAmountCard: View {
+    @Binding var amountText: String
+    @Binding var sendMax: Bool
+    let selectedInputTotal: UInt64
+    let feeSompi: UInt64?
+    let changeSompi: UInt64?
+    var minimumAmountSompi: UInt64 = 0
+    @EnvironmentObject private var preferences: AppPreferences
+    private let accentColor = Color(red: 0.20, green: 0.62, blue: 0.57)
+    private func formatKas(_ value: UInt64) -> String { KasAmountFormat.transaction(value) + " " + preferences.network.currencySymbol }
+    private func plainKas(_ value: UInt64) -> String { KasAmountFormat.input(value) }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Amount").font(.headline)
+                Text("Available balance: \(formatKas(selectedInputTotal))")
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            HStack(spacing: 10) {
+                TextField("0", text: $amountText)
+                    .keyboardType(.decimalPad)
+                    .font(.title3.weight(.semibold).monospacedDigit())
+                    .disabled(sendMax)
+                Text(preferences.network.currencySymbol)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(12)
+            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            Toggle("Send Max", isOn: $sendMax)
+                .font(.subheadline.weight(.semibold))
+                .tint(accentColor)
+                .disabled(feeSompi == nil)
+                .onChange(of: sendMax) { _, enabled in
+                    if enabled, let feeSompi, selectedInputTotal > feeSompi {
+                        amountText = plainKas(selectedInputTotal - feeSompi)
+                    }
+                }
+            if let amount = KasAmountFormat.parse(amountText), amount > 0, amount < minimumAmountSompi {
+                Text("Minimum deposit: \(formatKas(minimumAmountSompi))")
+                    .font(.caption).foregroundStyle(.red)
+            } else if !amountText.isEmpty && changeSompi == nil {
+                Text("Amount plus fee must fit within the selected input total.")
+                    .font(.caption).foregroundStyle(.red)
+            }
+        }
+        .sendStyleCard()
+    }
+}
+
+private struct VaultFundingChangeCard: View {
+    let profile: WalletProfile
+    let changeIndex: Int
+    let sendMax: Bool
+    @Binding var showingChangePicker: Bool
+    var body: some View {
+        Button {
+            showingChangePicker = true
+        } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Change Address").font(.headline).foregroundStyle(.primary)
+                    Text(profile.changeAddresses.indices.contains(changeIndex)
+                         ? profile.changeAddresses[changeIndex] : "No change address available")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+            }
+            .padding()
+            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(sendMax || profile.changeAddresses.isEmpty)
+    }
+}
+
+private struct VaultFundingFeeCard: View {
+    @Binding var usesCustomFee: Bool
+    @Binding var customFeeText: String
+    let feeSompi: UInt64?
+    let feeError: String?
+    @EnvironmentObject private var preferences: AppPreferences
+    private func formatKas(_ value: UInt64) -> String { KasAmountFormat.transaction(value) + " " + preferences.network.currencySymbol }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Fee").font(.headline)
+            Picker("Fee", selection: $usesCustomFee) {
+                Text("Normal").tag(false)
+                Text("Custom").tag(true)
+            }
+            .pickerStyle(.segmented)
+            if usesCustomFee {
+                HStack(spacing: 10) {
+                    TextField("0", text: $customFeeText)
+                        .keyboardType(.decimalPad)
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                    Text(preferences.network.currencySymbol)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(12)
+                .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            if let feeError {
+                Text(feeError).font(.caption).foregroundStyle(.secondary)
+            }
+            if let feeSompi {
+                HStack {
+                    Text(usesCustomFee ? "Selected fee" : "Estimated fee")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(formatKas(feeSompi))
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                }
+                .font(.footnote)
+            }
+        }
+        .sendStyleCard()
     }
 }
 
@@ -2542,13 +3044,14 @@ private struct TimeLockedFundingDetailsView: View {
     @EnvironmentObject private var protectedVaultStore: ProtectedVaultStore
     @EnvironmentObject private var syncService: WalletSyncService
     @State private var destination: String
-    @State private var destinationValidation: AddressValidationResult?
-    @State private var isValidatingDestination = false
-    @State private var validationTask: Task<Void, Never>?
+    @State private var destinationValidationState = SetupDraftAddressValidationState()
+    private var destinationValidation: AddressValidationResult? { destinationValidationState.result }
+    private var isValidatingDestination: Bool { destinationValidationState.isValidating }
     @State private var amountText: String
     @State private var feeEstimate: FeeEstimate?
     @State private var feeError: String?
     @State private var reviewDescriptor: TimeLockedDestinationDescriptor?
+    @State private var reviewFundingPlan: ProtectedVaultFundingPlan?
     @State private var isPreparingReview = false
     @State private var reviewError: String?
     @State private var showingReview = false
@@ -2638,49 +3141,20 @@ private struct TimeLockedFundingDetailsView: View {
             }
         }
         .sheet(isPresented: $showingChangePicker) {
-            NavigationStack {
-                List {
-                    ForEach(profile.changeAddresses.indices, id: \.self) { index in
-                        ChangeAddressSelectionRow(
-                            index: index,
-                            address: profile.changeAddresses[index],
-                            isSelected: index == changeIndex,
-                            isLocallyUsed: walletStore.isChangeAddressLocallyUsed(
-                                profile.changeAddresses[index],
-                                profileID: profile.id
-                            ),
-                            allowsUnverifiedSelection: true
-                        ) {
-                            selectedChangeIndex = index
-                            showingChangePicker = false
-                        }
-                        .id(index)
-                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                    }
-                }
-                .navigationTitle("Change Address")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("Done") { showingChangePicker = false }
-                    }
-                }
-            }
+            CovenantChangeAddressPickerView(profile: profile, selectedIndex: $selectedChangeIndex)
         }
         .navigationDestination(isPresented: $showingReview) {
-            if let reviewDescriptor, let amountSompi, let feeSompi, let changeSompi {
+            if let reviewDescriptor, let plan = reviewFundingPlan {
                 TimeLockedRuleReviewView(
                     profile: profile,
                     draftID: setupDraft.id,
                     selectedUTXOs: selectedUTXOs,
                     unlockDate: unlockDate,
                     descriptor: reviewDescriptor,
-                    amountSompi: amountSompi,
-                    feeSompi: feeSompi,
+                    amountSompi: plan.depositSompi,
+                    feeSompi: plan.feeSompi,
                     usesCustomFee: usesCustomFee,
-                    changeSompi: changeSompi,
+                    changeSompi: plan.changeSompi,
                     changeIndex: changeIndex,
                     changeAddress: profile.changeAddresses.indices.contains(changeIndex)
                         ? profile.changeAddresses[changeIndex] : nil,
@@ -2688,10 +3162,7 @@ private struct TimeLockedFundingDetailsView: View {
                 )
             }
         }
-        .onChange(of: destination) { _, value in
-            validateDestination(value)
-            persistDraft()
-        }
+        .onChange(of: destination) { _, _ in persistDraft() }
         .onChange(of: amountText) { _, _ in persistDraft() }
         .onChange(of: selectedChangeIndex) { _, _ in persistDraft() }
         .onChange(of: usesCustomFee) { _, _ in persistDraft() }
@@ -2701,8 +3172,9 @@ private struct TimeLockedFundingDetailsView: View {
                 amountText = plainKas(selectedInputTotal - fee)
             }
         }
+        .modifier(SetupDraftAddressRevalidation(address: $destination, state: $destinationValidationState,
+            network: preferences.network.rawValue))
         .task { await refreshFee() }
-        .onDisappear { validationTask?.cancel() }
     }
 
     private var destinationCard: some View {
@@ -2712,7 +3184,7 @@ private struct TimeLockedFundingDetailsView: View {
                 Spacer()
                 if isValidatingDestination {
                     ProgressView().controlSize(.small)
-                } else if !destination.isEmpty {
+                } else if !destination.isEmpty, destinationValidation != nil {
                     Image(systemName: destinationIsValid ? "checkmark.circle.fill" : "xmark.circle.fill")
                         .foregroundStyle(destinationIsValid ? accentColor : .red)
                 }
@@ -2726,7 +3198,7 @@ private struct TimeLockedFundingDetailsView: View {
                 .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(destination.isEmpty ? Color.primary.opacity(0.06) : destinationIsValid ? accentColor.opacity(0.75) : Color.red.opacity(0.65), lineWidth: 1)
+                        .stroke(destination.isEmpty || destinationValidation == nil || isValidatingDestination ? Color.primary.opacity(0.06) : destinationIsValid ? accentColor.opacity(0.75) : Color.red.opacity(0.65), lineWidth: 1)
                 }
             HStack(spacing: 10) {
                 Button {
@@ -2745,7 +3217,7 @@ private struct TimeLockedFundingDetailsView: View {
                 .buttonStyle(.bordered)
             }
             if let destinationValidation {
-                Text(destinationIsValid ? "Valid Testnet 10 address" : destinationValidation.reason ?? "Enter a Testnet 10 address")
+                Text(destinationIsValid ? "Valid \(preferences.network.title) address" : destinationValidation.reason ?? "Enter a \(preferences.network.title) address")
                     .font(.caption)
                     .foregroundStyle(destinationIsValid ? accentColor : .red)
             }
@@ -2754,111 +3226,26 @@ private struct TimeLockedFundingDetailsView: View {
     }
 
     private var amountCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Amount").font(.headline)
-                Text("Available balance: \(formatKas(selectedInputTotal))")
-                    .font(.footnote.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            HStack(spacing: 10) {
-                TextField("0", text: $amountText)
-                    .keyboardType(.decimalPad)
-                    .font(.title3.weight(.semibold).monospacedDigit())
-                    .disabled(sendMax)
-                Text(preferences.network.currencySymbol)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(12)
-            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            Toggle("Send Max", isOn: $sendMax)
-                .font(.subheadline.weight(.semibold))
-                .tint(accentColor)
-                .disabled(feeSompi == nil)
-                .onChange(of: sendMax) { _, enabled in
-                    if enabled, let feeSompi, selectedInputTotal > feeSompi {
-                        amountText = plainKas(selectedInputTotal - feeSompi)
-                    }
-                }
-            if !amountText.isEmpty && changeSompi == nil {
-                Text("Amount plus fee must fit within the selected input total.")
-                    .font(.caption).foregroundStyle(.red)
-            }
-        }
-        .sendStyleCard()
+        VaultFundingAmountCard(amountText: $amountText, sendMax: $sendMax,
+            selectedInputTotal: selectedInputTotal, feeSompi: feeSompi, changeSompi: changeSompi)
     }
-
     private var changeCard: some View {
-        Button {
-            showingChangePicker = true
-        } label: {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Change Address").font(.headline).foregroundStyle(.primary)
-                    Text(profile.changeAddresses.indices.contains(changeIndex)
-                         ? profile.changeAddresses[changeIndex] : "No change address available")
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                Spacer()
-                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
-            }
-            .padding()
-            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .disabled(sendMax || profile.changeAddresses.isEmpty)
+        VaultFundingChangeCard(profile: profile, changeIndex: changeIndex, sendMax: sendMax,
+            showingChangePicker: $showingChangePicker)
     }
-
     private var feeCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Fee").font(.headline)
-            Picker("Fee", selection: $usesCustomFee) {
-                Text("Normal").tag(false)
-                Text("Custom").tag(true)
-            }
-            .pickerStyle(.segmented)
-            if usesCustomFee {
-                HStack(spacing: 10) {
-                    TextField("0", text: $customFeeText)
-                        .keyboardType(.decimalPad)
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                    Text(preferences.network.currencySymbol)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(12)
-                .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-            if let feeError {
-                Text(feeError).font(.caption).foregroundStyle(.secondary)
-            }
-            if let feeSompi {
-                HStack {
-                    Text(usesCustomFee ? "Selected fee" : "Estimated fee")
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(formatKas(feeSompi))
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                }
-                .font(.footnote)
-            }
-        }
-        .sendStyleCard()
+        VaultFundingFeeCard(usesCustomFee: $usesCustomFee, customFeeText: $customFeeText,
+            feeSompi: feeSompi, feeError: feeError)
     }
 
     private var destinationIsValid: Bool {
-        destinationValidation?.valid == true && destinationValidation?.network == KaspaNetwork.testnet10.rawValue
+        destinationValidation?.valid == true && destinationValidation?.network == preferences.network.rawValue
     }
 
     private func normalizedDestination(_ value: String) -> String {
         value.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "kaspatest://", with: "kaspatest:", options: [.caseInsensitive])
+            .replacingOccurrences(of: "kaspa://", with: "kaspa:", options: [.caseInsensitive])
     }
 
     private var selectedInputTotal: UInt64 {
@@ -2880,6 +3267,7 @@ private struct TimeLockedFundingDetailsView: View {
         updated.changeAddressIndex = selectedChangeIndex
         updated.usesCustomFee = usesCustomFee
         updated.customFeeText = customFeeText
+        updated.scriptVersion = reviewDescriptor?.scriptVersion ?? updated.scriptVersion
         updated.nonceHex = nonceHex ?? reviewDescriptor?.nonceHex ?? setupDraft.nonceHex
         updated.locktimeDAA = reviewDescriptor?.locktimeDAA ?? updated.locktimeDAA
         updated.ownerDerivationIndex = reviewDescriptor?.ownerDerivationIndex ?? updated.ownerDerivationIndex
@@ -2906,7 +3294,7 @@ private struct TimeLockedFundingDetailsView: View {
 
     private var canReview: Bool {
         destinationValidation?.valid == true
-            && destinationValidation?.network == KaspaNetwork.testnet10.rawValue
+            && destinationValidation?.network == preferences.network.rawValue
             && !isValidatingDestination
             && amountSompi.map { $0 > 10_000_000 } == true
             && changeSompi != nil
@@ -2915,7 +3303,7 @@ private struct TimeLockedFundingDetailsView: View {
 
     private var canAttemptReview: Bool {
         destinationValidation?.valid == true
-            && destinationValidation?.network == KaspaNetwork.testnet10.rawValue
+            && destinationValidation?.network == preferences.network.rawValue
             && !isValidatingDestination
             && amountSompi.map { $0 > 10_000_000 } == true
             && unlockDate > .now
@@ -2926,19 +3314,7 @@ private struct TimeLockedFundingDetailsView: View {
     }
 
     private func parseAmountSompi(_ text: String) -> UInt64? {
-        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: ",", with: ".")
-        let parts = raw.split(separator: ".", omittingEmptySubsequences: false)
-        guard !raw.isEmpty, parts.count <= 2,
-              parts.allSatisfy({ $0.allSatisfy(\.isNumber) }),
-              let whole = UInt64(parts[0]) else { return nil }
-        let fraction = parts.count == 2 ? String(parts[1]) : ""
-        guard fraction.count <= 8,
-              let fractionSompi = UInt64(fraction.padding(toLength: 8, withPad: "0", startingAt: 0))
-        else { return nil }
-        let wholeSompi = whole.multipliedReportingOverflow(by: 100_000_000)
-        let total = wholeSompi.partialValue.addingReportingOverflow(fractionSompi)
-        return wholeSompi.overflow || total.overflow ? nil : total.partialValue
+        KasAmountFormat.parse(text)
     }
 
     private var changeSompi: UInt64? {
@@ -2949,61 +3325,28 @@ private struct TimeLockedFundingDetailsView: View {
     }
 
     private func formatKas(_ sompi: UInt64) -> String {
-        "\((Decimal(sompi) / Decimal(100_000_000)).formatted()) TKAS"
+        KasAmountFormat.transaction(sompi) + " " + (preferences.network.currencySymbol)
     }
 
     private func plainKas(_ sompi: UInt64) -> String {
-        let whole = sompi / 100_000_000
-        let fraction = sompi % 100_000_000
-        guard fraction > 0 else { return String(whole) }
-        return "\(whole).\(String(format: "%08llu", fraction).replacingOccurrences(of: "0+$", with: "", options: .regularExpression))"
-    }
-
-    private func validateDestination(_ value: String) {
-        validationTask?.cancel()
-        destinationValidation = nil
-        let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "kaspatest://", with: "kaspatest:", options: [.caseInsensitive])
-        guard !normalized.isEmpty else {
-            isValidatingDestination = false
-            return
-        }
-        isValidatingDestination = true
-        validationTask = Task {
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled else { return }
-            do {
-                let result = try await engine.validateAddress(normalized)
-                guard !Task.isCancelled else { return }
-                destinationValidation = result
-                if result.valid, result.network == profile.network,
-                   let canonical = result.normalized, canonical != destination {
-                    destination = canonical
-                }
-            } catch {
-                guard !Task.isCancelled else { return }
-                destinationValidation = AddressValidationResult(
-                    valid: false, network: nil, normalized: nil, reason: error.localizedDescription
-                )
-            }
-            isValidatingDestination = false
-        }
+        KasAmountFormat.input(sompi)
     }
 
     @MainActor
     private func refreshFee() async {
-        guard preferences.network == .testnet10 else { return }
+        guard CovenantNetworkPolicy.supports(preferences.network) else { return }
         do {
             feeEstimate = try await engine.getFeeEstimate(nodeConfiguration: preferences.nodeConfiguration)
             feeError = nil
         } catch {
             feeEstimate = nil
-            feeError = "Could not load the Testnet 10 fee estimate."
+            feeError = "Could not load the \(preferences.network.title) fee estimate."
         }
     }
 
     @MainActor
     private func prepareReview() async {
+        let reviewContext = VaultRefreshCoordinator.Context(network: preferences.network.rawValue, node: preferences.nodeConfiguration)
         guard !isPreparingReview else { return }
         isPreparingReview = true
         reviewError = nil
@@ -3066,14 +3409,34 @@ private struct TimeLockedFundingDetailsView: View {
                 receiveIndex: Int(saved?.ownerDerivationIndex ?? UInt32(profile.nextReceiveIndex)),
                 destination: canonicalDestination,
                 locktimeDAA: locktimeDAA,
-                nonceHex: saved?.nonceHex ?? setupDraft.nonceHex
+                nonceHex: saved?.nonceHex ?? setupDraft.nonceHex,
+                scriptVersion: saved?.effectiveScriptVersion ?? setupDraft.effectiveScriptVersion
             )
             guard descriptor.destinationAddress.caseInsensitiveCompare(canonicalDestination) == .orderedSame,
                   descriptor.locktimeDAA == locktimeDAA,
-                  descriptor.vaultAddress.hasPrefix("kaspatest:"),
+                  CovenantNetworkPolicy.hasExpectedAddressPrefix(descriptor.vaultAddress, network: preferences.network),
                   !descriptor.redeemScriptHex.isEmpty else {
+                throw KasSignerEngine.EngineError.javascript("The vault rules or network do not match this account. Prepare it again.")
+            }
+            guard let deposit = amountSompi, let fundingJSON = descriptor.fundingDescriptorJSON else {
                 throw KasSignerEngine.EngineError.invalidResponse
             }
+            let prepared = try await engine.prepareVaultFundingTransaction(
+                initialFee: refreshedFee, rate: usesCustomFee ? nil : refreshedEstimate.normalSompiPerGram
+            ) { fee in
+                let amount = sendMax ? selectedInputTotal - min(fee, selectedInputTotal) : deposit
+                return try await engine.buildProtectedVaultFundingPSKB(
+                    profile: profile, selectedInputs: selectedUTXOs,
+                    vaultAddress: descriptor.vaultAddress, amountSompi: amount,
+                    feeSompi: fee, changeIndex: changeIndex,
+                    descriptorJSON: fundingJSON, requireRelayFee: false)
+            }
+            try CovenantNetworkPolicy.requireCurrentReview(reviewContext,
+                current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+                accountID: profile.id, selectedAccountID: walletStore.selectedProfileID)
+            let pricedDeposit = sendMax ? selectedInputTotal - min(prepared.feeSompi, selectedInputTotal) : deposit
+            reviewFundingPlan = try ProtectedVaultFundingPlan(
+                inputs: selectedUTXOs, depositSompi: pricedDeposit, feeSompi: prepared.feeSompi)
             reviewDescriptor = descriptor
             persistDraft(nonceHex: descriptor.nonceHex)
             showingReview = true
@@ -3108,8 +3471,11 @@ private struct TimeLockedRuleReviewView: View {
     @State private var checkError: String?
     @State private var isBuildingFunding = false
     @State private var isBroadcastingFunding = false
-    @State private var showingFundingConfirmation = false
     @State private var fundingPSKB: String?
+    @State private var showingM5Funding = false
+    @State private var hardwareFundingReview: VerifiedTransactionReview?
+    @State private var fundingReviewContext: VaultRefreshCoordinator.Context?
+    @State private var fundingWarning: String?
     @State private var fundingSummary: PSKTSummary?
     @State private var fundingCovenantID: String?
     @State private var fundingOutputIndex: UInt32?
@@ -3167,12 +3533,7 @@ private struct TimeLockedRuleReviewView: View {
                 .listRowSeparator(.hidden)
             }
 
-            Section {
-                ProtectedVaultSecurityChecksCard(checks: checks)
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-            }
+
 
             if let fundingError {
                 Section {
@@ -3200,6 +3561,13 @@ private struct TimeLockedRuleReviewView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+
+            Section {
+                ProtectedVaultSecurityChecksCard(checks: checks)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+            }
         }
         .listSectionSpacing(12)
         .navigationTitle("Review")
@@ -3217,7 +3585,7 @@ private struct TimeLockedRuleReviewView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                 } else {
-                    Text(allChecksPassed ? "Fund Vault" : "Recheck Security")
+                    Text(allChecksPassed ? "Sign Transaction" : "Recheck Security")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
@@ -3229,21 +3597,31 @@ private struct TimeLockedRuleReviewView: View {
             .padding(.vertical, 12)
             .background(.ultraThinMaterial)
         }
-        .alert("Fund Time Locked Vault", isPresented: $showingFundingConfirmation) {
-            Button("Cancel", role: .cancel) { fundingPSKB = nil; fundingSummary = nil }
-            Button("Confirm & Authenticate") { Task { await signAndBroadcastFunding() } }
-        } message: {
-            Text("You are about to deposit \(formatKas(amountSompi)) into this Time Locked Vault.\n\nVault Address: \(descriptor.vaultAddress)\nFunding Fee: \(formatKas(feeSompi))\nChange: \(formatKas(changeSompi))\n\nAuthenticate to continue.")
+        .navigationDestination(isPresented: $showingM5Funding) {
+            if let review = hardwareFundingReview {
+                VerifiedSigningPreparationView(
+                    review: review, protectedVaultMode: true,
+                    onVaultBroadcast: { signed in try await broadcastFunding(signed: signed) },
+                    onVaultReviewChecks: { signed in try await verifySignedFundingReview(signed) },
+                    onBroadcastComplete: { transactionID in
+                        onFundingComplete(draftID, profile.id, transactionID, fundingWarning)
+                    },
+                    onComplete: { showingM5Funding = false }
+                )
+            }
         }
         .task { await runSecurityChecks() }
     }
 
     @MainActor
     private func buildAndVerifyFunding() async {
-        guard !isBuildingFunding, fundingTransactionID == nil else { return }
+        let reviewContext = VaultRefreshCoordinator.Context(network: preferences.network.rawValue, node: preferences.nodeConfiguration)
+        guard !isBuildingFunding, profile.network == preferences.network.rawValue, fundingTransactionID == nil else { return }
         isBuildingFunding = true
         fundingError = nil
         fundingPSKB = nil
+        fundingReviewContext = nil
+        fundingWarning = nil
         fundingSummary = nil
         fundingOutputIndex = nil
         defer { isBuildingFunding = false }
@@ -3255,25 +3633,13 @@ private struct TimeLockedRuleReviewView: View {
         }
 
         do {
-            let estimate: FeeEstimate
-            do {
-                estimate = try await engine.getFeeEstimate(nodeConfiguration: preferences.nodeConfiguration)
-            } catch {
-                fundingError = "Fee cannot be updated. Check the Testnet 10 connection and try again."
-                return
-            }
-            if !usesCustomFee {
-                guard protectedVaultNormalFeeEstimate(estimate: estimate, inputCount: selectedUTXOs.count) == feeSompi else {
-                    fundingError = "The fee changed. Go back to Destination & Amount and continue again to review the updated fee."
-                    return
-                }
-            }
             guard let activeProfile = walletStore.profiles.first(where: { $0.id == profile.id }),
                   activeProfile.changeAddresses.indices.contains(changeIndex),
                   let draft = protectedVaultStore.timeLockedSetupDraft(id: draftID),
                   draft.fundingTransactionID == nil,
                   draft.locktimeDAA == descriptor.locktimeDAA,
-                  draft.vaultAddress?.caseInsensitiveCompare(descriptor.vaultAddress) == .orderedSame else {
+                  draft.vaultAddress?.caseInsensitiveCompare(descriptor.vaultAddress) == .orderedSame,
+                  let fundingJSON = descriptor.fundingDescriptorJSON else {
                 fundingError = "The saved vault setup changed. Go back and review it again."
                 return
             }
@@ -3285,14 +3651,10 @@ private struct TimeLockedRuleReviewView: View {
                 return
             }
             let pskb = try await engine.buildProtectedVaultFundingPSKB(
-                profile: activeProfile,
-                selectedInputs: selectedUTXOs,
-                vaultAddress: descriptor.vaultAddress,
-                amountSompi: amountSompi,
-                feeSompi: feeSompi,
-                changeIndex: changeIndex
-            )
-            let summary = try await engine.summarizePSKB(pskb, network: .testnet10)
+                profile: activeProfile, selectedInputs: selectedUTXOs,
+                vaultAddress: descriptor.vaultAddress, amountSompi: amountSompi,
+                feeSompi: feeSompi, changeIndex: changeIndex, descriptorJSON: fundingJSON)
+            let summary = try await engine.summarizePSKB(pskb, network: preferences.network)
             _ = try ProtectedVaultFundingVerifier.verify(
                 summary: summary,
                 plan: plan,
@@ -3310,65 +3672,117 @@ private struct TimeLockedRuleReviewView: View {
                 fundingError = "The funding output has no valid covenant ID."
                 return
             }
+            try CovenantNetworkPolicy.requireCurrentReview(reviewContext,
+                current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+                accountID: profile.id, selectedAccountID: walletStore.selectedProfileID)
+            fundingReviewContext = reviewContext
             fundingPSKB = pskb
             fundingSummary = summary
             fundingCovenantID = covenantID
             fundingOutputIndex = UInt32(vaultOutput.offset)
-            showingFundingConfirmation = true
+            prepareHardwareFunding()
         } catch {
             fundingError = error.localizedDescription
         }
     }
 
-    @MainActor
-    private func signAndBroadcastFunding() async {
-        guard !isBroadcastingFunding, fundingTransactionID == nil,
-              let pskb = fundingPSKB, let unsignedSummary = fundingSummary,
-              let covenantID = fundingCovenantID,
-              let fundingOutputIndex else { return }
-        isBroadcastingFunding = true
-        fundingError = nil
-        defer { isBroadcastingFunding = false }
+    private func prepareHardwareFunding() {
+        guard let wire = fundingPSKB, let summary = fundingSummary else { return }
+        let digest = SHA256.hash(data: Data(wire.utf8)).map { String(format: "%02x", $0) }.joined()
+        hardwareFundingReview = VerifiedTransactionReview(profileID: profile.id, destination: descriptor.vaultAddress,
+            amountSompi: amountSompi, feeSompi: feeSompi, changeSompi: changeSompi,
+            selectedInputCount: selectedUTXOs.count, selectedOutpoints: selectedUTXOs.map(\.id),
+            unsignedPSKB: wire, verifiedDigest: digest, selectedInputsVerified: true,
+            destinationVerified: true, changeVerified: true, feeVerified: summary.feeSompi == feeSompi,
+            changeOutputs: changeSompi > 0 ? changeAddress.map {
+                [PlannedChangeOutput(addressIndex: changeIndex, address: $0, amountSompi: changeSompi)]
+            } ?? [] : [])
+        showingM5Funding = true
+    }
 
-        guard await appLockService.authorizeTransactionBroadcast() else {
-            fundingError = appLockService.authenticationError.map { "Authentication failed: \($0)" }
-                ?? "Authentication is required to fund the vault."
-            return
+    @MainActor
+    private func verifySignedFundingReview(_ signed: String) async throws -> [ProtectedVaultSecurityCheck] {
+        guard let context = fundingReviewContext, let unsignedSummary = fundingSummary,
+              fundingTransactionID == nil else {
+            throw KasSignerEngine.EngineError.javascript("The funding transaction changed. Prepare it again.")
         }
-        do {
-            let mnemonic = try TestnetSeedStore.load(for: profile.id)
-            let signed = try await engine.signTestnet10FundingPSKB(pskb, mnemonic: mnemonic)
-            let signedSummary = try await engine.summarizePSKB(signed, network: .testnet10)
-            try SignedProtectedVaultFundingVerifier.verify(
-                unsigned: unsignedSummary, signed: signedSummary
-            )
-            try await engine.verifyStandardPSKBSignatures(signed)
-            _ = try await engine.finalizeSignedPSKB(signed)
-            let txid = try await engine.broadcastSignedPSKB(
-                signed, nodeConfiguration: preferences.nodeConfiguration
-            )
-            fundingTransactionID = txid
-            let vaultSaved = protectedVaultStore.recordTimeLockedFunding(
-                id: draftID, transactionID: txid, descriptor: descriptor,
-                amountSompi: amountSompi, covenantID: covenantID,
-                outputIndex: fundingOutputIndex
-            )
-            let walletSaved = walletStore.recordBroadcastedTransaction(
-                profileID: profile.id, transactionID: txid,
-                destination: descriptor.vaultAddress, amountSompi: amountSompi,
-                feeSompi: feeSompi,
-                committedChangeIndices: changeSompi > 0 ? [changeIndex] : []
-            )
-            let ownerIndexSaved = walletStore.recordSelectedReceiveAddress(
-                profileID: profile.id, index: Int(descriptor.ownerDerivationIndex)
-            )
-            let warning = (!vaultSaved || !walletSaved || !ownerIndexSaved)
-                ? "Funding was broadcast, but the local vault record could not be fully saved. Keep transaction ID \(txid) and refresh the wallet before trying again."
-                : nil
-            onFundingComplete(draftID, profile.id, txid, warning)
-        } catch {
-            fundingError = error.localizedDescription
+        try CovenantNetworkPolicy.requireCurrentReview(context,
+            current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+            accountID: profile.id, selectedAccountID: walletStore.selectedProfileID)
+        await runSecurityChecks()
+        guard allChecksPassed else {
+            throw KasSignerEngine.EngineError.javascript(checkError ?? "The funding security checks failed. Review the setup and try again.")
         }
+        let summary = try await engine.summarizePSKB(signed, network: preferences.network)
+        try SignedProtectedVaultFundingVerifier.verify(unsigned: unsignedSummary, signed: summary)
+        let plan = try ProtectedVaultFundingPlan(inputs: selectedUTXOs, depositSompi: amountSompi, feeSompi: feeSompi)
+        _ = try ProtectedVaultFundingVerifier.verify(summary: summary, plan: plan,
+            vaultAddress: descriptor.vaultAddress, expectedChangeAddress: changeSompi > 0 ? changeAddress : nil,
+            requiresExactFee: true)
+        try await engine.verifyStandardPSKBSignatures(signed)
+        _ = try await engine.finalizeSignedPSKB(signed)
+        try Task.checkCancellation()
+        try CovenantNetworkPolicy.requireCurrentReview(context,
+            current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+            accountID: profile.id, selectedAccountID: walletStore.selectedProfileID)
+        return checks + [
+            .init(title: "Signed transaction matches reviewed funding details", passed: true),
+            .init(title: "Funding signatures verified", passed: true)
+        ]
+    }
+
+    @MainActor
+    private func broadcastFunding(signed: String) async throws -> String {
+        guard !isBroadcastingFunding, profile.network == preferences.network.rawValue,
+              CovenantNetworkPolicy.supports(preferences.network), fundingTransactionID == nil,
+              fundingPSKB != nil, let unsignedSummary = fundingSummary,
+              let covenantID = fundingCovenantID, let fundingOutputIndex,
+              let context = fundingReviewContext else {
+            throw KasSignerEngine.EngineError.javascript("The funding transaction changed. Prepare it again.")
+        }
+        try CovenantNetworkPolicy.requireCurrentReview(context,
+            current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+            accountID: profile.id, selectedAccountID: walletStore.selectedProfileID)
+        let nodeConfiguration = preferences.nodeConfiguration
+        isBroadcastingFunding = true
+        fundingWarning = nil
+        defer { isBroadcastingFunding = false }
+        let signedSummary = try await engine.summarizePSKB(signed, network: preferences.network)
+        try SignedProtectedVaultFundingVerifier.verify(
+            unsigned: unsignedSummary, signed: signedSummary
+        )
+        try await engine.verifyStandardPSKBSignatures(signed)
+        _ = try await engine.finalizeSignedPSKB(signed)
+        _ = try await protectedVaultStore.stageFundingBroadcast(id: draftID, type: .timeLocked, signed: signed,
+            network: preferences.network, amount: amountSompi, fee: feeSompi, engine: engine)
+        guard context == .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration) else {
+            throw ExternalVaultDiscoveryError.changedDuringRefresh
+        }
+        try CovenantNetworkPolicy.requireCurrentReview(context,
+            current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+            accountID: profile.id, selectedAccountID: walletStore.selectedProfileID)
+        let txid = try await protectedVaultStore.submitFundingBroadcast(id: draftID, type: .timeLocked,
+            profile: profile, network: preferences.network, engine: engine, node: nodeConfiguration,
+            verifyContext: {
+                try CovenantNetworkPolicy.requireCurrentReview(context,
+                    current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+                    accountID: profile.id, selectedAccountID: walletStore.selectedProfileID)
+            })
+        fundingTransactionID = txid
+        let vaultSaved = protectedVaultStore.storageError == nil
+        let walletSaved = walletStore.recordBroadcastedTransaction(
+            profileID: profile.id, transactionID: txid,
+            destination: descriptor.vaultAddress, amountSompi: amountSompi,
+            feeSompi: feeSompi,
+            committedChangeIndices: changeSompi > 0 ? [changeIndex] : []
+        )
+        let ownerIndexSaved = walletStore.recordSelectedReceiveAddress(
+            profileID: profile.id, index: Int(descriptor.ownerDerivationIndex)
+        )
+        fundingWarning = (!vaultSaved || !walletSaved || !ownerIndexSaved)
+            ? "Funding was broadcast, but the local vault record could not be fully saved. Keep transaction ID \(txid) and refresh the wallet before trying again."
+            : nil
+        return txid
     }
 
     @MainActor
@@ -3377,8 +3791,8 @@ private struct TimeLockedRuleReviewView: View {
         checkError = nil
         checks = [
             ProtectedVaultSecurityCheck(title: "Selected inputs are still unspent and unchanged", passed: nil),
-            ProtectedVaultSecurityCheck(title: "Fixed destination is a valid Testnet 10 address", passed: nil),
-            ProtectedVaultSecurityCheck(title: "Vault address is valid on Testnet 10", passed: nil),
+            ProtectedVaultSecurityCheck(title: "Fixed destination is a valid \(preferences.network.title) address", passed: nil),
+            ProtectedVaultSecurityCheck(title: "Vault address is valid on \(preferences.network.title)", passed: nil),
             ProtectedVaultSecurityCheck(title: "Covenant commits to this destination and unlock score", passed: nil),
             ProtectedVaultSecurityCheck(title: "Change address belongs to this wallet", passed: nil),
             ProtectedVaultSecurityCheck(title: "Amount, fee, and change balance to the selected inputs", passed: nil)
@@ -3391,9 +3805,9 @@ private struct TimeLockedRuleReviewView: View {
         var changeCheck = changeSompi == 0
         var totalsCheck = false
 
-        guard preferences.network == .testnet10,
-              profile.network == KaspaNetwork.testnet10.rawValue else {
-            checkError = "Time Locked Vault review is available on Testnet 10 only."
+        guard CovenantNetworkPolicy.supports(preferences.network),
+              profile.network == preferences.network.rawValue else {
+            checkError = "The vault account must match the selected network."
             finishChecks(input: false, destination: false, vaultAddress: false, covenant: false, change: false, totals: false)
             return
         }
@@ -3418,13 +3832,13 @@ private struct TimeLockedRuleReviewView: View {
                 currentByID[$0.id.lowercased()] == $0
             }
         } else {
-            checkError = "Could not verify the selected UTXOs. Reconnect to Testnet 10 and retry."
+            checkError = "Could not verify the selected UTXOs. Reconnect to \(preferences.network.title) and retry."
         }
 
         do {
             let result = try await engine.validateAddress(descriptor.destinationAddress)
             destinationCheck = result.valid
-                && result.network == KaspaNetwork.testnet10.rawValue
+                && result.network == preferences.network.rawValue
                 && result.normalized?.caseInsensitiveCompare(descriptor.destinationAddress) == .orderedSame
         } catch {
             checkError = checkError ?? "Could not verify the fixed destination address. Check the network and retry."
@@ -3433,7 +3847,7 @@ private struct TimeLockedRuleReviewView: View {
         do {
             let result = try await engine.validateAddress(descriptor.vaultAddress)
             vaultAddressCheck = result.valid
-                && result.network == KaspaNetwork.testnet10.rawValue
+                && result.network == preferences.network.rawValue
                 && result.normalized?.caseInsensitiveCompare(descriptor.vaultAddress) == .orderedSame
         } catch {
             checkError = checkError ?? "Could not verify the vault address. Check the network and retry."
@@ -3445,7 +3859,8 @@ private struct TimeLockedRuleReviewView: View {
                 receiveIndex: Int(descriptor.ownerDerivationIndex),
                 destination: descriptor.destinationAddress,
                 locktimeDAA: descriptor.locktimeDAA,
-                nonceHex: descriptor.nonceHex
+                nonceHex: descriptor.nonceHex,
+                scriptVersion: descriptor.effectiveScriptVersion
             )
             covenantCheck = derived.destinationAddress.caseInsensitiveCompare(descriptor.destinationAddress) == .orderedSame
                 && derived.locktimeDAA == descriptor.locktimeDAA
@@ -3455,7 +3870,7 @@ private struct TimeLockedRuleReviewView: View {
                 && derived.redeemScriptHex.caseInsensitiveCompare(descriptor.redeemScriptHex) == .orderedSame
                 && derived.vaultAddress.caseInsensitiveCompare(descriptor.vaultAddress) == .orderedSame
                 && derived.maximumClaimFeeSompi == descriptor.maximumClaimFeeSompi
-                && derived.vaultAddress.hasPrefix("kaspatest:")
+                && CovenantNetworkPolicy.hasExpectedAddressPrefix(derived.vaultAddress, network: preferences.network)
                 && !derived.redeemScriptHex.isEmpty
         } catch {
             checkError = checkError ?? "Could not re-derive the covenant. Reopen the setup and retry."
@@ -3468,7 +3883,7 @@ private struct TimeLockedRuleReviewView: View {
             do {
                 let result = try await engine.validateAddress(changeAddress)
                 changeCheck = result.valid
-                    && result.network == KaspaNetwork.testnet10.rawValue
+                    && result.network == preferences.network.rawValue
                     && result.normalized?.caseInsensitiveCompare(changeAddress) == .orderedSame
             } catch {
                 checkError = checkError ?? "Could not verify the wallet change address. Select a change address and retry."
@@ -3510,8 +3925,8 @@ private struct TimeLockedRuleReviewView: View {
     ) {
         checks = [
             ProtectedVaultSecurityCheck(title: "Selected inputs are still unspent and unchanged", passed: input),
-            ProtectedVaultSecurityCheck(title: "Fixed destination is a valid Testnet 10 address", passed: destination),
-            ProtectedVaultSecurityCheck(title: "Vault address is valid on Testnet 10", passed: vaultAddress),
+            ProtectedVaultSecurityCheck(title: "Fixed destination is a valid \(preferences.network.title) address", passed: destination),
+            ProtectedVaultSecurityCheck(title: "Vault address is valid on \(preferences.network.title)", passed: vaultAddress),
             ProtectedVaultSecurityCheck(title: "Covenant commits to this destination and unlock score", passed: covenant),
             ProtectedVaultSecurityCheck(title: "Change address belongs to this wallet", passed: change),
             ProtectedVaultSecurityCheck(title: "Amount, fee, and change balance to the selected inputs", passed: totals)
@@ -3520,7 +3935,7 @@ private struct TimeLockedRuleReviewView: View {
     }
 
     private func formatKas(_ sompi: UInt64) -> String {
-        "\((Decimal(sompi) / Decimal(100_000_000)).formatted()) TKAS"
+        KasAmountFormat.transaction(sompi) + " " + (preferences.network.currencySymbol)
     }
 }
 
@@ -3531,6 +3946,8 @@ private struct ProtectedVaultRulesView: View {
     @State private var needsUTXOReselection: Bool
 
     @EnvironmentObject private var protectedVaultStore: ProtectedVaultStore
+    @EnvironmentObject private var walletStore: WalletStore
+    @EnvironmentObject private var preferences: AppPreferences
     @EnvironmentObject private var engine: KasSignerEngine
     @State private var approvedAddressCount = 1
     @State private var approvedAddresses = (0..<1).map { _ in ProtectedVaultAddressDraft() }
@@ -3543,6 +3960,8 @@ private struct ProtectedVaultRulesView: View {
     @State private var submittedRules: ProtectedVaultRuleSelection?
     @State private var submittedSetupDraft: ProtectedVaultSetupDraft?
     @State private var showingCreateProtectedVault = false
+    @State private var isPreparingReview = false
+    @State private var preparationError: String?
     @State private var showingAddressesInfo = false
     @State private var showingSecurityDelayInfo = false
     @State private var showingRecoveryPathInfo = false
@@ -3629,7 +4048,7 @@ private struct ProtectedVaultRulesView: View {
                 .pickerStyle(.menu)
 
                 NavigationLink {
-                    EnterProtectedVaultAddressesView(addresses: $approvedAddresses)
+                    EnterProtectedVaultAddressesView(addresses: $approvedAddresses, addressCount: $approvedAddressCount)
                 } label: {
                     Text("Enter Addresses")
                 }
@@ -3666,14 +4085,16 @@ private struct ProtectedVaultRulesView: View {
             }
 
             Section {
-                Picker("Path", selection: $recoveryPath) {
-                    ForEach(ProtectedVaultRuleSelection.RecoveryPath.allCases) { path in
-                        Text(path.rawValue).tag(path)
+                if scriptVersion == 2 {
+                    Picker("Path", selection: $recoveryPath) {
+                        ForEach(ProtectedVaultRuleSelection.RecoveryPath.allCases) { path in
+                            Text(path.rawValue).tag(path)
+                        }
                     }
+                    .pickerStyle(.menu)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                    .listRowBackground(Color(.secondarySystemGroupedBackground))
                 }
-                .pickerStyle(.menu)
-                .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
-                .listRowBackground(Color(.secondarySystemGroupedBackground))
 
                 NavigationLink {
                     EnterProtectedVaultRecoveryAddressView(address: $recoveryAddress)
@@ -3682,7 +4103,7 @@ private struct ProtectedVaultRulesView: View {
                 }
             } header: {
                 HStack(spacing: 6) {
-                    Text("Recovery Path")
+                    Text("Recovery")
                     Button {
                         showingRecoveryPathInfo = true
                     } label: {
@@ -3690,7 +4111,7 @@ private struct ProtectedVaultRulesView: View {
                             .foregroundStyle(Color.accentColor)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("About recovery paths")
+                    .accessibilityLabel("About recovery")
                 }
             }
 
@@ -3721,15 +4142,15 @@ private struct ProtectedVaultRulesView: View {
                 }
             } footer: {
                 if let fundingTotalSompi, !fundingUTXOs.isEmpty {
-                    let symbol = profile.network == KaspaNetwork.testnet10.rawValue ? "TKAS" : "KAS"
-                    Text("Selected input total: \((Decimal(fundingTotalSompi) / Decimal(100_000_000)).formatted()) \(symbol)")
+                    let symbol = KaspaNetwork(rawValue: profile.network)?.currencySymbol ?? "KAS"
+                    Text("Selected input total: \(KasAmountFormat.transaction(fundingTotalSompi)) \(symbol)")
                 }
             }
 
             Section {
                 Button {
-                    let savedDraft = makeSetupDraft(step: .review)
-                    protectedVaultStore.saveSetupDraft(savedDraft)
+                    let savedDraft = makeSetupDraft(step: .reviewDetails)
+                    guard protectedVaultStore.saveSetupDraft(savedDraft) else { return }
                     submittedSetupDraft = savedDraft
                     shouldResumeSavedStep = false
                     submittedRules = ProtectedVaultRuleSelection(
@@ -3740,12 +4161,16 @@ private struct ProtectedVaultRulesView: View {
                         delayDays: delayDays,
                         delayHours: delayHours,
                         delayMinutes: delayMinutes,
-                        recoveryPath: recoveryPath
+                        recoveryPath: recoveryPath,
+                        scriptVersion: scriptVersion
                     )
                     showingCreateProtectedVault = true
                 } label: {
-                    Text("Continue")
-                        .frame(maxWidth: .infinity)
+                    Group {
+                        if isPreparingReview { ProgressView() }
+                        else { Text("Continue") }
+                    }
+                    .frame(maxWidth: .infinity)
                 }
                 .modifier(ProtectedVaultActionButtonModifier(isProtectedVault: true))
                 .controlSize(.large)
@@ -3779,10 +4204,12 @@ private struct ProtectedVaultRulesView: View {
         } message: {
             Text("Withdrawals to these addresses can be made immediately through the approved covenant path. The covenant rules are generated from the addresses you enter here. Other destinations use the security delay and require a second transaction to complete the withdrawal.")
         }
-        .alert("Recovery Path", isPresented: $showingRecoveryPathInfo) {
+        .alert("Recovery", isPresented: $showingRecoveryPathInfo) {
             Button("OK", role: .cancel) { }
         } message: {
-            Text("Emergency Recovery 24/7: enables a recovery spend from an active vault to the configured recovery address without waiting for the security delay. It can also be used to redirect a pending withdrawal. To sign either recovery transaction, the wallet account that controls the recovery address must be imported in the app.\n\nCancel pending withdrawal only: if an unapproved withdrawal has started its security delay, you can redirect the pending funds to the configured recovery address. This option does not provide an immediate recovery route while the vault is active.")
+            Text(scriptVersion >= 3
+                 ? "The recovery key can immediately move vault or pending funds to the recovery address."
+                 : "Emergency recovery is available at either stage. Cancellation-only recovery is available after a delayed withdrawal starts.")
         }
         .alert("Vault Flow Example", isPresented: $showingVaultFlowInfo) {
             Button("OK", role: .cancel) { }
@@ -3801,16 +4228,35 @@ private struct ProtectedVaultRulesView: View {
         .task {
             await revalidateRestoredAddresses()
         }
-        .navigationDestination(isPresented: protectedVaultReviewNavigation) {
-            if let submittedRules {
-                ReviewProtectedVaultView(
-                    profile: profile,
-                    selectedUTXOs: submittedRules.fundingUTXOs,
-                    rules: submittedRules,
-                    setupDraft: submittedSetupDraft,
-                    resumeStep: shouldResumeSavedStep ? setupDraft?.step : nil,
-                    onCreated: onCreated
-                )
+        .disabled(isPreparingReview || showingCreateProtectedVault)
+        .alert("Vault Could Not Be Prepared", isPresented: Binding(
+            get: { preparationError != nil },
+            set: { if !$0 { preparationError = nil } }
+        )) {
+            Button("OK", role: .cancel) { preparationError = nil }
+        } message: { Text(preparationError ?? "") }
+        .task(id: showingCreateProtectedVault) {
+            guard showingCreateProtectedVault, let submittedRules else { return }
+            isPreparingReview = true
+            defer { isPreparingReview = false }
+            do {
+                let vault = try await ProtectedVaultSetupPreparation.prepare(
+                    profile: profile, inputs: submittedRules.fundingUTXOs, rules: submittedRules,
+                    draftID: activeSetupDraftID, engine: engine,
+                    walletStore: walletStore, preferences: preferences)
+                guard !Task.isCancelled else { return }
+                // Keep the task alive until the route callback has completed.
+                let savedDraft = activeSetupDraftID.flatMap { protectedVaultStore.setupDraft(id: $0) }
+                onCreated(vault, submittedRules.fundingUTXOs, ProtectedVaultFundingFeeSelection(
+                    choice: VaultFundingFeeChoice(rawValue: savedDraft?.feeChoiceRawValue ?? "normal") ?? .normal,
+                    customFeeText: savedDraft?.customFeeText ?? ""))
+                showingCreateProtectedVault = false
+                shouldResumeSavedStep = false
+            } catch is CancellationError {
+                showingCreateProtectedVault = false
+            } catch {
+                showingCreateProtectedVault = false
+                preparationError = error.localizedDescription
             }
         }
         .fullScreenCover(isPresented: $showingExpandedVaultFlow) {
@@ -3818,23 +4264,13 @@ private struct ProtectedVaultRulesView: View {
         }
     }
 
-    private var activeSetupDraftID: UUID? {
-        setupDraft?.id ?? submittedSetupDraft?.id
+    private var scriptVersion: Int {
+        setupDraft?.effectiveScriptVersion ?? submittedSetupDraft?.effectiveScriptVersion
+            ?? CovenantCreationPolicy.protectedScriptVersion
     }
 
-    private var protectedVaultReviewNavigation: Binding<Bool> {
-        Binding(
-            get: { showingCreateProtectedVault },
-            set: { isPresented in
-                showingCreateProtectedVault = isPresented
-                guard !isPresented, activeSetupDraftID != nil else { return }
-                shouldResumeSavedStep = false
-                let draft = makeSetupDraft(step: .rules)
-                if protectedVaultStore.saveSetupDraft(draft) {
-                    submittedSetupDraft = draft
-                }
-            }
-        )
+    private var activeSetupDraftID: UUID? {
+        setupDraft?.id ?? submittedSetupDraft?.id
     }
 
     private func makeSetupDraft(step: ProtectedVaultSetupDraft.Step) -> ProtectedVaultSetupDraft {
@@ -3855,7 +4291,9 @@ private struct ProtectedVaultRulesView: View {
             selectedUTXOIDs: fundingUTXOs.map(\.id),
             feeChoiceRawValue: latestSavedDraft?.feeChoiceRawValue ?? setupDraft?.feeChoiceRawValue ?? submittedSetupDraft?.feeChoiceRawValue ?? "normal",
             customFeeText: latestSavedDraft?.customFeeText ?? setupDraft?.customFeeText ?? submittedSetupDraft?.customFeeText ?? "",
-            step: step
+            step: step,
+            scriptVersion: scriptVersion,
+            fundingPreferences: latestSavedDraft?.fundingPreferences ?? setupDraft?.fundingPreferences ?? submittedSetupDraft?.fundingPreferences
         )
     }
 
@@ -3870,47 +4308,25 @@ private struct ProtectedVaultRulesView: View {
 
     @MainActor
     private func revalidateRestoredAddresses() async {
-        guard setupDraft != nil else { return }
-
-        for index in approvedAddresses.indices {
-            let value = approvedAddresses[index].address
-            guard !value.isEmpty else { continue }
-            approvedAddresses[index].isValidating = true
-            do {
-                let result = try await engine.validateAddress(value)
-                approvedAddresses[index].validation = result
-                if result.valid, result.network == profile.network, let normalized = result.normalized {
-                    approvedAddresses[index].address = normalized
-                }
-            } catch {
-                approvedAddresses[index].validation = AddressValidationResult(
-                    valid: false,
-                    network: profile.network,
-                    normalized: nil,
-                    reason: error.localizedDescription
-                )
-            }
-            approvedAddresses[index].isValidating = false
+        for id in approvedAddresses.map(\.id) {
+            guard !Task.isCancelled else { return }
+            let address = Binding<String>(
+                get: { approvedAddresses.first { $0.id == id }?.address ?? "" },
+                set: { value in
+                    guard let index = approvedAddresses.firstIndex(where: { $0.id == id }) else { return }
+                    approvedAddresses[index].address = value
+                })
+            let state = Binding<SetupDraftAddressValidationState>(
+                get: { approvedAddresses.first { $0.id == id }?.validationState ?? SetupDraftAddressValidationState() },
+                set: { value in
+                    guard let index = approvedAddresses.firstIndex(where: { $0.id == id }) else { return }
+                    approvedAddresses[index].validationState = value
+                })
+            await revalidateSetupDraftAddress(address: address, state: state, network: profile.network, engine: engine)
         }
-
-        let recoveryValue = recoveryAddress.address
-        guard !recoveryValue.isEmpty else { return }
-        recoveryAddress.isValidating = true
-        do {
-            let result = try await engine.validateAddress(recoveryValue)
-            recoveryAddress.validation = result
-            if result.valid, result.network == profile.network, let normalized = result.normalized {
-                recoveryAddress.address = normalized
-            }
-        } catch {
-            recoveryAddress.validation = AddressValidationResult(
-                valid: false,
-                network: profile.network,
-                normalized: nil,
-                reason: error.localizedDescription
-            )
-        }
-        recoveryAddress.isValidating = false
+        guard !Task.isCancelled else { return }
+        await revalidateSetupDraftAddress(address: $recoveryAddress.address, state: $recoveryAddress.validationState,
+            network: profile.network, engine: engine)
     }
 
     private var approvedAddressesAreValid: Bool {
@@ -3940,7 +4356,7 @@ private struct ProtectedVaultRulesView: View {
     }
 
     private var flowCurrencySymbol: String {
-        profile.network == KaspaNetwork.testnet10.rawValue ? "TKAS" : "KAS"
+        KaspaNetwork(rawValue: profile.network)?.currencySymbol ?? "KAS"
     }
 
     private func delayPicker(
@@ -4142,20 +4558,46 @@ private struct ProtectedVaultFlowDiagram: View {
 
 private struct EnterProtectedVaultAddressesView: View {
     @Binding var addresses: [ProtectedVaultAddressDraft]
+    @Binding var addressCount: Int
+    private struct AddressScanRequest: Identifiable {
+        let id = UUID()
+        let addressID: UUID
+    }
+    @State private var scanRequest: AddressScanRequest?
+    private let accentColor = Color(red: 0.20, green: 0.62, blue: 0.57)
 
     @EnvironmentObject private var engine: KasSignerEngine
     @EnvironmentObject private var preferences: AppPreferences
-    @State private var validationTasks: [UUID: Task<Void, Never>] = [:]
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 ForEach($addresses) { $address in
                     let index = addresses.firstIndex(where: { $0.id == address.id }) ?? 0
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("Approved address \(index + 1)")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 8) {
+                            Text("Approved Address \(index + 1)").font(.headline)
+                            Spacer()
+                            if index > 0 {
+                                Button {
+                                    addresses.removeAll { $0.id == address.id }
+                                    addressCount = addresses.count
+                                } label: {
+                                    Image(systemName: "minus.circle")
+                                }
+                                .accessibilityLabel("Remove approved address \(index + 1)")
+                            }
+                            if addresses.count < 5 {
+                                Button {
+                                    addresses.append(ProtectedVaultAddressDraft())
+                                    addressCount = addresses.count
+                                } label: {
+                                    Image(systemName: "plus").font(.headline)
+                                }
+                                .accessibilityLabel("Add approved address")
+                            }
+                        }
+                        .tint(accentColor)
 
                         TextField("\(preferences.network.addressPrefix)...", text: $address.address, axis: .vertical)
                             .textInputAutocapitalization(.never)
@@ -4164,14 +4606,8 @@ private struct EnterProtectedVaultAddressesView: View {
                             .keyboardType(.asciiCapable)
                             .lineLimit(2...4)
                             .fixedSize(horizontal: false, vertical: true)
-                            .onChange(of: address.address) { _, newValue in
-                                let normalized = normalizeAddress(newValue)
-                                if normalized != newValue {
-                                    address.address = normalized
-                                    return
-                                }
-                                validateAddress(id: address.id, value: normalized)
-                            }
+                            .modifier(SetupDraftAddressRevalidation(address: $address.address,
+                                state: $address.validationState, network: preferences.network.rawValue))
                             .padding(12)
                             .background(
                                 Color(.tertiarySystemGroupedBackground),
@@ -4180,7 +4616,7 @@ private struct EnterProtectedVaultAddressesView: View {
                         .overlay {
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .stroke(
-                                    address.address.isEmpty
+                                    (address.address.isEmpty || address.validation == nil || address.isValidating)
                                         ? Color.primary.opacity(0.06)
                                         : address.validation?.valid == true
                                             && address.validation?.network == preferences.network.rawValue
@@ -4188,6 +4624,23 @@ private struct EnterProtectedVaultAddressesView: View {
                                             : Color.red.opacity(0.65),
                                     lineWidth: 1
                                 )
+                        }
+
+                        HStack(spacing: 10) {
+                            Button {
+                                setAddress(UIPasteboard.general.string ?? "", for: address.id)
+                            } label: {
+                                Label("Paste", systemImage: "doc.on.clipboard")
+                                    .frame(maxWidth: .infinity).frame(height: 22)
+                            }
+                            .buttonStyle(.bordered)
+                            Button {
+                                scanRequest = AddressScanRequest(addressID: address.id)
+                            } label: {
+                                Label("Scan QR", systemImage: "qrcode.viewfinder")
+                                    .frame(maxWidth: .infinity).frame(height: 22)
+                            }
+                            .buttonStyle(.bordered)
                         }
 
                         if address.isValidating {
@@ -4216,12 +4669,7 @@ private struct EnterProtectedVaultAddressesView: View {
                             )
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-                    .background(
-                        Color(.secondarySystemGroupedBackground).opacity(0.72),
-                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    )
+                    .sendStyleCard()
                 }
 
                 HStack(alignment: .top, spacing: 11) {
@@ -4241,100 +4689,64 @@ private struct EnterProtectedVaultAddressesView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(14)
+                .padding(16)
                 .background(
                     Color(.secondarySystemGroupedBackground),
                     in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                 )
                 .padding(.top, 2)
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
         .background(Color(.systemGroupedBackground))
         .navigationTitle("Destinations")
         .navigationBarTitleDisplayMode(.inline)
-        .onDisappear {
-            validationTasks.values.forEach { $0.cancel() }
-            for id in validationTasks.keys {
-                updateAddress(id: id) { $0.isValidating = false }
+        .sheet(item: $scanRequest) { request in
+            QRScannerView { scanned in
+                guard scanRequest?.id == request.id else { return }
+                setAddress(scanned, for: request.addressID)
+                scanRequest = nil
             }
         }
     }
 
-    private func validateAddress(id: UUID, value: String) {
-        validationTasks[id]?.cancel()
-        updateAddress(id: id) {
-            $0.validation = nil
-            $0.isValidating = false
-        }
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-
-        updateAddress(id: id) { $0.isValidating = true }
-        validationTasks[id] = Task {
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled else { return }
-
-            do {
-                let result = try await engine.validateAddress(trimmed)
-                guard !Task.isCancelled else { return }
-                await MainActor.run {
-                    updateAddress(id: id) {
-                        $0.validation = result
-                        $0.isValidating = false
-                        if result.valid, result.network == preferences.network.rawValue,
-                           let normalized = result.normalized {
-                            $0.address = normalized
-                        }
-                    }
-                }
-            } catch {
-                guard !Task.isCancelled else { return }
-                await MainActor.run {
-                    updateAddress(id: id) {
-                        $0.validation = AddressValidationResult(
-                            valid: false,
-                            network: preferences.network.rawValue,
-                            normalized: nil,
-                            reason: error.localizedDescription
-                        )
-                        $0.isValidating = false
-                    }
-                }
-            }
-        }
-    }
-
-    private func updateAddress(
-        id: UUID,
-        update: (inout ProtectedVaultAddressDraft) -> Void
-    ) {
+    private func setAddress(_ rawValue: String, for id: UUID) {
         guard let index = addresses.firstIndex(where: { $0.id == id }) else { return }
-        update(&addresses[index])
-    }
-
-    private func normalizeAddress(_ value: String) -> String {
-        value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "kaspatest://", with: "kaspatest:", options: [.caseInsensitive])
             .replacingOccurrences(of: "kaspa://", with: "kaspa:", options: [.caseInsensitive])
+        guard addresses[index].address != normalized else { return }
+        addresses[index].validationState = SetupDraftAddressValidationState()
+        addresses[index].address = normalized
     }
 }
 
 private struct EnterProtectedVaultRecoveryAddressView: View {
     @Binding var address: ProtectedVaultAddressDraft
 
+    var body: some View {
+        EnterProtectedVaultSingleAddressView(address: $address, title: "Approved Recovery Address",
+            ruleMessage: "The selected recovery path can use this address to recover vault funds. Check it carefully; the recovery destination is fixed when the vault is created.")
+    }
+}
+
+private struct EnterProtectedVaultSingleAddressView: View {
+    @Binding var address: ProtectedVaultAddressDraft
+    let title: String
+    let ruleMessage: String
+    private struct ScanRequest: Identifiable { let id = UUID() }
+    @State private var scanRequest: ScanRequest?
+
     @EnvironmentObject private var engine: KasSignerEngine
     @EnvironmentObject private var preferences: AppPreferences
-    @State private var validationTask: Task<Void, Never>?
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Approved Recovery Address")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(title)
+                        .font(.headline)
 
                     TextField("\(preferences.network.addressPrefix)...", text: $address.address, axis: .vertical)
                         .textInputAutocapitalization(.never)
@@ -4343,14 +4755,8 @@ private struct EnterProtectedVaultRecoveryAddressView: View {
                         .keyboardType(.asciiCapable)
                         .lineLimit(2...4)
                         .fixedSize(horizontal: false, vertical: true)
-                        .onChange(of: address.address) { _, value in
-                            let normalized = normalizeAddress(value)
-                            if normalized != value {
-                                address.address = normalized
-                                return
-                            }
-                            validateAddress(normalized)
-                        }
+                        .modifier(SetupDraftAddressRevalidation(address: $address.address,
+                            state: $address.validationState, network: preferences.network.rawValue))
                         .padding(12)
                         .background(
                             Color(.tertiarySystemGroupedBackground),
@@ -4361,14 +4767,25 @@ private struct EnterProtectedVaultRecoveryAddressView: View {
                                 .stroke(addressFieldBorderColor, lineWidth: 1)
                         }
 
+                    HStack(spacing: 10) {
+                        Button {
+                            setAddress(UIPasteboard.general.string ?? "")
+                        } label: {
+                            Label("Paste", systemImage: "doc.on.clipboard")
+                                .frame(maxWidth: .infinity).frame(height: 22)
+                        }
+                        .buttonStyle(.bordered)
+                        Button {
+                            scanRequest = ScanRequest()
+                        } label: {
+                            Label("Scan QR", systemImage: "qrcode.viewfinder")
+                                .frame(maxWidth: .infinity).frame(height: 22)
+                        }
+                        .buttonStyle(.bordered)
+                    }
                     validationMessage
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-                .background(
-                    Color(.secondarySystemGroupedBackground).opacity(0.72),
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                )
+                .sendStyleCard()
 
                 HStack(alignment: .top, spacing: 11) {
                     Image(systemName: "checkmark.shield.fill")
@@ -4380,33 +4797,45 @@ private struct EnterProtectedVaultRecoveryAddressView: View {
                         Text("Covenant rule")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        Text("The selected recovery path can use this address to recover vault funds. Check it carefully; the recovery destination is fixed when the vault is created.")
+                        Text(ruleMessage)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(14)
+                .padding(16)
                 .background(
                     Color(.secondarySystemGroupedBackground),
                     in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                 )
+                .padding(.top, 2)
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
         .background(Color(.systemGroupedBackground))
         .navigationTitle("Destination")
         .navigationBarTitleDisplayMode(.inline)
-        .onDisappear {
-            validationTask?.cancel()
-            address.isValidating = false
+        .sheet(item: $scanRequest) { request in
+            QRScannerView { scanned in
+                guard scanRequest?.id == request.id else { return }
+                setAddress(scanned)
+                scanRequest = nil
+            }
         }
     }
 
+    private func setAddress(_ rawValue: String) {
+        let normalized = SetupDraftAddressValidationRequest(address: rawValue,
+            network: preferences.network.rawValue).address
+        guard address.address != normalized else { return }
+        address.validationState = SetupDraftAddressValidationState()
+        address.address = normalized
+    }
+
     private var addressFieldBorderColor: Color {
-        if address.address.isEmpty { return Color.primary.opacity(0.06) }
+        if address.address.isEmpty || address.validation == nil || address.isValidating { return Color.primary.opacity(0.06) }
         if address.validation?.valid == true, address.validation?.network == preferences.network.rawValue {
             return Color(red: 0.20, green: 0.62, blue: 0.57).opacity(0.75)
         }
@@ -4435,47 +4864,6 @@ private struct EnterProtectedVaultRecoveryAddressView: View {
         }
     }
 
-    private func validateAddress(_ value: String) {
-        validationTask?.cancel()
-        address.validation = nil
-        address.isValidating = false
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-
-        address.isValidating = true
-        validationTask = Task {
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled else { return }
-            do {
-                let result = try await engine.validateAddress(trimmed)
-                guard !Task.isCancelled else { return }
-                await MainActor.run {
-                    address.validation = result
-                    address.isValidating = false
-                    if result.valid, result.network == preferences.network.rawValue, let normalized = result.normalized {
-                        address.address = normalized
-                    }
-                }
-            } catch {
-                guard !Task.isCancelled else { return }
-                await MainActor.run {
-                    address.validation = AddressValidationResult(
-                        valid: false,
-                        network: nil,
-                        normalized: nil,
-                        reason: error.localizedDescription
-                    )
-                    address.isValidating = false
-                }
-            }
-        }
-    }
-
-    private func normalizeAddress(_ value: String) -> String {
-        value.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "kaspatest://", with: "kaspatest:", options: [.caseInsensitive])
-            .replacingOccurrences(of: "kaspa://", with: "kaspa:", options: [.caseInsensitive])
-    }
 }
 
 private struct CreateProtectedVaultView: View {
@@ -4590,7 +4978,7 @@ private struct CreateProtectedVaultView: View {
     }
 
     private func formatKas(_ sompi: UInt64) -> String {
-        "\((Decimal(sompi) / Decimal(100_000_000)).formatted()) \(preferences.network.currencySymbol)"
+        KasAmountFormat.transaction(sompi) + " " + (preferences.network.currencySymbol)
     }
 
     private var amountCard: some View {
@@ -4656,7 +5044,7 @@ private struct CreateProtectedVaultView: View {
                 .disabled(selectedUTXOs.isEmpty)
 
             if sendMax && selectedInputTotal > 0 {
-                Text(profile.network == KaspaNetwork.testnet10.rawValue
+                Text(profile.network == preferences.network.rawValue
                     ? "Send Max reserves an estimated funding fee. The final deposit updates with the selected fee."
                     : "Send Max uses the full selected input total. The funding review will account for the transaction fee.")
                     .font(.caption)
@@ -4676,7 +5064,7 @@ private struct CreateProtectedVaultView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
+        .padding(16)
         .background(
             Color(.secondarySystemGroupedBackground),
             in: RoundedRectangle(cornerRadius: 15, style: .continuous)
@@ -4713,7 +5101,7 @@ private struct CreateProtectedVaultView: View {
             let kas = Double(selectedInputTotal) / 100_000_000
             return "Available balance: \((kas * price).formatted(.currency(code: "USD").precision(.fractionLength(2))))"
         }
-        return "Available balance: \(formatPlainKas(selectedInputTotal)) \(preferences.network.currencySymbol)"
+        return "Available balance: \(KasAmountFormat.transaction(selectedInputTotal)) \(preferences.network.currencySymbol)"
     }
 
     private func toggleAmountEntryCurrency() {
@@ -4734,12 +5122,13 @@ private struct CreateProtectedVaultView: View {
     private func updateKASAmountFromUSD(_ text: String) {
         guard let price = usdSpotPrice else { return }
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: ",", with: ".")
+
         guard !normalized.isEmpty else {
             amountText = ""
             return
         }
-        guard let usd = Double(normalized), usd.isFinite, usd >= 0 else {
+        guard let parsed = KasAmountFormat.parse(normalized),
+              case let usd = Double(parsed) / 100_000_000, usd.isFinite, usd >= 0 else {
             amountText = ""
             return
         }
@@ -4756,40 +5145,18 @@ private struct CreateProtectedVaultView: View {
     }
 
     private func formatPlainKas(_ sompi: UInt64) -> String {
-        let whole = sompi / 100_000_000
-        let fractional = sompi % 100_000_000
-        guard fractional != 0 else { return String(whole) }
-        let fractionalText = String(format: "%08llu", fractional)
-            .replacingOccurrences(of: "0+$", with: "", options: .regularExpression)
-        return "\(whole).\(fractionalText)"
+        KasAmountFormat.input(sompi)
     }
 
     private func parseKasTextToSompi(_ text: String) -> UInt64? {
-        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: ",", with: ".")
-        guard !raw.isEmpty, !raw.contains("-"), !raw.lowercased().contains("e") else {
-            return nil
-        }
-        let parts = raw.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count <= 2, !parts[0].isEmpty,
-              parts.allSatisfy({ $0.allSatisfy(\.isNumber) }),
-              let whole = UInt64(parts[0]) else { return nil }
-        let fractional = parts.count == 2 ? String(parts[1]) : ""
-        guard fractional.count <= 8 else { return nil }
-        let wholeSompi = whole.multipliedReportingOverflow(by: 100_000_000)
-        guard !wholeSompi.overflow,
-              let fractionalSompi = UInt64(fractional.padding(toLength: 8, withPad: "0", startingAt: 0)) else {
-            return nil
-        }
-        let total = wholeSompi.partialValue.addingReportingOverflow(fractionalSompi)
-        return total.overflow ? nil : total.partialValue
+        KasAmountFormat.parse(text)
     }
 
     @MainActor
     private func updateAmountForSendMax(_ enabled: Bool) async {
         if enabled {
             sendMaxFeeError = nil
-            if profile.network == KaspaNetwork.testnet10.rawValue {
+            if profile.network == preferences.network.rawValue {
                 do {
                     let estimate = try await engine.getFeeEstimate(
                         nodeConfiguration: preferences.nodeConfiguration
@@ -4831,451 +5198,124 @@ private struct CreateProtectedVaultView: View {
     }
 }
 
-private struct ReviewProtectedVaultView: View {
-    let profile: WalletProfile
-    let selectedUTXOs: [WalletUTXO]
-    let rules: ProtectedVaultRuleSelection
-    let setupDraft: ProtectedVaultSetupDraft?
-    let resumeStep: ProtectedVaultSetupDraft.Step?
-    let onCreated: (ProtectedVault, [WalletUTXO], ProtectedVaultFundingFeeSelection) -> Void
-
-    @EnvironmentObject private var protectedVaultStore: ProtectedVaultStore
-    @EnvironmentObject private var walletStore: WalletStore
-    @EnvironmentObject private var engine: KasSignerEngine
-    @EnvironmentObject private var preferences: AppPreferences
-    @State private var descriptor: ProtectedVaultDescriptor?
-    @State private var derivationError: String?
-    @State private var verifiedApprovedDestinations = false
-    @State private var approvedAddressCheckPassed: Bool?
-    @State private var covenantRuleCheckPassed: Bool?
-    @State private var vaultAddressCheckPassed: Bool?
-    @State private var selectedFee: VaultFundingFeeChoice
-    @State private var customFeeText: String
-    @State private var feeEstimate: FeeEstimate?
-    @State private var feeEstimateError: String?
-    @State private var isRefreshingFee = false
-    @State private var showingWalletFundingReview = false
-    @State private var hasAppliedResumeStep = false
-
-    init(
-        profile: WalletProfile,
-        selectedUTXOs: [WalletUTXO],
-        rules: ProtectedVaultRuleSelection,
-        setupDraft: ProtectedVaultSetupDraft? = nil,
-        resumeStep: ProtectedVaultSetupDraft.Step? = nil,
-        onCreated: @escaping (ProtectedVault, [WalletUTXO], ProtectedVaultFundingFeeSelection) -> Void
-    ) {
-        self.profile = profile
-        self.selectedUTXOs = selectedUTXOs
-        self.rules = rules
-        self.setupDraft = setupDraft
-        self.resumeStep = resumeStep
-        self.onCreated = onCreated
-        _selectedFee = State(initialValue: VaultFundingFeeChoice(rawValue: setupDraft?.feeChoiceRawValue ?? "normal") ?? .normal)
-        _customFeeText = State(initialValue: setupDraft?.customFeeText ?? "")
-    }
-
-    var body: some View {
-        Form {
-            Section {
-                VStack(spacing: 8) {
-                    VStack(spacing: 0) {
-                        reviewSummaryRow("UTXOs", value: "\(selectedUTXOs.count)")
-                        Divider()
-                        reviewSummaryRow("Input Total", value: formatKas(selectedInputTotal))
-                        Divider()
-                        reviewSummaryRow("Approved Addresses", value: "\(approvedAddresses.count)")
-                        Divider()
-                        reviewSummaryRow("Security Delay", value: delaySummary)
-                        Divider()
-                        reviewSummaryRow("Estimated Fee", value: requestedFeeSompi.map(formatKas) ?? feeStatusText)
-                        Divider()
-                        reviewSummaryRow("Recovery Path", value: recoveryPath.rawValue)
-                    }
-                    .padding(.horizontal, 16)
-                    .background(
-                        Color(.secondarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    )
-
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Fee").font(.headline)
-                        Picker("Fee", selection: $selectedFee) {
-                            ForEach(feeChoices) { choice in
-                                Text(choice.title).tag(choice)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        if selectedFee == .custom {
-                            HStack(spacing: 10) {
-                                TextField("0", text: $customFeeText)
-                                    .keyboardType(.decimalPad)
-                                    .font(.subheadline.weight(.semibold).monospacedDigit())
-                                Text(preferences.network.currencySymbol)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(12)
-                            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        }
-                        if feeEstimate == nil, selectedFee != .custom, !isRefreshingFee {
-                            Button("Refresh Fee Estimate", systemImage: "arrow.clockwise") {
-                                Task { await refreshFeeEstimate() }
-                            }
-                            .font(.caption.weight(.medium))
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
-                    .background(
-                        Color(.secondarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    )
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .listRowInsets(EdgeInsets())
-                .listRowBackground(Color.clear)
-            } header: {
-                Text("Summary")
-            }
-
-            Section {
-                Button {
-                    persistSetupDraft(step: .destinations)
-                    showingWalletFundingReview = true
-                } label: {
-                    Text("Continue")
-                        .frame(maxWidth: .infinity)
-                }
-                .modifier(ProtectedVaultActionButtonModifier(isProtectedVault: true))
-                .controlSize(.large)
-                .disabled(descriptor == nil || !verifiedApprovedDestinations || !fundingPlanIsValid)
-            }
-            .listRowInsets(EdgeInsets())
-            .listRowBackground(Color.clear)
-        }
-        .navigationTitle("Review")
-        .navigationBarTitleDisplayMode(.inline)
-        .task {
-            await deriveDescriptor()
-            await refreshFeeEstimate()
-            guard verifiedApprovedDestinations else { return }
-            guard !hasAppliedResumeStep else { return }
-            hasAppliedResumeStep = true
-            switch resumeStep {
-            case .rules:
-                break
-            case .destinations:
-                showingWalletFundingReview = true
-            case .reviewDetails:
-                if fundingPlanIsValid {
-                    showingWalletFundingReview = true
-                }
-            case .review, nil:
-                break
-            }
-        }
-        .onChange(of: selectedFee) { _, choice in
-            persistSetupDraft(step: setupDraft?.step ?? .review)
-            guard profile.network == KaspaNetwork.testnet10.rawValue, choice == .normal else { return }
-            Task { await refreshFeeEstimate() }
-        }
-        .onChange(of: customFeeText) { _, _ in
-            persistSetupDraft(step: setupDraft?.step ?? .review)
-        }
-        .navigationDestination(isPresented: fundingReviewNavigation) {
-            if let descriptor {
-                ReviewWalletFundingView(
-                    approvedAddresses: approvedAddresses,
-                    recoveryAddress: recoveryAddress,
-                    vaultAddress: descriptor.vaultAddress,
-                    checks: [
-                        ProtectedVaultSecurityCheck(title: "Approved destinations are valid \(preferences.network.title) addresses", passed: approvedAddressCheckPassed),
-                        ProtectedVaultSecurityCheck(title: "Covenant rules were generated from these destinations", passed: covenantRuleCheckPassed),
-                        ProtectedVaultSecurityCheck(title: "Vault address is valid and derived from the covenant", passed: vaultAddressCheckPassed)
-                    ],
-                    derivationError: derivationError,
-                    autoContinueToDetails: resumeStep == .reviewDetails,
-                    onReviewVaultDetails: prepareVaultForFunding
-                )
-            }
-        }
-    }
-
-    private var approvedAddresses: [String] {
-        rules.approvedAddresses.prefix(rules.approvedAddressCount).map {
+@MainActor
+private enum ProtectedVaultSetupPreparation {
+    static func prepare(profile originalProfile: WalletProfile, inputs: [WalletUTXO],
+                        rules: ProtectedVaultRuleSelection, draftID: UUID?,
+                        engine: KasSignerEngine, walletStore: WalletStore,
+                        preferences: AppPreferences) async throws -> ProtectedVault {
+        let reviewContext = VaultRefreshCoordinator.Context(network: preferences.network.rawValue, node: preferences.nodeConfiguration)
+        guard let profile = walletStore.profiles.first(where: { $0.id == originalProfile.id }),
+              profile.network == preferences.network.rawValue,
+              let delayDAA = delayDAA(days: rules.delayDays, hours: rules.delayHours, minutes: rules.delayMinutes)
+        else { throw VaultFundingBuildError.walletStateChanged }
+        let approvedAddresses = rules.approvedAddresses.prefix(rules.approvedAddressCount).map {
             $0.address.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-    }
-
-    private var recoveryAddress: String {
-        rules.recoveryAddress.address.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var recoveryPath: ProtectedVault.RecoveryPath { rules.recoveryPath }
-    private var delayDays: Int { rules.delayDays }
-    private var delayHours: Int { rules.delayHours }
-    private var delayMinutes: Int { rules.delayMinutes }
-
-    private var feeChoices: [VaultFundingFeeChoice] {
-        profile.network == KaspaNetwork.testnet10.rawValue ? [.normal, .custom] : VaultFundingFeeChoice.allCases
-    }
-
-    private var requestedFeeSompi: UInt64? {
-        if selectedFee == .custom { return parseKasTextToSompi(customFeeText) }
-        guard let estimate = feeEstimate, estimate.normalSompiPerGram > 0 else { return nil }
-        if profile.network == KaspaNetwork.testnet10.rawValue {
-            return protectedVaultNormalFeeEstimate(estimate: estimate, inputCount: selectedUTXOs.count)
+        let recoveryAddress = rules.recoveryAddress.address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let recoveryPath = rules.recoveryPath
+        let normalizedAddresses = approvedAddresses.map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let rate: Double
-        switch selectedFee {
-        case .low: rate = estimate.lowSompiPerGram
-        case .normal: rate = estimate.normalSompiPerGram
-        case .priority: rate = estimate.prioritySompiPerGram
-        case .custom: return nil
-        }
-        let mass = ceil(Double(estimate.suggestedFee) / estimate.normalSompiPerGram)
-        let fee = mass * rate
-        guard fee.isFinite, fee > 0, fee <= Double(UInt64.max) else { return nil }
-        return UInt64(fee)
-    }
-
-    private var fundingPlanIsValid: Bool {
-        guard let fee = requestedFeeSompi else { return false }
-        let total = selectedInputTotal
-        return total > fee && total != UInt64.max
-    }
-
-    private var feeStatusText: String {
-        isRefreshingFee ? "Updating…" : "Unavailable"
-    }
-
-    private var feeDescription: String {
-        guard let fee = requestedFeeSompi else {
-            return selectedFee == .custom ? "Enter a positive exact fee in \(preferences.network.currencySymbol)." : "Waiting for a live fee estimate."
-        }
-        guard selectedInputTotal > fee else { return "The selected inputs cannot cover this fee." }
-        return "\(selectedFee.title) • \(formatKas(fee)); the remaining input value funds the vault."
-    }
-
-    private func parseKasTextToSompi(_ text: String) -> UInt64? {
-        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
-        let parts = raw.split(separator: ".", omittingEmptySubsequences: false)
-        guard !raw.isEmpty, !raw.contains("-"), !raw.lowercased().contains("e"), parts.count <= 2,
-              let whole = UInt64(parts[0]), parts.allSatisfy({ $0.allSatisfy(\.isNumber) }) else { return nil }
-        let fractional = parts.count == 2 ? String(parts[1]) : ""
-        guard fractional.count <= 8 else { return nil }
-        let wholeSompi = whole.multipliedReportingOverflow(by: 100_000_000)
-        guard !wholeSompi.overflow, let fraction = UInt64(fractional.padding(toLength: 8, withPad: "0", startingAt: 0)) else { return nil }
-        let total = wholeSompi.partialValue.addingReportingOverflow(fraction)
-        return !total.overflow && total.partialValue > 0 ? total.partialValue : nil
-    }
-
-    @MainActor
-    private func refreshFeeEstimate() async {
-        guard !isRefreshingFee else { return }
-        isRefreshingFee = true
-        defer { isRefreshingFee = false }
-        do {
-            feeEstimate = try await engine.getFeeEstimate(
-                nodeConfiguration: preferences.nodeConfiguration
+        guard !normalizedAddresses.isEmpty,
+              normalizedAddresses.count <= 5,
+              Set(normalizedAddresses.map { $0.lowercased() }).count == normalizedAddresses.count
+        else {
+            throw KasSignerEngine.EngineError.javascript(
+                "Approved addresses must be unique and limited to five."
             )
-            feeEstimateError = nil
-        } catch {
-            feeEstimate = nil
-            feeEstimateError = error.localizedDescription
         }
-    }
 
-    private var delaySummary: String {
-        var components: [String] = []
-        if delayDays > 0 {
-            components.append("\(delayDays) \(delayDays == 1 ? "day" : "days")")
+        for address in normalizedAddresses {
+            let validation = try await engine.validateAddress(address)
+            guard validation.valid,
+                  validation.network == profile.network,
+                  validation.normalized?.caseInsensitiveCompare(address) == .orderedSame
+            else {
+                throw KasSignerEngine.EngineError.javascript(
+                    "An approved destination failed address verification for \(profile.network)."
+                )
+            }
         }
-        if delayHours > 0 {
-            components.append("\(delayHours) \(delayHours == 1 ? "hour" : "hours")")
+        let normalizedRecoveryAddress = recoveryAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let recoveryValidation = try await engine.validateAddress(normalizedRecoveryAddress)
+        guard recoveryValidation.valid,
+              recoveryValidation.network == profile.network,
+              recoveryValidation.normalized?.caseInsensitiveCompare(normalizedRecoveryAddress) == .orderedSame,
+              !normalizedAddresses.contains(where: {
+                  $0.caseInsensitiveCompare(normalizedRecoveryAddress) == .orderedSame
+              })
+        else {
+            throw KasSignerEngine.EngineError.javascript(
+                "The recovery address must be valid for this network and distinct from approved destinations."
+            )
         }
-        if delayMinutes > 0 {
-            components.append("\(delayMinutes) \(delayMinutes == 1 ? "minute" : "minutes")")
-        }
-        return components.joined(separator: ", ")
-    }
 
-    private var selectedInputTotal: UInt64 {
-        selectedUTXOs.reduce(0) { total, utxo in
-            let sum = total.addingReportingOverflow(utxo.amount)
-            return sum.overflow ? UInt64.max : sum.partialValue
-        }
-    }
-
-    private func formatKas(_ sompi: UInt64) -> String {
-        "\((Decimal(sompi) / Decimal(100_000_000)).formatted()) \(preferences.network.currencySymbol)"
-    }
-
-    private func reviewSummaryRow(_ title: String, value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(title)
-                .foregroundStyle(.primary)
-            Spacer(minLength: 12)
-            Text(value)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.trailing)
-        }
-        .padding(.vertical, 13)
-    }
-
-    private func prepareVaultForFunding() {
-        guard let fee = requestedFeeSompi,
-              selectedInputTotal > fee,
-              let descriptor
-        else { return }
-
-        persistSetupDraft(step: .reviewDetails)
-
-        let amount = Decimal(selectedInputTotal - fee) / Decimal(100_000_000)
-        let vault = ProtectedVault(
-            id: setupDraft?.id ?? UUID(),
-            profileID: profile.id,
-            amount: amount,
-            usesSendMaxFunding: true,
-            approvedAddresses: approvedAddresses,
+        let derived = try await engine.deriveProtectedVault(
+            profile: profile,
+            receiveIndex: profile.nextReceiveIndex,
+            approvedAddresses: normalizedAddresses,
             recoveryAddress: recoveryAddress,
-            recoveryPath: recoveryPath,
-            delayDays: delayDays,
-            delayHours: delayHours,
-            delayMinutes: delayMinutes,
-            ownerDerivationIndex: descriptor.ownerDerivationIndex,
-            ownerPublicKey: descriptor.ownerPublicKey,
-            redeemScriptHex: descriptor.redeemScriptHex,
-            vaultAddress: descriptor.vaultAddress
+            emergencyAnytime: recoveryPath == .emergencyAnytime,
+            delayDAA: delayDAA,
+            scriptVersion: rules.scriptVersion
         )
-        onCreated(vault, selectedUTXOs, ProtectedVaultFundingFeeSelection(choice: selectedFee, customFeeText: customFeeText))
-    }
-
-    private func persistSetupDraft(step: ProtectedVaultSetupDraft.Step) {
-        guard var draft = setupDraft else { return }
-        draft.feeChoiceRawValue = selectedFee.rawValue
-        draft.customFeeText = customFeeText
-        draft.step = step
-        protectedVaultStore.saveSetupDraft(draft)
-    }
-
-    private var fundingReviewNavigation: Binding<Bool> {
-        Binding(
-            get: { showingWalletFundingReview },
-            set: { isPresented in
-                showingWalletFundingReview = isPresented
-                guard !isPresented, setupDraft != nil else { return }
-                hasAppliedResumeStep = true
-                persistSetupDraft(step: .review)
-            }
-        )
-    }
-
-    @MainActor
-    private func deriveDescriptor() async {
-        guard descriptor == nil,
-              let profile = walletStore.profiles.first(where: { $0.id == self.profile.id }),
-              let delayDAA
-        else { return }
-
-        approvedAddressCheckPassed = nil
-        covenantRuleCheckPassed = nil
-        vaultAddressCheckPassed = nil
-        verifiedApprovedDestinations = false
-
-        do {
-            let normalizedAddresses = approvedAddresses.map {
-                $0.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            guard !normalizedAddresses.isEmpty,
-                  normalizedAddresses.count <= 5,
-                  Set(normalizedAddresses.map { $0.lowercased() }).count == normalizedAddresses.count
-            else {
-                throw KasSignerEngine.EngineError.javascript(
-                    "Approved addresses must be unique and limited to five."
-                )
-            }
-
-            for address in normalizedAddresses {
-                let validation = try await engine.validateAddress(address)
-                guard validation.valid,
-                      validation.network == profile.network,
-                      validation.normalized?.caseInsensitiveCompare(address) == .orderedSame
-                else {
-                    throw KasSignerEngine.EngineError.javascript(
-                        "An approved destination failed address verification for \(profile.network)."
-                    )
-                }
-            }
-            let normalizedRecoveryAddress = recoveryAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-            let recoveryValidation = try await engine.validateAddress(normalizedRecoveryAddress)
-            guard recoveryValidation.valid,
-                  recoveryValidation.network == profile.network,
-                  recoveryValidation.normalized?.caseInsensitiveCompare(normalizedRecoveryAddress) == .orderedSame,
-                  !normalizedAddresses.contains(where: {
-                      $0.caseInsensitiveCompare(normalizedRecoveryAddress) == .orderedSame
-                  })
-            else {
-                throw KasSignerEngine.EngineError.javascript(
-                    "The recovery address must be valid for this network and distinct from approved destinations."
-                )
-            }
-            approvedAddressCheckPassed = true
-
-            let derived = try await engine.deriveProtectedVault(
-                profile: profile,
-                receiveIndex: profile.nextReceiveIndex,
-                approvedAddresses: normalizedAddresses,
-                recoveryAddress: recoveryAddress,
-                emergencyAnytime: recoveryPath == .emergencyAnytime,
-                delayDAA: delayDAA
+        guard !derived.redeemScriptHex.isEmpty,
+              !derived.scriptHashHex.isEmpty,
+              !derived.vaultAddress.isEmpty
+        else {
+            throw KasSignerEngine.EngineError.javascript(
+                "The covenant script or its vault address could not be verified."
             )
-            guard !derived.redeemScriptHex.isEmpty,
-                  !derived.scriptHashHex.isEmpty,
-                  !derived.vaultAddress.isEmpty
-            else {
-                throw KasSignerEngine.EngineError.javascript(
-                    "The covenant script or its vault address could not be verified."
-                )
-            }
-            if preferences.network == .testnet10 {
-                guard derived.scriptVersion == 2,
-                      derived.recoveryAddress?.caseInsensitiveCompare(normalizedRecoveryAddress) == .orderedSame,
-                      derived.recoveryPath == (recoveryPath == .emergencyAnytime
-                          ? "emergencyAnytime" : "cancelPendingWithdrawal")
-                else {
-                    throw KasSignerEngine.EngineError.javascript(
-                        "The covenant did not commit the selected recovery rules."
-                    )
-                }
-            }
-            covenantRuleCheckPassed = true
-
-            let vaultAddressValidation = try await engine.validateAddress(derived.vaultAddress)
-            guard vaultAddressValidation.valid,
-                  vaultAddressValidation.network == profile.network,
-                  vaultAddressValidation.normalized?.caseInsensitiveCompare(derived.vaultAddress) == .orderedSame
-            else {
-                throw KasSignerEngine.EngineError.javascript(
-                    "The derived vault address failed address verification for \(profile.network)."
-                )
-            }
-
-            descriptor = derived
-            vaultAddressCheckPassed = true
-            verifiedApprovedDestinations = true
-            derivationError = nil
-        } catch {
-            verifiedApprovedDestinations = false
-            if approvedAddressCheckPassed == nil { approvedAddressCheckPassed = false }
-            if covenantRuleCheckPassed == nil { covenantRuleCheckPassed = false }
-            if vaultAddressCheckPassed == nil { vaultAddressCheckPassed = false }
-            derivationError = "Vault address could not be derived: \(error.localizedDescription)"
         }
+        if CovenantNetworkPolicy.supports(preferences.network) {
+            guard derived.scriptVersion == rules.scriptVersion,
+                  derived.recoveryAddress?.caseInsensitiveCompare(normalizedRecoveryAddress) == .orderedSame,
+                  derived.recoveryPath == (recoveryPath == .emergencyAnytime
+                      ? "emergencyAnytime" : "cancelPendingWithdrawal")
+            else {
+                throw KasSignerEngine.EngineError.javascript(
+                    "The covenant did not commit the selected recovery rules."
+                )
+            }
+        }
+
+        let vaultAddressValidation = try await engine.validateAddress(derived.vaultAddress)
+        guard vaultAddressValidation.valid,
+              vaultAddressValidation.network == profile.network,
+              vaultAddressValidation.normalized?.caseInsensitiveCompare(derived.vaultAddress) == .orderedSame
+        else {
+            throw KasSignerEngine.EngineError.javascript(
+                "The derived vault address failed address verification for \(profile.network)."
+            )
+        }
+
+        try CovenantNetworkPolicy.requireCurrentReview(reviewContext,
+            current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+            accountID: profile.id, selectedAccountID: walletStore.selectedProfileID)
+
+        try Task.checkCancellation()
+        let total = try inputs.reduce(UInt64(0)) { total, input in
+            let sum = total.addingReportingOverflow(input.amount)
+            guard !sum.overflow else { throw VaultFundingBuildError.invalidPlan }
+            return sum.partialValue
+        }
+        guard total > 0, total != UInt64.max else { throw VaultFundingBuildError.invalidPlan }
+        // This is a send-max draft. Review Details computes the deposit from the
+        // selected fee before PSKB construction; no fee is charged at this stage.
+        return ProtectedVault(
+            id: draftID ?? UUID(), profileID: profile.id,
+            amount: Decimal(total) / Decimal(100_000_000), usesSendMaxFunding: true,
+            approvedAddresses: approvedAddresses, recoveryAddress: recoveryAddress,
+            recoveryPath: recoveryPath, delayDays: rules.delayDays,
+            delayHours: rules.delayHours, delayMinutes: rules.delayMinutes,
+            ownerDerivationIndex: derived.ownerDerivationIndex, ownerPublicKey: derived.ownerPublicKey,
+            redeemScriptHex: derived.redeemScriptHex, vaultAddress: derived.vaultAddress,
+            scriptVersion: derived.scriptVersion
+        )
     }
 
-    private var delayDAA: UInt64? {
+    private static func delayDAA(days delayDays: Int, hours delayHours: Int, minutes delayMinutes: Int) -> UInt64? {
         let dayMinutes = delayDays.multipliedReportingOverflow(by: 24 * 60)
         guard !dayMinutes.overflow else { return nil }
         let hourMinutes = delayHours.multipliedReportingOverflow(by: 60)
@@ -5289,65 +5329,30 @@ private struct ReviewProtectedVaultView: View {
     }
 }
 
-private struct ReviewWalletFundingView: View {
-    let approvedAddresses: [String]
-    let recoveryAddress: String
-    let vaultAddress: String
-    let checks: [ProtectedVaultSecurityCheck]
-    let derivationError: String?
-    var autoContinueToDetails = false
-    let onReviewVaultDetails: () -> Void
-
+// Retains the legacy entry point without either redundant review screen.
+private struct ReviewProtectedVaultView: View {
+    let profile: WalletProfile
+    let selectedUTXOs: [WalletUTXO]
+    let rules: ProtectedVaultRuleSelection
+    let onCreated: (ProtectedVault, [WalletUTXO], ProtectedVaultFundingFeeSelection) -> Void
+    @EnvironmentObject private var engine: KasSignerEngine
+    @EnvironmentObject private var walletStore: WalletStore
     @EnvironmentObject private var preferences: AppPreferences
-    @State private var hasAutoContinued = false
+    @State private var errorMessage: String?
 
     var body: some View {
-        Form {
-            Section {
-                ForEach(Array(approvedAddresses.enumerated()), id: \.offset) { index, address in
-                    ProtectedVaultAddressDisplayCard(title: "Approved Address \(index + 1)", address: address)
-                        .padding(.bottom, 12)
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                }
-                ProtectedVaultAddressDisplayCard(title: "Recovery Address", address: recoveryAddress)
-                    .padding(.bottom, 12)
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                ProtectedVaultAddressDisplayCard(title: "Vault Address", address: vaultAddress)
-                    .padding(.bottom, 12)
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-            }
-
-            Section {
-                ProtectedVaultSecurityChecksCard(checks: checks, showsTitle: false)
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                if let derivationError {
-                    Text(derivationError).font(.footnote).foregroundStyle(.red)
-                        .listRowBackground(Color.clear)
-                }
-            } header: {
-                Text("Security Checks")
-            }
-
-            Section {
-                Button(action: onReviewVaultDetails) {
-                    Text("Continue").frame(maxWidth: .infinity)
-                }
-                .modifier(ProtectedVaultActionButtonModifier(isProtectedVault: true))
-                .controlSize(.large)
-            }
-            .listRowInsets(EdgeInsets())
-            .listRowBackground(Color.clear)
+        Group {
+            if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
+            else { ProgressView() }
         }
-        .navigationTitle("Destinations")
-        .navigationBarTitleDisplayMode(.inline)
+        .navigationTitle("Review Details")
         .task {
-            guard autoContinueToDetails, !hasAutoContinued else { return }
-            hasAutoContinued = true
-            onReviewVaultDetails()
+            do {
+                let vault = try await ProtectedVaultSetupPreparation.prepare(
+                    profile: profile, inputs: selectedUTXOs, rules: rules, draftID: nil,
+                    engine: engine, walletStore: walletStore, preferences: preferences)
+                onCreated(vault, selectedUTXOs, ProtectedVaultFundingFeeSelection())
+            } catch { errorMessage = error.localizedDescription }
         }
     }
 }
@@ -5362,26 +5367,48 @@ private struct ProtectedVaultDetailView: View {
     @EnvironmentObject private var protectedVaultStore: ProtectedVaultStore
     @EnvironmentObject private var engine: KasSignerEngine
     @EnvironmentObject private var preferences: AppPreferences
+    @EnvironmentObject private var appLockService: AppLockService
+    @EnvironmentObject private var syncService: WalletSyncService
     @EnvironmentObject private var walletStore: WalletStore
+    @StateObject private var fundingRetry = VaultFundingRetryCoordinator()
     @State private var showingDeleteConfirmation = false
     @State private var showingArchiveConfirmation = false
     @State private var showingRenamePrompt = false
     @State private var showingConsensusDetails = false
     @State private var renameText = ""
+    @State private var deletionError: String?
     @State private var isRefreshing = false
     @State private var showingRefreshDetails = false
     @State private var currentVaultOutputs: [WalletUTXO] = []
 
     var body: some View {
         let refreshState = protectedVaultStore.refreshState(for: vault.id)
+        let verifyingBroadcast = protectedVaultStore.postBroadcastVerificationTokens[vault.id] != nil
         let balance = vault.status == .spent ? Decimal.zero : (vault.lockedAmount ?? vault.amount)
         Form {
+            if let storageError = protectedVaultStore.storageError {
+                Section {
+                    Text(storageError).foregroundStyle(.red)
+                    if protectedVaultStore.canRetryStorage {
+                        Button("Retry Vault Storage") { Task { await refreshVault() } }
+                            .disabled(isRefreshing)
+                    }
+                }
+            }
             Section {
                 LabeledContent {
-                    if vault.status == .spent || vault.status == .active {
+                    if verifyingBroadcast {
+                        Text("Verifying Broadcast…").foregroundStyle(.secondary)
+                    } else if vault.status == .fundingBroadcast, let attempt = vault.fundingAttempt {
+                        Text(attempt.acknowledged ? "Awaiting Confirmation" : "Funding Unconfirmed")
+                            .foregroundStyle(.secondary)
+                    } else if refreshState.statusTitle(lastKnown: vault.status.title) == "Unavailable" {
+                        Label("Unavailable", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    } else if vault.status == .spent || vault.status == .active {
                         HStack(spacing: 6) {
                             Image(systemName: "checkmark.circle.fill")
-                            Text(vault.status == .spent ? "Spent" : "Active")
+                            Text(vault.status == .spent ? "Spent" : "Secured")
                         }
                         .fixedSize()
                         .foregroundStyle(.green)
@@ -5392,15 +5419,15 @@ private struct ProtectedVaultDetailView: View {
                 } label: {
                     Text("Status")
                 }
-                LabeledContent("Balance", value: "\(balance.formatted()) \(preferences.network.currencySymbol)")
+                LabeledContent("Balance", value: "\(KasAmountFormat.decimal(balance)) \(preferences.network.currencySymbol)")
                 LabeledContent("Approved Addresses", value: "\(vault.approvedAddresses.count)")
                 LabeledContent(
                     "Security Delay",
                     value: vault.delaySummary.isEmpty ? "None" : vault.delaySummary
                 )
                 LabeledContent(
-                    "Recovery Path",
-                    value: vault.recoveryPath?.rawValue ?? "Not configured"
+                    vault.effectiveScriptVersion >= 3 ? "Recovery" : "Recovery Path",
+                    value: vault.effectiveScriptVersion >= 3 ? "Available" : (vault.recoveryPath?.rawValue ?? "Not configured")
                 )
                 LabeledContent(
                     "Created",
@@ -5408,7 +5435,9 @@ private struct ProtectedVaultDetailView: View {
                 )
                 DisclosureGroup("On-Chain Data", isExpanded: $showingRefreshDetails) {
                     VStack(alignment: .leading, spacing: 6) {
-                        if refreshState.isRefreshing {
+                        if verifyingBroadcast {
+                            ProgressView("Verifying broadcast…")
+                        } else if refreshState.isRefreshing {
                             HStack(spacing: 6) {
                                 Image(systemName: "arrow.clockwise")
                                 Text("Refreshing on-chain data…")
@@ -5436,7 +5465,7 @@ private struct ProtectedVaultDetailView: View {
                     }
                     .font(.subheadline)
                 }
-                if refreshState.isStale {
+                if refreshState.isStale && !verifyingBroadcast {
                     VStack(alignment: .leading, spacing: 6) {
                         Label(
                             refreshState.lastSuccessfulInfo == nil
@@ -5467,7 +5496,7 @@ private struct ProtectedVaultDetailView: View {
                         title: "Vault Address",
                         address: vaultAddress,
                         accessibilityLabel: "Copy vault address",
-                        amountText: "\(balance.formatted()) \(preferences.network.currencySymbol)"
+                        amountText: "\(KasAmountFormat.decimal(balance)) \(preferences.network.currencySymbol)"
                     )
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
@@ -5495,21 +5524,33 @@ private struct ProtectedVaultDetailView: View {
                 }
             }
 
+            let receipts = (vault.spendReceipts ?? []).filter { receipt in
+                receipt.kind == .approved || receipt.kind == .recovery
+                    || (receipt.invalidatedAt != nil && receipt.kind != .timeClaim
+                        && !(vault.status == .spent && vault.pendingWithdrawals.contains(where: {
+                            $0.transactionID == receipt.transactionID || $0.completionTransactionID == receipt.transactionID
+                        })))
+            }
+            ForEach(receipts) { receipt in
+                transactionCard(title: receipt.invalidatedAt == nil ? "Withdrawal Transaction" : "Reverted Transaction",
+                    transactionID: receipt.transactionID)
+            }
             if vault.status == .spent {
-                if let transactionID = vault.approvedWithdrawalTransactionID {
-                    transactionCard(title: "Approved Withdrawal Transaction", transactionID: transactionID)
+                if receipts.isEmpty, let transactionID = vault.approvedWithdrawalTransactionID {
+                    transactionCard(title: "Withdrawal Transaction", transactionID: transactionID)
                 }
                 ForEach(vault.pendingWithdrawals) { withdrawal in
                     if !withdrawal.transactionID.isEmpty {
                         transactionCard(
-                            title: "Withdrawal Initiated (1 of 2)",
+                            title: withdrawal.startInvalidatedAt == nil ? "Withdrawal Initiated (1 of 2)" : "Reverted Withdrawal Initiation",
                             transactionID: withdrawal.transactionID
                         )
                     }
                     if let transactionID = withdrawal.completionTransactionID,
                        !transactionID.isEmpty {
                         transactionCard(
-                            title: pendingWithdrawalCompletionTitle(for: withdrawal),
+                            title: (vault.spendReceipts ?? []).contains(where: { $0.transactionID == transactionID && $0.invalidatedAt != nil })
+                                ? "Reverted Withdrawal Completion" : pendingWithdrawalCompletionTitle(for: withdrawal),
                             transactionID: transactionID
                         )
                     }
@@ -5533,8 +5574,7 @@ private struct ProtectedVaultDetailView: View {
                 }
             }
 
-            if preferences.network == .testnet10,
-               let pending = vault.pendingWithdrawals.last(where: { $0.completedAt == nil }) {
+            if let pending = vault.pendingWithdrawals.last(where: { $0.isActive }) {
                 Section("Security Delay in Progress") {
                     Text("Waiting for the configured delay to finish.")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -5550,14 +5590,15 @@ private struct ProtectedVaultDetailView: View {
             let hasCovenantOutput = ProtectedVaultStageOutput.classify(currentVaultOutputs)
                 .contains { $0.isCovenantTagged }
             if vault.status == .active ||
-                (preferences.network == .testnet10 && vault.status == .pendingWithdrawal) ||
-                (vault.status == .incompatibleFunding && hasCovenantOutput) {
+                vault.status == .pendingWithdrawal ||
+                hasCovenantOutput {
                 Section {
                     Button(action: onSpend) {
                         Text("Spend from Vault")
                             .frame(maxWidth: .infinity)
                     }
                     .modifier(ProtectedVaultActionButtonModifier(isProtectedVault: true))
+                    .disabled(!CovenantNetworkPolicy.supports(preferences.network))
                     .controlSize(.large)
                 }
                 .listRowInsets(EdgeInsets())
@@ -5569,6 +5610,7 @@ private struct ProtectedVaultDetailView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .modifier(ProtectedVaultActionButtonModifier(isProtectedVault: true))
+                    .disabled(!CovenantNetworkPolicy.supports(preferences.network))
                     .controlSize(.large)
                 }
                 .listRowInsets(EdgeInsets())
@@ -5590,6 +5632,12 @@ private struct ProtectedVaultDetailView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
+                    if protectedVaultStore.fundingAttempt(id: vault.id, type: .protected) != nil {
+                        Button("Retry Funding", systemImage: "arrow.clockwise") {
+                            Task { await retryFunding() }
+                        }
+                        .disabled(fundingRetry.isWorking || isRefreshing)
+                    }
                     Button("Rename Vault", systemImage: "pin") {
                         renameText = vault.displayName
                         showingRenamePrompt = true
@@ -5623,6 +5671,12 @@ private struct ProtectedVaultDetailView: View {
                 }
                 .accessibilityLabel("Vault Options")
             }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Refresh", systemImage: "arrow.clockwise") {
+                    Task { await refreshVault() }
+                }
+                .disabled(isRefreshing)
+            }
         }
         .confirmationDialog(
             deleteConfirmationTitle,
@@ -5630,7 +5684,10 @@ private struct ProtectedVaultDetailView: View {
             titleVisibility: .visible
         ) {
             Button(deleteConfirmationAction, role: .destructive) {
-                protectedVaultStore.remove(id: vault.id)
+                guard protectedVaultStore.cancelProtectedDraft(id: vault.id) else {
+                    deletionError = protectedVaultStore.storageError ?? "This vault has funding activity and cannot be deleted as a draft."
+                    return
+                }
                 dismiss()
             }
         } message: {
@@ -5649,6 +5706,12 @@ private struct ProtectedVaultDetailView: View {
         } message: {
             Text("Archiving hides this vault from Active Vaults. Its saved details remain available in Archived, and no on-chain funds are moved or recovered.")
         }
+        .alert("Draft Could Not Be Deleted", isPresented: Binding(get: { deletionError != nil }, set: { if !$0 { deletionError = nil } })) {
+            Button("OK", role: .cancel) { deletionError = nil }
+        } message: { Text(deletionError ?? "") }
+        .modifier(VaultFundingRetryAlert(coordinator: fundingRetry, retry: {
+            Task { await retryFunding() }
+        }))
         .alert("Rename Vault", isPresented: $showingRenamePrompt) {
             TextField("Vault name", text: $renameText)
                 .textInputAutocapitalization(.words)
@@ -5662,22 +5725,42 @@ private struct ProtectedVaultDetailView: View {
         }
     }
 
+    @MainActor private func retryFunding() async {
+        await retrySavedVaultFunding(id: vault.id, profileID: vault.profileID, type: .protected,
+            coordinator: fundingRetry, store: protectedVaultStore, engine: engine, preferences: preferences,
+            walletStore: walletStore, appLock: appLockService, syncService: syncService,
+            refresh: { await refreshVault() })
+    }
+
     @MainActor
     private func refreshVault() async {
         guard !isRefreshing else { return }
         isRefreshing = true
         defer { isRefreshing = false }
-        if let outputs = try? await protectedVaultStore.refreshOnChain(
-                id: vault.id,
-                engine: engine,
-                preferences: preferences
-        ) {
-            currentVaultOutputs = outputs
+        let context = VaultRefreshCoordinator.Context(network: preferences.network.rawValue, node: preferences.nodeConfiguration)
+        currentVaultOutputs = []
+        do {
+            currentVaultOutputs = try await protectedVaultStore.refreshOnChain(id: vault.id, engine: engine, preferences: preferences)
+        } catch {
+            // Historical failures remain visible through the store. Positive
+            // source evidence can independently keep a withdrawal available.
+            guard let address = vault.vaultAddress, let redeem = vault.redeemScriptHex else { return }
+            do {
+                let script = try await engine.vaultLiveOutputScript(redeem: redeem, address: address, network: preferences.network)
+                let live = try await engine.syncAddress(address, nodeConfiguration: preferences.nodeConfiguration)
+                let verified = try VaultLiveOutputVerifier.verified(live.utxos, script: script)
+                guard context == .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration) else { return }
+                currentVaultOutputs = verified
+            } catch {
+                // Keep the existing explicit unavailable state; never retain
+                // outputs from a previous node or network after a failed check.
+                currentVaultOutputs = []
+            }
         }
     }
 
     private func formatTKAS(_ sompi: UInt64) -> String {
-        "\((Decimal(sompi) / 100_000_000).formatted()) TKAS"
+        KasAmountFormat.transaction(sompi) + " " + (preferences.network.currencySymbol)
     }
 
     private func shortOutpoint(_ outpoint: String) -> String {
@@ -5816,7 +5899,7 @@ private struct ProtectedVaultConsensusDetailsView: View {
 
             LabeledContent(
                 "Value",
-                value: "\(output.amountKas.formatted()) \(preferences.network.currencySymbol)"
+                value: "\(KasAmountFormat.transaction(output.amount)) \(preferences.network.currencySymbol)"
             )
             LabeledContent("DAA score", value: output.blockDAAScore.formatted())
 
@@ -5864,7 +5947,12 @@ private struct ProtectedVaultConsensusDetailsView: View {
 
 private struct TestnetProtectedVaultSpendView: View {
     private struct PreparedSpend {
-        let signedPSKB: String
+        let selection: ProtectedVaultWithdrawalReviewSelection
+        let generation: UUID
+        let unsignedPSKB: String
+        let signingProfileID: UUID
+        let signingChain: UInt32
+        let signingIndex: UInt32
         let path: SpendPath
         let destination: String
         let outputAddress: String
@@ -5872,6 +5960,8 @@ private struct TestnetProtectedVaultSpendView: View {
         let feeSompi: UInt64
         let sourceAddress: String
         let sourceOutpoint: String
+        let sourceUTXO: WalletUTXO
+        let network: KaspaNetwork
         let pendingDescriptor: ProtectedVaultPendingDescriptor?
         let pendingID: UUID?
     }
@@ -5904,23 +5994,47 @@ private struct TestnetProtectedVaultSpendView: View {
     @EnvironmentObject private var walletStore: WalletStore
     @State private var path: SpendPath = .approved
     @State private var approvedAddress = ""
-    @State private var otherAddress = ""
+    @State private var otherAddress = ProtectedVaultAddressDraft()
     @State private var isWorking = false
     @State private var errorMessage: String?
     @State private var transactionID: String?
     @State private var feeSompi: UInt64 = 500_000
+    @State private var showingDAAThresholdInfo = false
+    @State private var showingLowerFeeConfirmation = false
+    @State private var lowerFeeProposal: PreparedVaultTransaction?
     @State private var stageOutputs: [ProtectedVaultStageOutput] = []
     @State private var selectedStageOutpoint = ""
+    @State private var selectedPendingID: UUID?
+    @State private var pendingCurrentDAA: UInt64?
+    @State private var pendingDAAObservedAt: Date?
     @State private var preparedSpend: PreparedSpend?
-    @State private var isRestoringPreparedReview = false
+    @State private var hardwareSession: VaultHardwareSigningSession?
+    @State private var showingM5Signing = false
+    @State private var hardwareSignedSpend: (original: String, signed: String)?
+    @StateObject private var reviewCoordinator = ProtectedVaultWithdrawalReviewCoordinator()
+    @State private var isInitializingReview = true
+    @State private var initialLoadTask: Task<Void, Never>?
+    @State private var isReviewVisible = false
+    @State private var isPreparingHardware = false
+    @State private var isBroadcastingPrepared = false
+    @State private var hardwareSessionGeneration: UUID?
+    @State private var lowerFeeSelection: ProtectedVaultWithdrawalReviewSelection?
     @State private var didInitializePendingSpendPath = false
 
     private var vault: ProtectedVault? {
         protectedVaultStore.vaults.first { $0.id == vaultID }
     }
 
+    private var activePending: [ProtectedVault.PendingWithdrawal] {
+        vault?.pendingWithdrawals.filter { $0.isActive && $0.pendingOutpoint != nil } ?? []
+    }
+    private var selectedPending: ProtectedVault.PendingWithdrawal? {
+        if let selectedPendingID { return activePending.first { $0.id == selectedPendingID } }
+        return activePending.count == 1 ? activePending[0] : nil
+    }
+
     private var spendableStageOutputs: [ProtectedVaultStageOutput] {
-        stageOutputs.filter { $0.canCoverFee(feeSompi) }
+        stageOutputs.filter { $0.canCoverFee(1) }
     }
 
     private var unsupportedStageOutputs: [ProtectedVaultStageOutput] {
@@ -5934,19 +6048,22 @@ private struct TestnetProtectedVaultSpendView: View {
 
     private var availablePaths: [SpendPath] {
         guard let vault else { return [] }
-        if vault.status == .pendingWithdrawal {
-            return recoveryWalletAvailable ? [.mature, .cancel] : [.mature]
+        var paths: [SpendPath] = []
+        if vault.status != .pendingWithdrawal || !vault.fundingOutpoints.isEmpty {
+            paths = [.approved, .beginDelay]
+            if vault.recoveryPath == .emergencyAnytime && recoveryWalletAvailable { paths.append(.emergency) }
         }
-        if vault.recoveryPath == .emergencyAnytime && recoveryWalletAvailable {
-            return [.approved, .beginDelay, .emergency]
+        if !activePending.isEmpty {
+            paths.append(.mature)
+            if recoveryWalletAvailable { paths.append(.cancel) }
         }
-        return [.approved, .beginDelay]
+        return paths
     }
 
     private var recoveryWalletAvailable: Bool {
         guard let recovery = vault?.recoveryAddress else { return false }
         return walletStore.profiles.contains { profile in
-            profile.network == KaspaNetwork.testnet10.rawValue
+            profile.network == preferences.network.rawValue
                 && (profile.receiveAddresses + profile.changeAddresses).contains {
                     $0.caseInsensitiveCompare(recovery) == .orderedSame
                 }
@@ -5956,201 +6073,122 @@ private struct TestnetProtectedVaultSpendView: View {
     var body: some View {
         Form {
             if let vault {
-                if vault.status == .spent {
+                if vault.status == .spent && spendableStageOutputs.isEmpty {
                     Section("Withdrawal Complete") {
                         Text("The vault output has been spent.")
                             .foregroundStyle(.secondary)
                     }
-                } else if isRestoringPreparedReview {
-                    Section("Summary") {
-                        ProgressView("Rechecking the 2/2 transaction…")
-                    }
-                } else if let preparedSpend {
-                    Section("Summary") {
-                        if preparedSpend.path == .mature {
-                            VStack(spacing: 0) {
-                                LabeledContent("Transaction", value: transactionSummaryTitle(for: preparedSpend.path))
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 12)
-                                Divider().padding(.leading, 16)
-                                LabeledContent("Amount to Send", value: formatTKAS(preparedSpend.amountSompi))
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 12)
-                                Divider().padding(.leading, 16)
-                                LabeledContent("Network Fee", value: formatTKAS(preparedSpend.feeSompi))
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 12)
-                                Divider().padding(.leading, 16)
-                                ProtectedVaultAddressDisplayCard(
-                                    title: "Committed Destination",
-                                    address: preparedSpend.destination,
-                                    embedded: true
-                                )
-                                .padding(16)
-                            }
-                            .background(
-                                Color(.secondarySystemGroupedBackground),
-                                in: RoundedRectangle(cornerRadius: 15, style: .continuous)
-                            )
-                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                            .listRowBackground(Color.clear)
-                        } else {
-                            VStack(spacing: 0) {
-                                if preparedSpend.path != .approved {
-                                    LabeledContent("Transaction", value: transactionSummaryTitle(for: preparedSpend.path))
-                                        .padding(.horizontal, 16)
-                                        .padding(.vertical, 12)
-                                    Divider().padding(.leading, 16)
-                                }
-                                LabeledContent("Spending Path", value: preparedSpend.path.rawValue)
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 12)
-                                Divider().padding(.leading, 16)
-                                LabeledContent("Amount to Send", value: formatTKAS(preparedSpend.amountSompi))
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 12)
-                                Divider().padding(.leading, 16)
-                                LabeledContent("Network Fee", value: formatTKAS(preparedSpend.feeSompi))
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 12)
-                                Divider().padding(.leading, 16)
-                                ProtectedVaultAddressDisplayCard(
-                                    title: preparedSpend.path == .approved ? "Approved Destination" : "Destination",
-                                    address: preparedSpend.destination,
-                                    embedded: true
-                                )
-                                .padding(16)
-                            }
-                            .background(
-                                Color(.secondarySystemGroupedBackground),
-                                in: RoundedRectangle(cornerRadius: 15, style: .continuous)
-                            )
-                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                            .listRowBackground(Color.clear)
-                        }
-                    }
-                    Section {
-                        Button {
-                            Task { await broadcastPreparedSpend() }
-                        } label: {
-                            if isWorking { ProgressView().frame(maxWidth: .infinity) }
-                            else {
-                                Text(broadcastButtonTitle(for: preparedSpend.path))
-                                    .frame(maxWidth: .infinity)
-                            }
-                        }
-                        .modifier(ProtectedVaultActionButtonModifier(isProtectedVault: true))
-                        .disabled(isWorking)
-                    }
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
                 } else {
-                    if vault.status == .pendingWithdrawal,
-                       let pending = vault.pendingWithdrawals.first(where: { $0.completedAt == nil }) {
-                        Section("Withdrawal Progress") {
-                            VStack(spacing: 0) {
-                                LabeledContent("Transaction", value: "1 of 2 · Security delay started")
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 12)
-                                Divider().padding(.leading, 16)
-                                TimelineView(.periodic(from: .now, by: 1)) { context in
-                                    LabeledContent("Security Delay") {
-                                        Text(remainingDelayText(
-                                            for: pending,
-                                            delayDAA: delayDAA(for: vault),
-                                            at: context.date
-                                        ))
-                                            .foregroundStyle(.red)
-                                            .monospacedDigit()
-                                    }
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 12)
-                                }
-                                Divider().padding(.leading, 16)
-                                Group {
-                                    if let pendingBlockDAAScore = pending.pendingBlockDAAScore {
-                                        LabeledContent(
-                                            "Spendable at DAA score",
-                                            value: (pendingBlockDAAScore + delayDAA(for: vault)).formatted()
-                                        )
-                                    } else {
-                                        LabeledContent("Spendable at DAA score", value: "Waiting for confirmation")
-                                    }
-                                }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 12)
-                                Divider().padding(.leading, 16)
-                                ProtectedVaultInfoCard(
-                                    message: "The countdown is an estimate. The DAA threshold is enforced by consensus before the withdrawal can be completed.",
-                                    symbol: "checkmark.shield.fill"
-                                )
-                                .padding(16)
-                            }
-                            .background(
-                                Color(.secondarySystemGroupedBackground),
-                                in: RoundedRectangle(cornerRadius: 15, style: .continuous)
-                            )
-                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                            .listRowBackground(Color.clear)
-                        }
-                    }
-                    Section("Spend Path") {
-                        Picker("Action", selection: $path) {
-                            ForEach(availablePaths) { option in
-                                Text(option.rawValue).tag(option)
-                            }
-                        }
-                        .pickerStyle(.navigationLink)
-                        LabeledContent("Estimated Amount", value: estimatedAmountText(for: vault))
-                        LabeledContent("Network Fee", value: formatTKAS(feeSompi))
-                        if spendableStageOutputs.count > 1 {
-                            Picker("Covenant Output", selection: $selectedStageOutpoint) {
-                                Text("Select an output").tag("")
-                                ForEach(spendableStageOutputs) { output in
-                                    Text("\(formatTKAS(output.utxo.amount)) · \(shortOutpoint(output.utxo.id))")
-                                        .tag(output.id)
+                    Section("Summary") {
+                        if hardwareSignedSpend == nil {
+                            Picker("Action", selection: $path) {
+                                ForEach(availablePaths) { option in
+                                    Text(spendPathTitle(option)).tag(option)
                                 }
                             }
                             .pickerStyle(.navigationLink)
-                        } else if spendableStageOutputs.count == 1,
-                                  let output = spendableStageOutputs.first {
-                            LabeledContent("Covenant Output", value: "\(formatTKAS(output.utxo.amount)) · \(shortOutpoint(output.utxo.id))")
+                            if (path == .mature || path == .cancel) && activePending.count > 1 {
+                                Picker("Withdrawal", selection: $selectedPendingID) {
+                                    Text("Select a withdrawal").tag(UUID?.none)
+                                    ForEach(activePending) { pending in
+                                        Text(shortOutpoint(pending.pendingOutpoint ?? pending.id.uuidString))
+                                            .tag(Optional(pending.id))
+                                    }
+                                }
+                                .pickerStyle(.navigationLink)
+                            }
+                            if spendableStageOutputs.count > 1 {
+                                Picker("Covenant Output", selection: $selectedStageOutpoint) {
+                                    Text("Select an output").tag("")
+                                    ForEach(spendableStageOutputs) { output in
+                                        Text("\(formatTKAS(output.utxo.amount)) · \(shortOutpoint(output.utxo.id))")
+                                            .tag(output.id)
+                                    }
+                                }
+                                .pickerStyle(.navigationLink)
+                            } else if spendableStageOutputs.count == 1,
+                                      let output = spendableStageOutputs.first {
+                                LabeledContent("Covenant Output", value: "\(formatTKAS(output.utxo.amount)) · \(shortOutpoint(output.utxo.id))")
+                            } else {
+                                Text("No spendable covenant-tagged output is currently available at this stage.")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else if let preparedSpend, preparedSpend.path != .mature {
+                            LabeledContent("Spending Path", value: spendPathTitle(preparedSpend.path))
+                        }
+                        if path != .approved {
+                            LabeledContent("Transaction", value: transactionSummaryTitle(for: path))
+                        }
+                        LabeledContent(preparedSpend == nil ? "Estimated Amount" : "Amount to Send", value: preparedSpend.map { formatTKAS($0.amountSompi) }
+                            ?? estimatedAmountText(for: vault))
+                        LabeledContent(preparedSpend == nil ? "Estimated Fee" : "Network Fee", value: formatTKAS(preparedSpend?.feeSompi ?? feeSompi))
+                        if path == .mature || path == .cancel, let pending = selectedPending {
+                            LabeledContent("Transaction Progress", value: "1 of 2 · Security delay started")
+                            TimelineView(.periodic(from: .now, by: 1)) { context in
+                                LabeledContent("Security Delay") {
+                                    Text(remainingDelayText(for: pending, delayDAA: delayDAA(for: vault), at: context.date))
+                                        .foregroundStyle(.red)
+                                        .monospacedDigit()
+                                }
+                            }
+                            LabeledContent {
+                                if let block = pending.pendingBlockDAAScore,
+                                   let threshold = CovenantDAAMaturity.pendingThreshold(blockDAA: block, delayDAA: delayDAA(for: vault)) {
+                                    Text(threshold.formatted())
+                                } else {
+                                    Text(pending.pendingBlockDAAScore == nil
+                                        ? "Waiting for confirmation" : "Unavailable · refresh vault")
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text("Spendable at DAA score")
+                                    Button { showingDAAThresholdInfo = true } label: {
+                                        Image(systemName: "info.circle")
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("About the spendable DAA score")
+                                }
+                            }
                         } else {
-                            Text("No spendable covenant-tagged output is currently available at this stage.")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
+                            LabeledContent("Security Delay", value: path == .beginDelay ? vault.delaySummary : "None")
                         }
-                        if path == .approved {
-                            LabeledContent("Security Delay", value: "None")
-                        }
-                        if path == .approved {
-                            Picker(
-                                vault.approvedAddresses.count == 1 ? "Approved Destination" : "Approved Destinations",
-                                selection: $approvedAddress
-                            ) {
-                                Text("Select an approved destination").tag("")
-                                ForEach(vault.approvedAddresses, id: \.self) { address in
-                                    Text(address).tag(address)
+                        if hardwareSignedSpend == nil {
+                            if path == .approved {
+                                Picker(
+                                    vault.approvedAddresses.count == 1 ? "Approved Destination" : "Approved Destinations",
+                                    selection: Binding(
+                                        get: { vault.approvedAddresses.contains(approvedAddress)
+                                            ? approvedAddress : (vault.approvedAddresses.first ?? "") },
+                                        set: { approvedAddress = $0 }
+                                    )
+                                ) {
+                                    ForEach(vault.approvedAddresses, id: \.self) { address in
+                                        Text(address).tag(address)
+                                    }
+                                }
+                                .pickerStyle(.navigationLink)
+                            } else if path == .beginDelay {
+                                NavigationLink {
+                                    EnterProtectedVaultSingleAddressView(address: $otherAddress, title: "Destination",
+                                        ruleMessage: "This withdrawal starts a security delay. The destination becomes fixed when the delayed withdrawal is broadcast.")
+                                } label: {
+                                    Text("Enter Destination")
+                                        .foregroundStyle(needsWithdrawalDestination ? Color.red : Color.primary)
                                 }
                             }
-                            .pickerStyle(.navigationLink)
-                        } else if path == .beginDelay {
-                            TextField("kaspatest:…", text: $otherAddress, axis: .vertical)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(.system(.subheadline, design: .monospaced))
-                                .keyboardType(.asciiCapable)
-                                .lineLimit(2...4)
-                        } else if path == .emergency, let recovery = vault.recoveryAddress {
-                            ProtectedVaultAddressDisplayCard(title: "Recovery Destination", address: recovery)
-                        } else if let pending = vault.pendingWithdrawals.first(where: { $0.completedAt == nil }) {
-                            ProtectedVaultAddressDisplayCard(
-                                title: path == .cancel ? "Recovery Destination" : "Committed Destination",
-                                address: path == .cancel ? (vault.recoveryAddress ?? "") : pending.destinationAddress
-                            )
                         }
                     }
-                    if !unsupportedStageOutputs.isEmpty {
+                    .disabled(isPreparingHardware || isBroadcastingPrepared)
+                    if let destination = reviewDestinationAddress, !destination.isEmpty {
+                        Section {
+                            ProtectedVaultAddressDisplayCard(title: reviewDestinationTitle, address: destination)
+                                .listRowInsets(EdgeInsets())
+                                .listRowBackground(Color.clear)
+                        }
+                    }
+                    if hardwareSignedSpend == nil && !unsupportedStageOutputs.isEmpty {
                         Section("Unsupported Deposits") {
                             Text("These deposits are not covenant-tagged and cannot be spent through this vault flow. They are excluded from the output choices above.")
                                 .font(.footnote)
@@ -6163,56 +6201,63 @@ private struct TestnetProtectedVaultSpendView: View {
                             }
                         }
                     }
-                    Section {
-                        if path == .mature,
-                           vault.status == .pendingWithdrawal,
-                           let pending = vault.pendingWithdrawals.first(where: { $0.completedAt == nil }) {
-                            TimelineView(.periodic(from: .now, by: 1)) { context in
-                                Button {
-                                    Task { await prepareSpend() }
-                                } label: {
-                                    if isWorking {
-                                        ProgressView().frame(maxWidth: .infinity)
-                                    } else {
-                                        let remaining = remainingDelaySeconds(
-                                            for: pending,
-                                            delayDAA: delayDAA(for: vault),
-                                            at: context.date
-                                        )
-                                        Text(pending.pendingBlockDAAScore == nil
-                                             ? "Waiting for Confirmation"
-                                             : (remaining > 0 ? "Waiting for Security Delay" : "Continue to 2/2 Transaction"))
-                                            .frame(maxWidth: .infinity)
+                    // The completion path is progress-only until it can enter preparation.
+                    // Recovery remains a signable transaction during the countdown.
+                    if path != .mature || canPrepareReview {
+                        Section {
+                            Group {
+                                if needsWithdrawalDestination {
+                                    VStack(alignment: .leading, spacing: 12) {
+                                        Text("Security Checks")
+                                            .font(.title3.weight(.semibold))
+                                        Label("Enter a destination to run security checks.", systemImage: "exclamationmark.circle")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.red)
                                     }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(16)
+                                    .background(Color(.secondarySystemGroupedBackground),
+                                        in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                                } else {
+                                    ProtectedVaultSecurityChecksCard(checks: withdrawalReviewChecks)
                                 }
-                                .modifier(ProtectedVaultActionButtonModifier(isProtectedVault: true))
-                                .disabled(
-                                    isWorking
-                                        || pending.pendingBlockDAAScore == nil
-                                        || selectedStageOutput == nil
-                                        || (spendableStageOutputs.count > 1 && selectedStageOutpoint.isEmpty)
-                                        || remainingDelaySeconds(
-                                            for: pending,
-                                            delayDAA: delayDAA(for: vault),
-                                            at: context.date
-                                        ) > 0
-                                )
                             }
-                        } else {
-                            Button {
-                                Task { await prepareSpend() }
-                            } label: {
-                                if isWorking { ProgressView().frame(maxWidth: .infinity) }
-                                else {
-                                    Text(prepareButtonTitle(for: path))
-                                        .frame(maxWidth: .infinity)
-                                }
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
+                        }
+                    }
+                    Section {
+                        if hardwareSignedSpend != nil {
+                            Button { Task { await broadcastPreparedSpend() } } label: {
+                                BroadcastTransactionLabel(isBusy: isWorking)
                             }
                             .modifier(ProtectedVaultActionButtonModifier(isProtectedVault: true))
-                            .disabled(isWorking
-                                || transactionID != nil
-                                || selectedStageOutput == nil
-                                || (spendableStageOutputs.count > 1 && selectedStageOutpoint.isEmpty))
+                            .disabled(isWorking)
+                        } else {
+                            if path == .mature, let pending = selectedPending, let vault = self.vault {
+                                TimelineView(.periodic(from: .now, by: 1)) { clock in
+                                    let ready = pending.pendingBlockDAAScore != nil && pendingCurrentDAA != nil
+                                        && remainingDelaySeconds(for: pending, delayDAA: delayDAA(for: vault), at: clock.date) <= 0
+                                    signTransactionButton
+                                        .disabled(!ready)
+                                        .task(id: ready) {
+                                            if ready { requestReviewPreparation() }
+                                        }
+                                }
+                            } else { signTransactionButton }
+                            if let preparedSpend, CovenantNetworkPolicy.permitsLocalSigning(preferences.network),
+                               TestnetSeedStore.isStored(for: preparedSpend.signingProfileID) {
+                                Button { Task { await broadcastPreparedSpend() } } label: {
+                                    BroadcastTransactionLabel(isBusy: isWorking)
+                                }
+                                .buttonStyle(.bordered).tint(.secondary)
+                                .disabled(isWorking || reviewCoordinator.isPreparing)
+                            }
+                            if canRetryReview {
+                                Button("Retry") { retryReview() }
+                                    .buttonStyle(.bordered).tint(.secondary)
+                                    .disabled(isWorking || reviewCoordinator.isPreparing)
+                            }
                         }
                     }
                     .listRowInsets(EdgeInsets())
@@ -6223,41 +6268,180 @@ private struct TestnetProtectedVaultSpendView: View {
                 }
             }
         }
-        .navigationTitle(preparedSpend == nil ? "Details" : "Review Withdrawal")
+        .listSectionSpacing(12)
+        .navigationTitle("Review Withdrawal")
         .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(isPresented: $showingM5Signing) {
+            if let session = hardwareSession, let generation = hardwareSessionGeneration {
+                VerifiedSigningPreparationView(review: session.review, protectedVaultMode: true,
+                    protectedVaultApprovedSpend: true, vaultSigningNetwork: session.network,
+                    onVaultBroadcastWithAuthentication: { signed in
+                        guard transactionID == nil, let preparedSpend else { throw KasSignerEngine.EngineError.javascript("The withdrawal changed. Review it again.") }
+                        try requireCurrentReview(preparedSpend.selection, generation: generation)
+                        await broadcastPreparedSpend(signedPSKB: signed)
+                        guard let transactionID else {
+                            throw KasSignerEngine.EngineError.javascript(errorMessage ?? "The withdrawal could not be broadcast. Review it again.")
+                        }
+                        return transactionID
+                    },
+                    onVaultReviewChecks: { signed in try await verifySignedSpendReview(signed, generation: generation) },
+                    vaultDestinationTitle: path == .beginDelay ? "Security-delay Vault" : reviewDestinationTitle,
+                    vaultCommittedDestination: path == .beginDelay ? preparedSpend?.destination : nil,
+                    onBroadcastComplete: { transactionID in
+                        // A submitted delayed withdrawal whose local record failed must
+                        // show its receipt and warning, never an unverified delay-progress screen.
+                        if let errorMessage { onBroadcast(transactionID, errorMessage, false) }
+                    },
+                    onComplete: { showingM5Signing = false })
+            }
+        }
+        .alert("Spendable at DAA score", isPresented: $showingDAAThresholdInfo) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text("The countdown is an estimate. The DAA threshold is enforced by consensus before the withdrawal can be completed.")
+        }
+        .alert("Lower Network Fee", isPresented: $showingLowerFeeConfirmation) {
+            Button("Cancel", role: .cancel) {
+                lowerFeeProposal = nil; lowerFeeSelection = nil
+                errorMessage = "The lower network fee needs your confirmation before signing. Retry to review it."
+            }
+            Button("Use Lower Fee") {
+                let approved = lowerFeeProposal?.pskb
+                let selection = lowerFeeSelection
+                lowerFeeProposal = nil; lowerFeeSelection = nil
+                guard selection == reviewSelection else { return }
+                requestReviewPreparation(force: true, approvedLowerFeePSKB: approved)
+            }
+        } message: {
+            Text("The normal fee target is unavailable. Use \(formatTKAS(lowerFeeProposal?.feeSompi ?? 0)) instead? Confirmation may be delayed, including past the security delay.")
+        }
         .task {
-            var shouldRestorePreparedReview = false
-            if let vault {
-                approvedAddress = vault.approvedAddresses.first ?? ""
-                if vault.status == .pendingWithdrawal {
-                    if !didInitializePendingSpendPath {
-                        path = .mature
-                        didInitializePendingSpendPath = true
-                    }
-                    shouldRestorePreparedReview = vault.pendingWithdrawals
-                        .first(where: { $0.completedAt == nil })?
-                        .completionReviewRequested == true
-                    isRestoringPreparedReview = shouldRestorePreparedReview
-                    await refreshPendingDAAScore(for: vault)
-                }
+            isReviewVisible = true
+            await loadReviewIfNeeded()
+        }
+        .onDisappear {
+            isReviewVisible = false
+            if !showingM5Signing { invalidateReview() }
+        }
+        .onChange(of: reviewSelection) { _, selection in
+            // Submission consumes the reviewed input. Keep the final review in place
+            // under the existing success presentation rather than popping its navigation.
+            guard transactionID == nil else { return }
+            if !reviewCoordinator.matchesSelection(selection) {
+                if transactionID == nil { errorMessage = nil }
+                invalidateReview()
+            } else if let preparedSpend, preparedSpend.selection != selection {
+                discardPreparedReview()
+            }
+            requestReviewPreparation()
+        }
+        .onChange(of: selectedPendingID) { _, _ in
+            guard !isInitializingReview else { return }
+            stageOutputs = []; selectedStageOutpoint = ""; preparedSpend = nil; hardwareSignedSpend = nil
+            guard let vault else { return }
+            Task {
+                await refreshPendingDAAScore(for: vault)
                 await refreshStageOutputs(for: vault, path: path)
-            }
-            if let estimate = try? await engine.getFeeEstimate(nodeConfiguration: preferences.nodeConfiguration) {
-                feeSompi = min(10_000_000, max(500_000, estimate.suggestedFee))
-            }
-            if shouldRestorePreparedReview {
-                await prepareSpend()
-                isRestoringPreparedReview = false
             }
         }
         .onChange(of: path) { _, newPath in
+            guard !isInitializingReview else { return }
+            stageOutputs = []; selectedStageOutpoint = ""
             guard let vault else { return }
-            Task { await refreshStageOutputs(for: vault, path: newPath) }
+            Task {
+                if newPath == .mature || newPath == .cancel { await refreshPendingDAAScore(for: vault) }
+                await refreshStageOutputs(for: vault, path: newPath)
+            }
+        }
+    }
+
+    private var needsWithdrawalDestination: Bool {
+        path == .beginDelay && otherAddress.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var withdrawalReviewChecks: [ProtectedVaultSecurityCheck] {
+        let passed: Bool? = preparedSpend.map {
+            $0.selection == reviewSelection && reviewCoordinator.isCurrent($0.generation)
+        } ?? (errorMessage == nil ? nil : false)
+        return withdrawalChecks(signed: false, passed: passed)
+    }
+
+    private func withdrawalChecks(signed: Bool, passed: Bool?) -> [ProtectedVaultSecurityCheck] {
+        [
+            .init(title: "Vault input is verified and unspent", passed: passed),
+            .init(title: "Destination matches the selected withdrawal path", passed: passed),
+            .init(title: "Amount and fee match the decoded transaction", passed: passed),
+            .init(title: "Covenant matches saved vault rules", passed: passed),
+            .init(title: signed ? "Withdrawal signature verified" : "Covenant and fee policy verified", passed: passed),
+            .init(title: path == .mature ? "Security delay has matured"
+                : (path == .beginDelay ? "Pending destination and security-delay exits verified" : "Withdrawal path is permitted by the covenant"), passed: passed)
+        ]
+    }
+
+    @MainActor private func verifyWithdrawalRules(_ vault: ProtectedVault) async throws {
+        guard let owner = walletStore.profiles.first(where: { $0.id == vault.profileID }),
+              let index = vault.ownerDerivationIndex, let recovery = vault.recoveryAddress,
+              let recoveryPath = vault.recoveryPath else { throw KasSignerEngine.EngineError.javascript("The withdrawal changed. Review it again.") }
+        let derived = try await engine.deriveProtectedVault(profile: owner, receiveIndex: index,
+            approvedAddresses: vault.approvedAddresses, recoveryAddress: recovery,
+            emergencyAnytime: recoveryPath == .emergencyAnytime,
+            delayDAA: try engine.protectedVaultDelayDAA(vault), scriptVersion: vault.effectiveScriptVersion)
+        guard derived.ownerPublicKey.caseInsensitiveCompare(vault.ownerPublicKey ?? "") == .orderedSame,
+              derived.redeemScriptHex.caseInsensitiveCompare(vault.redeemScriptHex ?? "") == .orderedSame,
+              derived.vaultAddress.caseInsensitiveCompare(vault.vaultAddress ?? "") == .orderedSame else {
+            throw KasSignerEngine.EngineError.javascript("The saved vault rules changed. Review the withdrawal again.")
+        }
+    }
+
+    @MainActor private func verifySignedSpendReview(_ signed: String, generation: UUID) async throws -> [ProtectedVaultSecurityCheck] {
+        guard let vault, let prepared = preparedSpend, prepared.generation == generation else {
+            throw KasSignerEngine.EngineError.javascript("The withdrawal changed. Review it again.")
+        }
+        try requireCurrentReview(prepared.selection, generation: generation)
+        let node = preferences.nodeConfiguration
+        let unsigned = try await engine.summarizePSKB(prepared.unsignedPSKB, network: prepared.network)
+        let summary = try await engine.summarizePSKB(signed, network: prepared.network)
+        try SignedProtectedVaultFundingVerifier.verify(unsigned: unsigned, signed: summary)
+        try await engine.verifyProtectedVaultApprovedSignature(signed)
+        _ = try await engine.vaultTransactionPolicy(signed)
+        try await verifyWithdrawalRules(vault)
+        let pending = prepared.pendingID.flatMap { id in activePending.first { $0.id == id } }
+        let outputs = try await liveStageOutputs(vault: vault, path: prepared.path, pending: pending, node: node)
+        guard let live = outputs.first(where: { VaultLiveOutputVerifier.unchanged($0.utxo, reviewed: prepared.sourceUTXO) })?.utxo else {
+            throw KasSignerEngine.EngineError.javascript("The vault output changed. Review the withdrawal again.")
+        }
+        let currentDAA = prepared.path == .mature ? try await engine.getTestnet10DAAScore(nodeConfiguration: node) : nil
+        try ProtectedVaultWithdrawalVerifier.verify(summary: summary, source: live,
+            destination: prepared.outputAddress, feeSompi: prepared.feeSompi,
+            currentDAA: currentDAA, delayDAA: prepared.path == .mature ? delayDAA(for: vault) : nil)
+        if prepared.path == .beginDelay {
+            try await engine.validateProtectedVaultPendingExits(signed, vault: vault, destination: prepared.destination, network: prepared.network)
+        }
+        try requireCurrentReview(prepared.selection, generation: generation)
+        return withdrawalChecks(signed: true, passed: true)
+    }
+
+    private var reviewDestinationTitle: String {
+        switch path {
+        case .approved: "Approved Destination"
+        case .emergency, .cancel: "Recovery Destination"
+        case .mature: "Committed Destination"
+        case .beginDelay: "Destination"
+        }
+    }
+
+    private var reviewDestinationAddress: String? {
+        if let preparedSpend { return preparedSpend.destination }
+        switch path {
+        case .approved: return approvedAddress
+        case .emergency, .cancel: return vault?.recoveryAddress
+        case .mature: return selectedPending?.destinationAddress
+        case .beginDelay: return otherAddress.address.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
 
     private func formatTKAS(_ sompi: UInt64) -> String {
-        "\((Decimal(sompi) / 100_000_000).formatted()) TKAS"
+        KasAmountFormat.transaction(sompi) + " " + (preferences.network.currencySymbol)
     }
 
     private func shortOutpoint(_ outpoint: String) -> String {
@@ -6265,20 +6449,145 @@ private struct TestnetProtectedVaultSpendView: View {
         return "\(outpoint.prefix(10))…\(outpoint.suffix(8))"
     }
 
-    private func prepareButtonTitle(for path: SpendPath) -> String {
+    private func spendPathTitle(_ path: SpendPath) -> String {
+        if (vault?.effectiveScriptVersion ?? 2) >= 3 && (path == .emergency || path == .cancel) {
+            return "Recover Funds"
+        }
+        return path.rawValue
+    }
+
+    private var reviewSelection: ProtectedVaultWithdrawalReviewSelection? {
+        guard !isInitializingReview, transactionID == nil, let vault, let source = selectedStageOutput?.utxo,
+              availablePaths.contains(path) else { return nil }
+        let pending = (path == .mature || path == .cancel) ? selectedPending : nil
+        let destination: String
         switch path {
-        case .beginDelay: "Prepare Delay Transaction"
-        case .mature: "Prepare Completion Transaction"
-        default: "Prepare Withdrawal"
+        case .approved: destination = approvedAddress
+        case .beginDelay: destination = otherAddress.address
+        case .emergency, .cancel: destination = vault.recoveryAddress ?? ""
+        case .mature: destination = pending?.destinationAddress ?? ""
+        }
+        let ownerIndex = vault.ownerDerivationIndex.map { String($0) } ?? "none"
+        var rules: [String] = [vault.profileID.uuidString, vault.redeemScriptHex ?? "", vault.vaultAddress ?? ""]
+        rules.append(contentsOf: [vault.recoveryAddress ?? "", vault.ownerPublicKey ?? "", ownerIndex])
+        rules.append(contentsOf: [String(vault.maximumFeeSompi), String(vault.effectiveScriptVersion)])
+        rules.append(contentsOf: [String(vault.delayDays), String(vault.delayHours), String(vault.delayMinutes)])
+        rules.append(contentsOf: vault.approvedAddresses)
+        let accounts: [String]
+        if path == .emergency || path == .cancel {
+            accounts = walletStore.profiles.filter { $0.network == preferences.network.rawValue }.compactMap { profile -> [String]? in
+                if let index = profile.receiveAddresses.firstIndex(where: { $0.caseInsensitiveCompare(destination) == .orderedSame }) {
+                    return [profile.id.uuidString, profile.kpub, profile.network, "0", String(index)]
+                }
+                if let index = profile.changeAddresses.firstIndex(where: { $0.caseInsensitiveCompare(destination) == .orderedSame }) {
+                    return [profile.id.uuidString, profile.kpub, profile.network, "1", String(index)]
+                }
+                return nil
+            }.first ?? []
+        } else if let owner = walletStore.profiles.first(where: { $0.id == vault.profileID }) {
+            accounts = [owner.id.uuidString, owner.kpub, owner.network, "0", vault.ownerDerivationIndex.map { String($0) } ?? "none"]
+        } else { accounts = [] }
+        return .init(vaultID: vault.id, selectedAccountID: walletStore.selectedProfileID,
+            context: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+            path: path.runtimePath, destination: destination.trimmingCharacters(in: .whitespacesAndNewlines),
+            source: source, pendingID: pending?.id, pendingBlockDAA: pending?.pendingBlockDAAScore,
+            ruleIdentity: rules, signingIdentity: accounts)
+    }
+
+    private var canPrepareReview: Bool {
+        guard let selection = reviewSelection, let vault,
+              selection.selectedAccountID == vault.profileID,
+              !selection.destination.isEmpty, CovenantNetworkPolicy.supports(preferences.network) else { return false }
+        if path == .mature {
+            guard let pending = selectedPending, pending.pendingBlockDAAScore != nil, pendingCurrentDAA != nil else { return false }
+            return remainingDelaySeconds(for: pending, delayDAA: delayDAA(for: vault), at: .now) <= 0
+        }
+        return true
+    }
+
+    private var signTransactionButton: some View {
+        Button { Task { await prepareHardwareSigning() } } label: {
+            Group {
+                if isWorking || reviewCoordinator.isPreparing { ProgressView() }
+                else { Text("Sign Transaction") }
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .modifier(ProtectedVaultActionButtonModifier(isProtectedVault: true))
+        .disabled(preparedSpend == nil || !canPrepareReview || isWorking || reviewCoordinator.isPreparing)
+    }
+
+    @MainActor private func invalidateReview() {
+        reviewCoordinator.cancel()
+        discardPreparedReview()
+    }
+
+    @MainActor private func discardPreparedReview() {
+        preparedSpend = nil; hardwareSignedSpend = nil; hardwareSession = nil; hardwareSessionGeneration = nil
+        showingM5Signing = false
+        lowerFeeProposal = nil; lowerFeeSelection = nil; showingLowerFeeConfirmation = false
+    }
+
+    @MainActor private func requestReviewPreparation(force: Bool = false, approvedLowerFeePSKB: String? = nil) {
+        guard isReviewVisible, !showingM5Signing, !isPreparingHardware, !isBroadcastingPrepared, hardwareSignedSpend == nil,
+              force || !showingLowerFeeConfirmation,
+              canPrepareReview, let selection = reviewSelection else { return }
+        if !force, let preparedSpend, preparedSpend.selection == selection,
+           reviewCoordinator.isCurrent(preparedSpend.generation) { return }
+        if !force, reviewCoordinator.matchesSelection(selection), reviewCoordinator.isPreparing { return }
+        discardPreparedReview()
+        reviewCoordinator.submit(selection, force: force) { generation in
+            await prepareSpend(selection: selection, generation: generation, approvedLowerFeePSKB: approvedLowerFeePSKB)
+            return preparedSpend?.generation == generation
         }
     }
 
-    private func broadcastButtonTitle(for path: SpendPath) -> String {
-        switch path {
-        case .beginDelay: "Start Security Delay"
-        case .mature: "Complete Vault Withdrawal"
-        case .approved, .emergency, .cancel: "Broadcast Transaction"
+    private var canRetryReview: Bool {
+        guard preparedSpend == nil, !isInitializingReview else { return false }
+        return errorMessage != nil || selectedStageOutput == nil
+            || (path == .mature && (selectedPending?.pendingBlockDAAScore == nil || pendingCurrentDAA == nil))
+    }
+
+    @MainActor private func loadReviewIfNeeded() async {
+        if initialLoadTask == nil {
+            initialLoadTask = Task { @MainActor in await initializeReview() }
         }
+        await initialLoadTask?.value
+        guard !Task.isCancelled else { return }
+        requestReviewPreparation()
+    }
+
+    @MainActor private func retryReview() {
+        guard !isInitializingReview, !isWorking, !reviewCoordinator.isPreparing else { return }
+        if canPrepareReview { requestReviewPreparation(force: true) }
+        else {
+            invalidateReview()
+            errorMessage = nil
+            isInitializingReview = true
+            initialLoadTask = nil
+            Task { @MainActor in await loadReviewIfNeeded() }
+        }
+    }
+
+    @MainActor private func initializeReview() async {
+        defer { isInitializingReview = false }
+        if let vault {
+            if !vault.approvedAddresses.contains(approvedAddress) { approvedAddress = vault.approvedAddresses.first ?? "" }
+            if vault.status == .pendingWithdrawal {
+                if !didInitializePendingSpendPath { path = .mature; didInitializePendingSpendPath = true }
+                await refreshPendingDAAScore(for: vault)
+            }
+            await refreshStageOutputs(for: vault, path: path, preservingSelection: true)
+        }
+        if let estimate = try? await engine.getFeeEstimate(nodeConfiguration: preferences.nodeConfiguration) {
+            feeSompi = min(vault?.maximumFeeSompi ?? 10_000_000, max(500_000, estimate.suggestedFee))
+        }
+    }
+
+    @MainActor private func requireCurrentReview(_ selection: ProtectedVaultWithdrawalReviewSelection, generation: UUID) throws {
+        try Task.checkCancellation()
+        guard reviewCoordinator.isCurrent(generation), reviewSelection == selection,
+              let vault, walletStore.selectedProfileID == vault.profileID else { throw CancellationError() }
     }
 
     private func transactionSummaryTitle(for path: SpendPath) -> String {
@@ -6286,8 +6595,8 @@ private struct TestnetProtectedVaultSpendView: View {
         case .approved: "Single transaction · Approved destination"
         case .beginDelay: "1 of 2 · Start security delay"
         case .mature: "2 of 2 · Complete withdrawal"
-        case .emergency: "Single transaction · Emergency recovery"
-        case .cancel: "Single transaction · Cancel delayed withdrawal"
+        case .emergency: (vault?.effectiveScriptVersion ?? 2) >= 3 ? "Single transaction · Recovery" : "Single transaction · Emergency recovery"
+        case .cancel: (vault?.effectiveScriptVersion ?? 2) >= 3 ? "Single transaction · Recovery" : "Single transaction · Cancel delayed withdrawal"
         }
     }
 
@@ -6316,58 +6625,103 @@ private struct TestnetProtectedVaultSpendView: View {
         delayDAA: UInt64,
         at date: Date
     ) -> TimeInterval {
+        if let current = pendingCurrentDAA, let block = pending.pendingBlockDAAScore, let observed = pendingDAAObservedAt {
+            guard let threshold = CovenantDAAMaturity.pendingThreshold(blockDAA: block, delayDAA: delayDAA) else {
+                return TimeInterval(delayDAA) / 10
+            }
+            let scores = threshold > current ? threshold - current : 0
+            return max(0, TimeInterval(scores) / 10 - max(0, date.timeIntervalSince(observed)))
+        }
         let estimatedDelaySeconds = TimeInterval(delayDAA / 10)
         return max(0, pending.createdAt.addingTimeInterval(estimatedDelaySeconds).timeIntervalSince(date))
     }
 
     @MainActor
-    private func refreshStageOutputs(for vault: ProtectedVault, path: SpendPath) async {
-        guard preferences.network == .testnet10 else { return }
-        let pending = vault.pendingWithdrawals.first { $0.completedAt == nil }
+    private func liveStageOutputs(vault: ProtectedVault, path: SpendPath,
+                                  pending: ProtectedVault.PendingWithdrawal?, node: [String: Any]) async throws -> [ProtectedVaultStageOutput] {
+        let network = preferences.network
+        let isPending = path == .mature || path == .cancel
+        let address = isPending ? pending?.pendingAddress : vault.vaultAddress
+        guard let address, address.hasPrefix(network.addressPrefix), let root = vault.redeemScriptHex else {
+            throw ExternalVaultDiscoveryError.incompleteHistory
+        }
+        let redeem: String
+        if isPending {
+            guard let pending else { throw ExternalVaultDiscoveryError.missingPendingOutput }
+            let descriptor = try await engine.deriveProtectedVaultPendingWithRecovery(vault: vault, destination: pending.destinationAddress)
+            guard descriptor.pendingAddress.caseInsensitiveCompare(address) == .orderedSame else { throw ExternalVaultDiscoveryError.incompleteHistory }
+            redeem = descriptor.redeemScriptHex
+        } else { redeem = root }
+        let script = try await engine.vaultLiveOutputScript(redeem: redeem, address: address, network: network)
+        let live = try await engine.syncAddress(address, nodeConfiguration: node)
+        guard preferences.network == network,
+              NSDictionary(dictionary: preferences.nodeConfiguration).isEqual(to: node) else { throw ExternalVaultDiscoveryError.changedDuringRefresh }
+        let relevant = isPending ? live.utxos.filter { pending?.matches($0) == true } : live.utxos
+        let verified = try VaultLiveOutputVerifier.verified(relevant, script: script)
+        let ids = Set(verified.map { $0.id.lowercased() })
+        let classified = ProtectedVaultStageOutput.classify(relevant)
+        guard classified.filter({ $0.isCovenantTagged && $0.utxo.amount > 0 }).allSatisfy({ ids.contains($0.id) }) else {
+            throw KasSignerEngine.EngineError.javascript("The live vault output does not match its saved rules.")
+        }
+        return classified
+    }
+
+    @MainActor
+    private func refreshStageOutputs(for vault: ProtectedVault, path: SpendPath, preservingSelection: Bool = false) async {
+        guard vault.vaultAddress?.hasPrefix(preferences.network.addressPrefix) == true else { return }
+        let context = VaultRefreshCoordinator.Context(network: preferences.network.rawValue, node: preferences.nodeConfiguration)
+        let previousSelection = preservingSelection ? selectedStageOutpoint : ""
+        stageOutputs = []; selectedStageOutpoint = ""
+        let pending = selectedPending
         let sourceAddress = (path == .mature || path == .cancel)
             ? pending?.pendingAddress
             : vault.vaultAddress
-        guard let sourceAddress else { return }
+        guard let sourceAddress, sourceAddress.hasPrefix(preferences.network.addressPrefix) else { return }
         do {
-            let sync = try await engine.syncAddress(
-                sourceAddress,
-                nodeConfiguration: preferences.nodeConfiguration
-            )
-            let outputs = ProtectedVaultStageOutput.classify(sync.utxos)
+            let outputs = try await liveStageOutputs(vault: vault, path: path, pending: pending, node: preferences.nodeConfiguration)
+            guard context == .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration), self.path == path, selectedPending?.id == pending?.id else { return }
             stageOutputs = outputs
-            let candidates = outputs.filter { $0.canCoverFee(feeSompi) }
+            let candidates = outputs.filter { $0.canCoverFee(1) }
             if candidates.count == 1 {
                 selectedStageOutpoint = candidates[0].id
-            } else if !candidates.contains(where: { $0.id == selectedStageOutpoint }) {
-                selectedStageOutpoint = ""
+            } else if candidates.contains(where: { $0.id == previousSelection }) {
+                selectedStageOutpoint = previousSelection
             }
         } catch {
-            // The explicit prepare action retries the lookup before building.
+            guard context == .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration), self.path == path else { return }
+            errorMessage = "Could not verify a live vault output. Refresh and try again."
         }
     }
 
     @MainActor
     private func refreshPendingDAAScore(for vault: ProtectedVault) async {
-        guard preferences.network == .testnet10,
+        guard vault.vaultAddress?.hasPrefix(preferences.network.addressPrefix) == true,
               vault.status == .pendingWithdrawal,
-              let pending = vault.pendingWithdrawals.first(where: { $0.completedAt == nil }) else { return }
+              let pending = selectedPending else { return }
+        pendingCurrentDAA = nil; pendingDAAObservedAt = nil
+        let context = VaultRefreshCoordinator.Context(network: preferences.network.rawValue, node: preferences.nodeConfiguration)
+        let nodeConfiguration = preferences.nodeConfiguration
         do {
+            let score = try await engine.getTestnet10DAAScore(nodeConfiguration: nodeConfiguration)
             let result = try await engine.syncAddress(
                 pending.pendingAddress,
-                nodeConfiguration: preferences.nodeConfiguration
+                nodeConfiguration: nodeConfiguration
             )
             guard let utxo = ProtectedVaultStageOutput.classify(result.utxos)
                 .filter({ $0.isCovenantTagged })
                 .map(\.utxo)
                 .sorted(by: { $0.id < $1.id })
-                .first else { return }
+                .first(where: { pending.matches($0) }) else { return }
+            guard context == .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+                  NSDictionary(dictionary: preferences.nodeConfiguration).isEqual(to: nodeConfiguration) else { return }
+            pendingCurrentDAA = score; pendingDAAObservedAt = .now
             protectedVaultStore.recordPendingWithdrawal(
                 id: vault.id,
                 destination: pending.destinationAddress,
                 pendingAddress: pending.pendingAddress,
                 transactionID: pending.transactionID,
                 pendingBalanceSompi: utxo.amount,
-                pendingBlockDAAScore: utxo.blockDAAScore
+                pendingBlockDAAScore: utxo.blockDAAScore, covenantID: utxo.covenantID
             )
         } catch {
             // Retry the node lookup the next time this screen is opened.
@@ -6382,36 +6736,38 @@ private struct TestnetProtectedVaultSpendView: View {
     }
 
     @MainActor
-    private func prepareSpend() async {
-        guard !isWorking, preferences.network == .testnet10,
-              let vault, availablePaths.contains(path) else { return }
+    private func prepareSpend(selection: ProtectedVaultWithdrawalReviewSelection, generation: UUID,
+                              approvedLowerFeePSKB: String? = nil) async {
+        guard reviewCoordinator.isCurrent(generation), reviewSelection == selection,
+              !isWorking, CovenantNetworkPolicy.supports(preferences.network),
+              let vault, availablePaths.contains(path),
+              walletStore.profiles.contains(where: { $0.id == vault.profileID && $0.network == preferences.network.rawValue }) else { return }
         isWorking = true
         errorMessage = nil
+        hardwareSignedSpend = nil
+        hardwareSession = nil; hardwareSessionGeneration = nil
         defer { isWorking = false }
         do {
-            let pending = vault.pendingWithdrawals.first { $0.completedAt == nil }
-            let destination: String
-            switch path {
-            case .approved: destination = approvedAddress
-            case .beginDelay: destination = otherAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-            case .emergency, .cancel:
-                guard let recovery = vault.recoveryAddress else { throw KasSignerEngine.EngineError.invalidResponse }
-                destination = recovery
-            case .mature:
-                guard let pending else { throw KasSignerEngine.EngineError.invalidResponse }
-                destination = pending.destinationAddress
-            }
-            let validation = try await engine.validateAddress(destination)
-            guard validation.valid, validation.network == KaspaNetwork.testnet10.rawValue else {
-                throw KasSignerEngine.EngineError.javascript("Enter a valid Testnet 10 destination.")
-            }
+            try requireCurrentReview(selection, generation: generation)
+            let network = preferences.network
+            let path = self.path
+            let nodeConfiguration = preferences.nodeConfiguration
             let isPending = path == .mature || path == .cancel
+            let pending = isPending ? selectedPending : nil
+            let destination = selection.destination
+            let validation = try await engine.validateAddress(destination)
+            try requireCurrentReview(selection, generation: generation)
+            guard validation.valid, validation.network == preferences.network.rawValue else {
+                throw KasSignerEngine.EngineError.javascript("Enter a valid \(preferences.network.title) destination.")
+            }
             let sourceAddress = isPending ? pending?.pendingAddress : vault.vaultAddress
             guard let sourceAddress else { throw KasSignerEngine.EngineError.invalidResponse }
-            let sync = try await engine.syncAddress(sourceAddress, nodeConfiguration: preferences.nodeConfiguration)
-            let outputs = ProtectedVaultStageOutput.classify(sync.utxos)
+            try await verifyWithdrawalRules(vault)
+            try requireCurrentReview(selection, generation: generation)
+            let outputs = try await liveStageOutputs(vault: vault, path: path, pending: pending, node: nodeConfiguration)
+            try requireCurrentReview(selection, generation: generation)
             stageOutputs = outputs
-            let candidates = outputs.filter { $0.canCoverFee(feeSompi) }
+            let candidates = outputs.filter { $0.canCoverFee(1) }
             if candidates.count == 1 {
                 selectedStageOutpoint = candidates[0].id
             }
@@ -6421,34 +6777,49 @@ private struct TestnetProtectedVaultSpendView: View {
                 }
                 throw KasSignerEngine.EngineError.javascript("Select the covenant-tagged vault output to spend.")
             }
+            try requireCurrentReview(selection, generation: generation)
+            if path == .mature {
+                let score = try await engine.getTestnet10DAAScore(nodeConfiguration: nodeConfiguration)
+                try requireCurrentReview(selection, generation: generation)
+                pendingCurrentDAA = score; pendingDAAObservedAt = .now
+                guard CovenantDAAMaturity.pendingIsSpendable(currentDAA: score, blockDAA: utxo.blockDAAScore, delayDAA: delayDAA(for: vault)) else {
+                    throw KasSignerEngine.EngineError.javascript("The security delay is still active on the node.")
+                }
+            }
             let pendingDescriptor = path == .beginDelay
                 ? try await engine.deriveProtectedVaultPendingWithRecovery(vault: vault, destination: destination)
                 : nil
-            let pskb: String
-            if isPending {
-                pskb = try await engine.buildProtectedVaultV2PendingSpendPSKB(
-                    utxo: utxo, vault: vault, committedDestination: pending!.destinationAddress,
-                    path: path.runtimePath, feeSompi: feeSompi
-                )
-            } else {
-                pskb = try await engine.buildProtectedVaultV2SpendPSKB(
+            try requireCurrentReview(selection, generation: generation)
+            let estimate = try? await engine.getFeeEstimate(nodeConfiguration: nodeConfiguration)
+            try requireCurrentReview(selection, generation: generation)
+            let prepared = try await engine.prepareVaultTransactionWithFeeOption(rate: estimate?.normalSompiPerGram, maximumFee: vault.maximumFeeSompi) { fee in
+                if isPending {
+                    return try await engine.buildProtectedVaultV2PendingSpendPSKB(
+                        utxo: utxo, vault: vault, committedDestination: pending!.destinationAddress,
+                        path: path.runtimePath, feeSompi: fee)
+                }
+                return try await engine.buildProtectedVaultV2SpendPSKB(
                     utxo: utxo, vault: vault, destination: destination,
-                    path: path.runtimePath, feeSompi: feeSompi
-                )
+                    path: path.runtimePath, feeSompi: fee)
             }
-            let summary = try await engine.summarizePSKB(pskb, network: .testnet10)
+            try requireCurrentReview(selection, generation: generation)
+            if prepared.requiresLowerFeeConfirmation && prepared.pskb != approvedLowerFeePSKB {
+                lowerFeeProposal = prepared
+                lowerFeeSelection = selection
+                showingLowerFeeConfirmation = true
+                return
+            }
+            let pskb = prepared.pskb
+            _ = try await engine.vaultTransactionPolicy(pskb)
+            try requireCurrentReview(selection, generation: generation)
+            let summary = try await engine.summarizePSKB(pskb, network: preferences.network)
+            try requireCurrentReview(selection, generation: generation)
             let expectedOutput = pendingDescriptor?.pendingAddress ?? destination
-            guard summary.transactionVersion == 1,
-                  summary.inputCount == 1, summary.outputCount == 1,
-                  summary.totalInputSompi == utxo.amount,
-                  summary.totalOutputSompi == utxo.amount - feeSompi,
-                  summary.feeSompi == feeSompi,
-                  summary.inputs?.first?.txID?.lowercased() == utxo.txID.lowercased(),
-                  summary.inputs?.first?.index == utxo.index,
-                  summary.outputs?.first?.address?.lowercased() == expectedOutput.lowercased(),
-                  summary.outputs?.first?.covenantID?.lowercased() == utxo.covenantID?.lowercased()
-            else {
-                throw KasSignerEngine.EngineError.javascript("Vault transaction does not match its source, destination, fee, or covenant binding.")
+            try ProtectedVaultWithdrawalVerifier.verify(summary: summary, source: utxo,
+                destination: expectedOutput, feeSompi: prepared.feeSompi,
+                currentDAA: pendingCurrentDAA, delayDAA: path == .mature ? delayDAA(for: vault) : nil)
+            if path == .beginDelay {
+                try await engine.validateProtectedVaultPendingExits(pskb, vault: vault, destination: destination, network: network)
             }
             let recoverySigner = path == .emergency || path == .cancel
             let signingProfile: WalletProfile
@@ -6456,13 +6827,13 @@ private struct TestnetProtectedVaultSpendView: View {
             let index: Int
             if recoverySigner {
                 guard let match = walletStore.profiles
-                    .filter({ $0.network == KaspaNetwork.testnet10.rawValue })
+                    .filter({ $0.network == preferences.network.rawValue })
                     .compactMap({ profile -> (WalletProfile, Int, Int)? in
-                        if let index = profile.receiveAddresses.firstIndex(of: destination) { return (profile, 0, index) }
-                        if let index = profile.changeAddresses.firstIndex(of: destination) { return (profile, 1, index) }
+                        if let index = profile.receiveAddresses.firstIndex(where: { $0.caseInsensitiveCompare(destination) == .orderedSame }) { return (profile, 0, index) }
+                        if let index = profile.changeAddresses.firstIndex(where: { $0.caseInsensitiveCompare(destination) == .orderedSame }) { return (profile, 1, index) }
                         return nil
                     }).first else {
-                    throw KasSignerEngine.EngineError.javascript("Import the Testnet recovery wallet as a separate account to sign this path.")
+                    throw KasSignerEngine.EngineError.javascript("Import the recovery account and derive this address before signing.")
                 }
                 (signingProfile, chain, index) = match
             } else {
@@ -6472,51 +6843,103 @@ private struct TestnetProtectedVaultSpendView: View {
                 }
                 signingProfile = profile; chain = 0; index = ownerIndex
             }
-            let mnemonic = try TestnetSeedStore.load(for: signingProfile.id)
-            let signed = try await engine.signTestnet10VaultV2PSKB(pskb, mnemonic: mnemonic, chain: chain, index: index)
-            let signedSummary = try await engine.summarizePSKB(signed, network: .testnet10)
-            try SignedProtectedVaultFundingVerifier.verify(unsigned: summary, signed: signedSummary)
-            // Do not pass V2 covenant spends through the legacy PSKB→KSPT
-            // preflight converter. It treats non-IF vault redeems as generic
-            // multisig and rejects them. Broadcast uses the PSKB-native
-            // finalizer, which assembles the protected-vault witness by path.
+            guard let signingChain = UInt32(exactly: chain), let signingIndex = UInt32(exactly: index),
+                  signingChain <= 1, signingIndex < 0x8000_0000 else {
+                throw KasSignerEngine.EngineError.javascript("Invalid vault signing path.")
+            }
+            try requireCurrentReview(selection, generation: generation)
+            guard self.path == path, (isPending ? selectedPending?.id : nil) == pending?.id,
+                  preferences.network == network,
+                  NSDictionary(dictionary: preferences.nodeConfiguration).isEqual(to: nodeConfiguration) else {
+                throw ExternalVaultDiscoveryError.changedDuringRefresh
+            }
+            feeSompi = prepared.feeSompi
             preparedSpend = PreparedSpend(
-                signedPSKB: signed, path: path, destination: destination,
+                selection: selection, generation: generation, unsignedPSKB: pskb, signingProfileID: signingProfile.id, signingChain: signingChain,
+                signingIndex: signingIndex, path: path, destination: destination,
                 outputAddress: expectedOutput,
-                amountSompi: utxo.amount - feeSompi,
-                feeSompi: feeSompi,
-                sourceAddress: sourceAddress, sourceOutpoint: utxo.id,
+                amountSompi: utxo.amount - prepared.feeSompi,
+                feeSompi: prepared.feeSompi,
+                sourceAddress: sourceAddress, sourceOutpoint: utxo.id, sourceUTXO: utxo, network: network,
                 pendingDescriptor: pendingDescriptor, pendingID: pending?.id
             )
-            if path == .mature, let pending {
-                protectedVaultStore.setCompletionReviewRequested(
-                    id: vault.id,
-                    pendingID: pending.id,
-                    requested: true
-                )
-            }
         } catch {
-            errorMessage = error.localizedDescription
+            if !(error is CancellationError), reviewCoordinator.isCurrent(generation), reviewSelection == selection {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    @MainActor private func recordReviewIntent(_ prepared: PreparedSpend) {
+        if prepared.path == .mature, let pendingID = prepared.pendingID, let vault {
+            protectedVaultStore.setCompletionReviewRequested(id: vault.id, pendingID: pendingID, requested: true)
         }
     }
 
     @MainActor
-    private func broadcastPreparedSpend() async {
-        guard !isWorking, preferences.network == .testnet10,
-              let vault, let preparedSpend else { return }
-        isWorking = true
-        errorMessage = nil
-        defer { isWorking = false }
+    private func prepareHardwareSigning() async {
+        guard !isWorking, let preparedSpend, preparedSpend.selection == reviewSelection,
+              reviewCoordinator.isCurrent(preparedSpend.generation) else { return }
+        recordReviewIntent(preparedSpend)
+        if hardwareSession != nil, hardwareSessionGeneration == preparedSpend.generation {
+            showingM5Signing = true
+            return
+        }
+        isWorking = true; isPreparingHardware = true; errorMessage = nil
+        defer {
+            isWorking = false; isPreparingHardware = false
+            if self.preparedSpend == nil { requestReviewPreparation() }
+        }
         do {
+            guard let vault,
+                  let profile = walletStore.profiles.first(where: { $0.id == preparedSpend.signingProfileID }),
+                  profile.network == preferences.network.rawValue else {
+                throw KasSignerEngine.EngineError.javascript("The signing account is unavailable. Import it again.")
+            }
+            hardwareSignedSpend = nil
+            let session = try await VaultHardwareSigningSession.prepare(
+                originalPSKB: preparedSpend.unsignedPSKB, ownerProfileID: vault.profileID,
+                signingKpub: profile.kpub, chain: preparedSpend.signingChain, index: preparedSpend.signingIndex,
+                network: preferences.network, engine: engine)
+            try requireCurrentReview(preparedSpend.selection, generation: preparedSpend.generation)
+            hardwareSession = session
+            hardwareSessionGeneration = preparedSpend.generation
+            showingM5Signing = true
+        } catch {
+            if !(error is CancellationError), reviewCoordinator.isCurrent(preparedSpend.generation) {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    @MainActor
+    private func broadcastPreparedSpend(signedPSKB: String? = nil) async {
+        guard !isWorking, CovenantNetworkPolicy.supports(preferences.network),
+              let vault, let preparedSpend, preparedSpend.selection == reviewSelection,
+              reviewCoordinator.isCurrent(preparedSpend.generation), preferences.network == preparedSpend.network,
+              walletStore.profiles.contains(where: { $0.id == vault.profileID && $0.network == preparedSpend.network.rawValue }) else { return }
+        recordReviewIntent(preparedSpend)
+        isWorking = true; isBroadcastingPrepared = true
+        errorMessage = nil
+        defer {
+            isWorking = false; isBroadcastingPrepared = false
+            if self.preparedSpend == nil && transactionID == nil { requestReviewPreparation() }
+        }
+        do {
+            let nodeConfiguration = preferences.nodeConfiguration
             let latest = try await engine.syncAddress(
                 preparedSpend.sourceAddress,
-                nodeConfiguration: preferences.nodeConfiguration
+                nodeConfiguration: nodeConfiguration
             )
-            guard latest.utxos.contains(where: {
-                $0.id == preparedSpend.sourceOutpoint && $0.covenantID?.count == 64
+            try requireCurrentReview(preparedSpend.selection, generation: preparedSpend.generation)
+            guard let sourceUTXO = latest.utxos.first(where: {
+                VaultLiveOutputVerifier.unchanged($0, reviewed: preparedSpend.sourceUTXO)
             }) else {
+                self.preparedSpend = nil
+                hardwareSignedSpend = nil
+                stageOutputs = ProtectedVaultStageOutput.classify(latest.utxos)
                 throw KasSignerEngine.EngineError.javascript(
-                    "The vault output changed since review. Prepare the withdrawal again."
+                    "The vault output changed since review. Review the withdrawal again."
                 )
             }
             let isAuthorized = await appLockService.authorizeTransactionBroadcast()
@@ -6526,6 +6949,38 @@ private struct TestnetProtectedVaultSpendView: View {
                 } ?? "Authentication is required to broadcast this transaction."
                 return
             }
+            try requireCurrentReview(preparedSpend.selection, generation: preparedSpend.generation)
+            guard preferences.network == preparedSpend.network,
+                  NSDictionary(dictionary: preferences.nodeConfiguration).isEqual(to: nodeConfiguration) else {
+                throw ExternalVaultDiscoveryError.changedDuringRefresh
+            }
+            if preparedSpend.path == .mature {
+                let score = try await engine.getTestnet10DAAScore(nodeConfiguration: nodeConfiguration)
+                guard CovenantDAAMaturity.pendingIsSpendable(currentDAA: score, blockDAA: sourceUTXO.blockDAAScore, delayDAA: delayDAA(for: vault)) else {
+                    throw KasSignerEngine.EngineError.javascript("The security delay is still active on the node.")
+                }
+            }
+            let signed: String
+            if let signedPSKB {
+                signed = signedPSKB
+            } else if let hardwareSignedSpend {
+                guard hardwareSignedSpend.original == preparedSpend.unsignedPSKB else {
+                    throw KasSignerEngine.EngineError.javascript("The withdrawal changed. Sign it again.")
+                }
+                signed = hardwareSignedSpend.signed
+            } else {
+                guard CovenantNetworkPolicy.permitsLocalSigning(preferences.network) else {
+                    throw KasSignerEngine.EngineError.javascript("Sign this transaction with M5.")
+                }
+                let mnemonic = try TestnetSeedStore.load(for: preparedSpend.signingProfileID)
+                signed = try await engine.signTestnet10VaultV2PSKB(preparedSpend.unsignedPSKB,
+                    mnemonic: mnemonic, chain: Int(preparedSpend.signingChain), index: Int(preparedSpend.signingIndex))
+            }
+            let unsignedSummary = try await engine.summarizePSKB(preparedSpend.unsignedPSKB, network: preferences.network)
+            let signedSummary = try await engine.summarizePSKB(signed, network: preferences.network)
+            try SignedProtectedVaultFundingVerifier.verify(unsigned: unsignedSummary, signed: signedSummary)
+            try await engine.verifyProtectedVaultApprovedSignature(signed)
+            _ = try await engine.vaultTransactionPolicy(signed)
             if preparedSpend.path == .beginDelay,
                let pendingDescriptor = preparedSpend.pendingDescriptor {
                 protectedVaultStore.rememberPendingDestination(
@@ -6533,10 +6988,20 @@ private struct TestnetProtectedVaultSpendView: View {
                     pendingAddress: pendingDescriptor.pendingAddress
                 )
             }
+            try await protectedVaultStore.rememberSignedVaultTransaction(signed, profileID: vault.profileID, engine: engine)
+            guard preferences.network == preparedSpend.network,
+                  NSDictionary(dictionary: preferences.nodeConfiguration).isEqual(to: nodeConfiguration) else {
+                throw ExternalVaultDiscoveryError.changedDuringRefresh
+            }
+            try CovenantNetworkPolicy.requireCurrentReview(.init(network: preparedSpend.network.rawValue, node: nodeConfiguration),
+                current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+                accountID: vault.profileID, selectedAccountID: walletStore.selectedProfileID)
+            try requireCurrentReview(preparedSpend.selection, generation: preparedSpend.generation)
             let txid = try await engine.broadcastSignedPSKB(
-                preparedSpend.signedPSKB,
-                nodeConfiguration: preferences.nodeConfiguration
+                signed,
+                nodeConfiguration: nodeConfiguration
             )
+            stageOutputs = []; selectedStageOutpoint = ""
             let walletRecorded = walletStore.recordBroadcastedTransaction(
                 profileID: vault.profileID,
                 transactionID: txid,
@@ -6549,7 +7014,11 @@ private struct TestnetProtectedVaultSpendView: View {
                let pendingDescriptor = preparedSpend.pendingDescriptor {
                 vaultRecorded = protectedVaultStore.recordPendingWithdrawal(
                     id: vault.id, destination: preparedSpend.destination,
-                    pendingAddress: pendingDescriptor.pendingAddress, transactionID: txid
+                    pendingAddress: pendingDescriptor.pendingAddress, transactionID: txid,
+                    pendingBalanceSompi: preparedSpend.amountSompi,
+                    covenantID: signedSummary.outputs?.first?.covenantID,
+                    remainingFundingUTXOs: latest.utxos.filter { $0.id != preparedSpend.sourceOutpoint },
+                    sourceOutpoint: preparedSpend.sourceOutpoint
                 )
             } else if let pendingID = preparedSpend.pendingID {
                 vaultRecorded = protectedVaultStore.completePendingWithdrawal(
@@ -6559,10 +7028,15 @@ private struct TestnetProtectedVaultSpendView: View {
                     outcome: preparedSpend.path == .cancel ? .recovery : .delayCompleted
                 )
             } else {
-                vaultRecorded = protectedVaultStore.recordApprovedSpend(id: vault.id, transactionID: txid)
+                vaultRecorded = protectedVaultStore.recordApprovedSpend(id: vault.id, transactionID: txid,
+                    remainingFundingUTXOs: latest.utxos.filter { $0.id != preparedSpend.sourceOutpoint },
+                    sourceOutpoint: preparedSpend.sourceOutpoint, recovery: preparedSpend.path == .emergency)
             }
+            let verificationContext = VaultRefreshCoordinator.Context(network: preparedSpend.network.rawValue, node: nodeConfiguration)
+            let verificationToken = vaultRecorded ? protectedVaultStore.beginPostBroadcastVerification(id: vault.id) : nil
             transactionID = txid
             self.preparedSpend = nil
+            hardwareSignedSpend = nil
             let warning = (!walletRecorded || !vaultRecorded)
                 ? "The transaction was broadcast, but its local record could not be saved. Refresh the wallet and check the transaction ID before sending again."
                 : nil
@@ -6579,6 +7053,11 @@ private struct TestnetProtectedVaultSpendView: View {
                     engine: engine,
                     preferences: preferences
                 )
+                if let verificationToken {
+                    await protectedVaultStore.verifyAfterBroadcast(id: vault.id, token: verificationToken,
+                        context: verificationContext, engine: engine, preferences: preferences,
+                        isCurrentAccount: { walletStore.selectedProfileID == vault.profileID })
+                }
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -6618,7 +7097,7 @@ private struct ProtectedVaultSendView: View {
     var body: some View {
         Form {
             Section("Available in Vault") {
-                LabeledContent("Locked Balance", value: "\((vault.lockedAmount ?? vault.amount).formatted()) \(preferences.network.currencySymbol)")
+                LabeledContent("Locked Balance", value: "\(KasAmountFormat.decimal(vault.lockedAmount ?? vault.amount)) \(preferences.network.currencySymbol)")
                 LabeledContent("Unspent Outputs", value: "\(vault.fundingOutpoints.count)")
             }
             Section("Spend Paths") {
@@ -6806,7 +7285,7 @@ private struct ProtectedVaultSendView: View {
     }
 
     private func formatKas(_ sompi: UInt64) -> String {
-        "\((Decimal(sompi) / Decimal(100_000_000)).formatted()) \(preferences.network.currencySymbol)"
+        KasAmountFormat.transaction(sompi) + " " + (preferences.network.currencySymbol)
     }
 
     private func shortOutpoint(_ outpoint: String) -> String {
@@ -6871,7 +7350,7 @@ private struct FundProtectedVaultView: View {
         VStack(spacing: 0) {
             fundingRow("Available Balance", value: availableBalanceText)
             Divider()
-            fundingRow("Deposit", value: "\(vault.amount.formatted()) \(preferences.network.currencySymbol)")
+            fundingRow("Deposit", value: "\(KasAmountFormat.decimal(vault.amount)) \(preferences.network.currencySymbol)")
         }
         .padding(.horizontal, 16)
         .background(Color(.secondarySystemGroupedBackground))
@@ -6879,11 +7358,11 @@ private struct FundProtectedVaultView: View {
     }
 
     private var availableBalanceText: String {
-        guard let balance = syncService.snapshot?.balance.totalKas else {
+        guard let balanceSompi = syncService.snapshot?.balance.totalSompi else {
             return "Unavailable"
         }
 
-        return "\(balance.formatted(.number.precision(.fractionLength(0...8)))) \(preferences.network.currencySymbol)"
+        return "\(KasAmountFormat.transaction(balanceSompi)) \(preferences.network.currencySymbol)"
     }
 
     private func fundingRow(_ title: String, value: String) -> some View {
@@ -7044,7 +7523,7 @@ private struct VaultFundingUTXOSelectionView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("\(vault.amount.formatted()) \(preferences.network.currencySymbol)")
+                Text("\(KasAmountFormat.decimal(vault.amount)) \(preferences.network.currencySymbol)")
                     .font(.subheadline.weight(.medium).monospacedDigit())
             }
 
@@ -7153,8 +7632,7 @@ private struct VaultFundingUTXOSelectionView: View {
     }
 
     private func formatKas(_ sompi: UInt64) -> String {
-        let amount = Double(sompi) / 100_000_000
-        return "\(amount.formatted(.number.precision(.fractionLength(0...8)))) \(preferences.network.currencySymbol)"
+        KasAmountFormat.transaction(sompi) + " " + (preferences.network.currencySymbol)
     }
 }
 
@@ -7166,10 +7644,16 @@ private struct ReviewVaultFundingView: View {
     let onDraftBuilt: ((ProtectedVault) -> Bool)?
     let onBroadcast: (String, String?) -> Void
 
+    @EnvironmentObject private var protectedVaultStore: ProtectedVaultStore
     @EnvironmentObject private var syncService: WalletSyncService
     @EnvironmentObject private var engine: KasSignerEngine
     @EnvironmentObject private var preferences: AppPreferences
     @EnvironmentObject private var walletStore: WalletStore
+    @State private var amountText = ""
+    @State private var sendMax = false
+    @State private var selectedChangeIndex: Int?
+    @State private var showingChangePicker = false
+    @State private var restoredPreferences = false
     @State private var selectedFee: VaultFundingFeeChoice = .normal
     @State private var customFeeText = ""
     @State private var feeEstimate: FeeEstimate?
@@ -7201,16 +7685,18 @@ private struct ReviewVaultFundingView: View {
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
-                VStack(spacing: 14) {
-                    detailSectionTitle("Summary")
-                    summaryCard
-                    detailSectionTitle("Rules")
-                    vaultRulesCard
-                    vaultDetailsCards
+                VStack(spacing: 12) {
+                    VaultFundingAmountCard(amountText: $amountText, sendMax: $sendMax,
+                        selectedInputTotal: selectedInputTotal, feeSompi: requestedFeeSompi,
+                        changeSompi: fundingPlan?.changeSompi, minimumAmountSompi: 10_000_000)
+                    VaultFundingChangeCard(profile: profile, changeIndex: changeIndex, sendMax: sendMax,
+                        showingChangePicker: $showingChangePicker)
+                    feeCard
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 20)
                 .padding(.vertical, 12)
             }
+            .disabled(isBuilding)
 
             Button {
                 Task { await buildAndVerifyUnsignedFunding() }
@@ -7218,7 +7704,7 @@ private struct ReviewVaultFundingView: View {
                 if isBuilding {
                     ProgressView().frame(maxWidth: .infinity)
                 } else {
-                    Text("Build Funding PSKB")
+                    Text("Continue")
                         .frame(maxWidth: .infinity)
                 }
             }
@@ -7228,7 +7714,7 @@ private struct ReviewVaultFundingView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
         }
-        .navigationTitle("Review Details")
+        .navigationTitle("Amount & Fee")
         .navigationBarTitleDisplayMode(.inline)
         .background(Color(.systemGroupedBackground))
         .alert("Funding PSKB could not be built", isPresented: $showingBuildError) {
@@ -7240,22 +7726,73 @@ private struct ReviewVaultFundingView: View {
             VerifiedVaultFundingReviewView(review: review, onBroadcast: onBroadcast)
         }
         .task {
+            if !restoredPreferences {
+                let saved = protectedVaultStore.setupDraft(id: vault.id)
+                let existing = protectedVaultStore.vaults.first { $0.id == vault.id }
+                let choices = saved?.fundingPreferences ?? existing?.fundingPreferences
+                amountText = choices?.amountText ?? existing.map { KasAmountFormat.input(NSDecimalNumber(decimal: $0.amount * 100_000_000).uint64Value) } ?? ""
+                sendMax = choices?.sendMax ?? existing?.usesSendMaxFunding ?? false
+                selectedChangeIndex = choices?.changeAddressIndex
+                selectedFee = VaultFundingFeeChoice(rawValue: choices?.feeChoiceRawValue ?? saved?.feeChoiceRawValue ?? initialFeeSelection.choice.rawValue) ?? .normal
+                customFeeText = choices?.customFeeText ?? saved?.customFeeText ?? initialFeeSelection.customFeeText
+                restoredPreferences = true
+            }
             _ = await refreshFeeEstimate()
         }
+        .sheet(isPresented: $showingChangePicker) {
+            CovenantChangeAddressPickerView(profile: profile, selectedIndex: $selectedChangeIndex)
+        }
+        .onChange(of: amountText) { _, _ in persistFeeSelection() }
+        .onChange(of: sendMax) { _, _ in persistFeeSelection() }
+        .onChange(of: selectedChangeIndex) { _, _ in persistFeeSelection() }
+        .onChange(of: requestedFeeSompi) { _, fee in
+            if sendMax, let fee, selectedInputTotal > fee { amountText = KasAmountFormat.input(selectedInputTotal - fee) }
+        }
         .onChange(of: selectedFee) { _, choice in
-            guard profile.network == KaspaNetwork.testnet10.rawValue,
+            persistFeeSelection()
+            guard profile.network == preferences.network.rawValue,
                   choice == .normal else { return }
             Task { await refreshFeeEstimate() }
         }
+        .onChange(of: customFeeText) { _, _ in persistFeeSelection() }
     }
 
+    private var selectedInputTotal: UInt64 {
+        selectedUTXOs.reduce(0) { total, input in
+            let sum = total.addingReportingOverflow(input.amount)
+            return sum.overflow ? UInt64.max : sum.partialValue
+        }
+    }
+    private var changeIndex: Int { selectedChangeIndex ?? profile.nextChangeIndex }
+    private var preferencesForFunding: ProtectedVaultFundingPreferences {
+        .init(amountText: amountText, sendMax: sendMax, changeAddressIndex: changeIndex,
+            feeChoiceRawValue: selectedFee.rawValue, customFeeText: customFeeText)
+    }
+    private var fundingVault: ProtectedVault {
+        var draft = vault
+        if let amount = KasAmountFormat.parse(amountText) { draft.amount = Decimal(amount) / 100_000_000 }
+        draft.usesSendMaxFunding = sendMax
+        draft.fundingPreferences = preferencesForFunding
+        return draft
+    }
+    private func persistFeeSelection() {
+        guard restoredPreferences else { return }
+        if var draft = protectedVaultStore.setupDraft(id: vault.id) {
+            draft.step = .reviewDetails
+            draft.feeChoiceRawValue = selectedFee.rawValue
+            draft.customFeeText = customFeeText
+            draft.fundingPreferences = preferencesForFunding
+            protectedVaultStore.saveSetupDraft(draft)
+        } else if vault.status == .localDraft {
+            _ = protectedVaultStore.updateLocalFundingDraft(fundingVault)
+        }
+    }
     private var fundingPlan: ProtectedVaultFundingPlan? {
-        guard let requestedFeeSompi else { return nil }
-        return try? ProtectedVaultFundingPlan(
-            vault: vault,
-            inputs: selectedUTXOs,
-            feeSompi: requestedFeeSompi
-        )
+        guard let fee = requestedFeeSompi, selectedInputTotal != UInt64.max,
+              sendMax || KasAmountFormat.parse(amountText).map({ $0 >= 10_000_000 }) == true else { return nil }
+        guard let plan = try? ProtectedVaultFundingPlan(vault: fundingVault, inputs: selectedUTXOs, feeSompi: fee),
+              plan.depositSompi >= 10_000_000 else { return nil }
+        return plan
     }
 
     private var selectedFeeRateSompiPerGram: Double? {
@@ -7269,13 +7806,14 @@ private struct ReviewVaultFundingView: View {
     }
 
     private var feeChoices: [VaultFundingFeeChoice] {
-        profile.network == KaspaNetwork.testnet10.rawValue
+        profile.network == preferences.network.rawValue
             ? [.normal, .custom]
             : VaultFundingFeeChoice.allCases
     }
 
     @MainActor
     private func buildAndVerifyUnsignedFunding() async {
+        let reviewContext = VaultRefreshCoordinator.Context(network: preferences.network.rawValue, node: preferences.nodeConfiguration)
         guard !isBuilding else { return }
         isBuilding = true
         defer { isBuilding = false }
@@ -7284,7 +7822,7 @@ private struct ReviewVaultFundingView: View {
             if selectedFee != .custom, !(await refreshFeeEstimate()) {
                 throw VaultFundingBuildError.feeEstimateUnavailable
             }
-            guard let plan = fundingPlan,
+            guard let initialPlan = fundingPlan,
                   let vaultAddress = vault.vaultAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !vaultAddress.isEmpty
             else {
@@ -7295,18 +7833,25 @@ private struct ReviewVaultFundingView: View {
                 throw VaultFundingBuildError.walletStateChanged
             }
 
+            let reviewedVault = fundingVault
+            let reviewedChangeIndex = changeIndex
+            guard activeProfile.changeAddresses.indices.contains(reviewedChangeIndex) else { throw VaultFundingBuildError.walletStateChanged }
             let usesExactFee = selectedFee == .custom
-            let pskb = try await engine.buildProtectedVaultFundingPSKB(
-                profile: activeProfile,
-                selectedInputs: selectedUTXOs,
-                vaultAddress: vaultAddress,
-                amountSompi: plan.depositSompi,
-                feeSompi: plan.feeSompi
-            )
+            let prepared = try await engine.prepareVaultFundingTransaction(
+                initialFee: initialPlan.feeSompi,
+                rate: usesExactFee ? nil : selectedFeeRateSompiPerGram
+            ) { fee in
+                let pricedPlan = try ProtectedVaultFundingPlan(vault: reviewedVault, inputs: selectedUTXOs, feeSompi: fee)
+                return try await engine.buildProtectedVaultFundingPSKB(
+                    profile: activeProfile, selectedInputs: selectedUTXOs, vault: reviewedVault,
+                    amountSompi: pricedPlan.depositSompi, feeSompi: fee, changeIndex: reviewedChangeIndex, requireRelayFee: false)
+            }
+            let plan = try ProtectedVaultFundingPlan(vault: reviewedVault, inputs: selectedUTXOs, feeSompi: prepared.feeSompi)
+            let pskb = prepared.pskb
             let summary = try await engine.summarizePSKB(pskb, network: preferences.network)
             let expectedChangeAddress = activeProfile.changeAddresses.indices.contains(
-                activeProfile.nextChangeIndex
-            ) ? activeProfile.changeAddresses[activeProfile.nextChangeIndex] : nil
+                reviewedChangeIndex
+            ) ? activeProfile.changeAddresses[reviewedChangeIndex] : nil
             let verified = try ProtectedVaultFundingVerifier.verify(
                 summary: summary,
                 plan: plan,
@@ -7315,10 +7860,13 @@ private struct ReviewVaultFundingView: View {
                 requiresExactFee: usesExactFee
             )
 
+            try CovenantNetworkPolicy.requireCurrentReview(reviewContext,
+                current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+                accountID: profile.id, selectedAccountID: walletStore.selectedProfileID)
             if verified.changeSompi > 0 {
                 guard walletStore.reserveChangeAddress(
                     profileID: activeProfile.id,
-                    index: activeProfile.nextChangeIndex
+                    index: reviewedChangeIndex
                 ) else {
                     throw VaultFundingBuildError.walletStateChanged
                 }
@@ -7327,8 +7875,12 @@ private struct ReviewVaultFundingView: View {
             let digest = SHA256.hash(data: Data(pskb.utf8)).map {
                 String(format: "%02x", $0)
             }.joined()
-            if let onDraftBuilt, !onDraftBuilt(vault) {
-                throw VaultFundingBuildError.walletStateChanged
+            var pricedVault = reviewedVault
+            pricedVault.amount = Decimal(plan.depositSompi) / 100_000_000
+            if let onDraftBuilt {
+                guard onDraftBuilt(pricedVault) else { throw VaultFundingBuildError.walletStateChanged }
+            } else if vault.status == .localDraft {
+                guard protectedVaultStore.updateLocalFundingDraft(pricedVault) else { throw VaultFundingBuildError.walletStateChanged }
             }
             verifiedReview = VerifiedVaultFundingReview(
                 profileID: activeProfile.id,
@@ -7338,10 +7890,15 @@ private struct ReviewVaultFundingView: View {
                 securityDelay: vault.delaySummary,
                 verified: verified,
                 unsignedPSKB: pskb,
-                digest: digest
+                digest: digest,
+                selectedInputs: selectedUTXOs,
+                changeOutputs: verified.changeSompi > 0 ? [PlannedChangeOutput(addressIndex: reviewedChangeIndex,
+                    address: activeProfile.changeAddresses[reviewedChangeIndex], amountSompi: verified.changeSompi)] : [],
+                context: reviewContext,
+                approvedAddresses: vault.approvedAddresses, recoveryAddress: vault.recoveryAddress
             )
         } catch {
-            showBuildError(error.localizedDescription)
+            showBuildError(protectedVaultStore.storageError ?? error.localizedDescription)
         }
     }
 
@@ -7385,122 +7942,13 @@ private struct ReviewVaultFundingView: View {
         fundingPlan?.changeSompi ?? 0
     }
 
-    private var summaryCard: some View {
-        VStack(spacing: 0) {
-            reviewRow("Funding Wallet", value: profile.name)
-            Divider()
-            reviewRow("Selected Inputs", value: "\(selectedUTXOs.count)")
-            Divider()
-            reviewRow("Vault Deposit", value: formatKas(depositSompi))
-            Divider()
-            reviewRow("Funding Fee", value: requestedFeeSompi.map(formatKas) ?? "Unavailable")
-            Divider()
-            reviewRow("Wallet Change", value: formatKas(changeSompi))
-        }
-        .padding(.horizontal, 16)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-
-    private var vaultRulesCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            reviewRow("Security Delay", value: vault.delaySummary, verticalPadding: 8)
-            Divider()
-            reviewRow("Recovery Path", value: vault.recoveryPath?.rawValue ?? "Not set", verticalPadding: 8)
-        }
-        .padding(.horizontal, 16)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-
     private var feeCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Fee")
-                .font(.headline)
-
-            Picker("Fee", selection: $selectedFee) {
-                ForEach(feeChoices) { choice in
-                    Text(choice.title).tag(choice)
-                }
-            }
-            .pickerStyle(.segmented)
-
-            if selectedFee == .custom {
-                HStack(spacing: 10) {
-                    TextField("0", text: $customFeeText)
-                        .keyboardType(.decimalPad)
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                    Text(preferences.network.currencySymbol)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(12)
-                .background(
-                    Color(.tertiarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                )
-            }
-
-            Text(feeDescription)
-                .font(.caption)
-                .foregroundStyle(fundingPlan == nil ? .orange : .secondary)
-
-            if feeEstimate == nil, selectedFee != .custom, !isRefreshingFee {
-                Button("Refresh Fee Estimate", systemImage: "arrow.clockwise") {
-                    Task { await refreshFeeEstimate() }
-                }
-                .font(.caption.weight(.medium))
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(
-            Color(.secondarySystemGroupedBackground),
-            in: RoundedRectangle(cornerRadius: 15, style: .continuous)
-        )
-    }
-
-    private var vaultDetailsCards: some View {
-        VStack(spacing: 10) {
-            ForEach(Array(vault.approvedAddresses.enumerated()), id: \.offset) { index, address in
-                ProtectedVaultAddressDisplayCard(
-                    title: "Approved Address \(index + 1)",
-                    address: address,
-                    compact: true
-                )
-            }
-            if let recoveryAddress = vault.recoveryAddress {
-                ProtectedVaultAddressDisplayCard(title: "Recovery Address", address: recoveryAddress, compact: true)
-            }
-            if let vaultAddress = vault.vaultAddress {
-                ProtectedVaultAddressDisplayCard(title: "Vault Address", address: vaultAddress, compact: true)
-            }
-        }
-    }
-
-    private func detailSectionTitle(_ title: String) -> some View {
-        Text(title.uppercased())
-            .font(.subheadline)
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.leading, 4)
-            .padding(.bottom, -6)
-    }
-
-    private func reviewRow(_ title: String, value: String, verticalPadding: CGFloat = 13) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(title)
-            Spacer(minLength: 12)
-            Text(value)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.trailing)
-        }
-        .padding(.vertical, verticalPadding)
+        VaultFundingFeeCard(usesCustomFee: Binding(get: { selectedFee == .custom }, set: { selectedFee = $0 ? .custom : .normal }),
+            customFeeText: $customFeeText, feeSompi: requestedFeeSompi, feeError: feeEstimateError)
     }
 
     private func formatKas(_ sompi: UInt64) -> String {
-        let amount = Decimal(sompi) / Decimal(100_000_000)
-        return "\(amount.formatted()) \(preferences.network.currencySymbol)"
+        KasAmountFormat.transaction(sompi) + " " + (preferences.network.currencySymbol)
     }
 
     private var requestedFeeSompi: UInt64? {
@@ -7512,7 +7960,7 @@ private struct ReviewVaultFundingView: View {
               estimate.normalSompiPerGram > 0
         else { return nil }
 
-        if profile.network == KaspaNetwork.testnet10.rawValue {
+        if profile.network == preferences.network.rawValue {
             return protectedVaultNormalFeeEstimate(
                 estimate: estimate,
                 inputCount: selectedUTXOs.count
@@ -7549,21 +7997,7 @@ private struct ReviewVaultFundingView: View {
     }
 
     private func parseKasTextToSompi(_ text: String) -> UInt64? {
-        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: ",", with: ".")
-        let parts = raw.split(separator: ".", omittingEmptySubsequences: false)
-        guard !raw.isEmpty, !raw.contains("-"), !raw.lowercased().contains("e"),
-              parts.count <= 2, let whole = UInt64(parts[0]),
-              parts.allSatisfy({ $0.allSatisfy(\.isNumber) })
-        else { return nil }
-        let fractional = parts.count == 2 ? String(parts[1]) : ""
-        guard fractional.count <= 8 else { return nil }
-        let wholeResult = whole.multipliedReportingOverflow(by: 100_000_000)
-        guard !wholeResult.overflow else { return nil }
-        let padded = fractional.padding(toLength: 8, withPad: "0", startingAt: 0)
-        guard let fraction = UInt64(padded) else { return nil }
-        let total = wholeResult.partialValue.addingReportingOverflow(fraction)
-        return !total.overflow && total.partialValue > 0 ? total.partialValue : nil
+        KasAmountFormat.parse(text)
     }
 }
 
@@ -7585,6 +8019,11 @@ private struct VerifiedVaultFundingReview: Identifiable, Hashable {
     let feeMatchesInputOutputTotals: Bool
     let unsignedPSKB: String
     let digest: String
+    let selectedInputs: [WalletUTXO]
+    let changeOutputs: [PlannedChangeOutput]
+    let context: VaultRefreshCoordinator.Context?
+    let approvedAddresses: [String]
+    let recoveryAddress: String?
 
     init(
         profileID: UUID,
@@ -7594,8 +8033,17 @@ private struct VerifiedVaultFundingReview: Identifiable, Hashable {
         securityDelay: String,
         verified: VerifiedProtectedVaultFunding,
         unsignedPSKB: String,
-        digest: String
+        digest: String,
+        selectedInputs: [WalletUTXO] = [],
+        changeOutputs: [PlannedChangeOutput] = [],
+        context: VaultRefreshCoordinator.Context? = nil,
+        approvedAddresses: [String] = [], recoveryAddress: String? = nil
     ) {
+        self.selectedInputs = selectedInputs
+        self.changeOutputs = changeOutputs
+        self.context = context
+        self.approvedAddresses = approvedAddresses
+        self.recoveryAddress = recoveryAddress
         self.profileID = profileID
         self.vaultID = vaultID
         self.vaultAddress = vaultAddress
@@ -7613,6 +8061,9 @@ private struct VerifiedVaultFundingReview: Identifiable, Hashable {
         self.unsignedPSKB = unsignedPSKB
         self.digest = digest
     }
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
+
 }
 
 private struct VerifiedVaultFundingReviewView: View {
@@ -7623,9 +8074,11 @@ private struct VerifiedVaultFundingReviewView: View {
     @EnvironmentObject private var preferences: AppPreferences
     @EnvironmentObject private var walletStore: WalletStore
     @EnvironmentObject private var protectedVaultStore: ProtectedVaultStore
+    @EnvironmentObject private var syncService: WalletSyncService
     @State private var isCovenantScriptExpanded = false
+    @State private var isAdvancedExpanded = false
     @State private var showingM5Signing = false
-    @State private var showingFundingConfirmation = false
+    @State private var broadcastWarning: String?
     @State private var isAuthorizingFunding = false
     @State private var isBroadcastingTestnet = false
     @State private var fundingError: String?
@@ -7650,27 +8103,74 @@ private struct VerifiedVaultFundingReviewView: View {
                 .listRowBackground(Color.clear)
             }
 
-            if let covenantScriptHex = review.covenantScriptHex,
-               !covenantScriptHex.isEmpty {
-                Section("Covenant") {
-                    DisclosureGroup(
-                        "Show Covenant Script",
-                        isExpanded: $isCovenantScriptExpanded
-                    ) {
-                        Text(covenantScriptHex)
-                            .font(.caption2.monospaced())
-                            .textSelection(.enabled)
-                            .padding(.top, 8)
-                    }
-                    Text("This is the vault redeem script, not a private key. It defines the covenant spending rules committed by the vault address.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            ForEach(Array(review.approvedAddresses.enumerated()), id: \.offset) { index, address in
+                Section {
+                    ProtectedVaultAddressDisplayCard(title: "Approved Address \(index + 1)", address: address)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                }
+            }
+            if let recovery = review.recoveryAddress {
+                Section {
+                    ProtectedVaultAddressDisplayCard(title: "Recovery Address", address: recovery)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
                 }
             }
 
-            Section("Unsigned PSKB Fingerprint") {
-                LabeledContent("SHA-256", value: review.digest)
-                    .font(.caption2.monospaced())
+
+            Section {
+                Button {
+                    isAdvancedExpanded.toggle()
+                } label: {
+                    HStack {
+                        Text("Advanced").foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: isAdvancedExpanded ? "chevron.down" : "chevron.right")
+                            .foregroundStyle(.tint)
+                    }
+                }
+                .accessibilityValue(isAdvancedExpanded ? "Expanded" : "Collapsed")
+            }
+
+            if isAdvancedExpanded {
+                if let covenantScriptHex = review.covenantScriptHex, !covenantScriptHex.isEmpty {
+                    Section {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Covenant").font(.title3.weight(.semibold))
+                            DisclosureGroup("Show Covenant Script", isExpanded: $isCovenantScriptExpanded) {
+                                Text(covenantScriptHex)
+                                    .font(.caption2.monospaced())
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .modifier(AppAddressBubble())
+                                    .padding(.top, 8)
+                            }
+                            Text("This is the vault redeem script, not a private key. It defines the covenant spending rules committed by the vault address.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .modifier(AppCardSurface())
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                    }
+                }
+                Section {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Unsigned PSKB Fingerprint").font(.title3.weight(.semibold))
+                        Text("SHA-256").font(.body)
+                        Text(review.digest)
+                            .font(.caption2.monospaced())
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .modifier(AppAddressBubble())
+                    }
+                    .modifier(AppCardSurface())
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                }
             }
 
             Section {
@@ -7697,33 +8197,20 @@ private struct VerifiedVaultFundingReviewView: View {
             }
 
             Section {
-                Group {
-                  if preferences.network == .testnet10 {
-                    Button {
-                        showingFundingConfirmation = true
-                    } label: {
-                        if isBroadcastingTestnet {
-                            ProgressView().frame(maxWidth: .infinity)
-                        } else {
-                            Text("Fund Protected Vault")
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
+                VStack(spacing: 12) {
+                    Button("Sign Transaction") { showingM5Signing = true }
+                        .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 12)
+                    if CovenantNetworkPolicy.permitsLocalSigning(preferences.network), TestnetSeedStore.isStored(for: review.profileID) {
+                        Button {
+                            Task { await authorizeAndContinueFunding() }
+                        } label: {
+                            BroadcastTransactionLabel(isBusy: isBroadcastingTestnet || isAuthorizingFunding)
                                 .padding(.vertical, 12)
                         }
                     }
-                    .disabled(isBroadcastingTestnet || testnetTransactionID != nil)
-                  } else {
-                    Button {
-                        showingM5Signing = true
-                    } label: {
-                        Text("Continue to M5 Signing")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                    }
-                  }
                 }
                 .modifier(ProtectedVaultActionButtonModifier(isProtectedVault: true))
+                .disabled(isBroadcastingTestnet || isAuthorizingFunding || testnetTransactionID != nil)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
             }
@@ -7731,33 +8218,20 @@ private struct VerifiedVaultFundingReviewView: View {
                 Section { Text(fundingError).foregroundStyle(.red).font(.footnote) }
             }
         }
-        .navigationTitle("Verify PSKB")
+        .listSectionSpacing(12)
+        .navigationTitle("Review Transaction")
         .navigationBarTitleDisplayMode(.inline)
-        .alert("Confirm Vault Funding", isPresented: $showingFundingConfirmation) {
-            Button("Cancel", role: .cancel) { }
-            Button("Confirm & Authenticate") {
-                Task { await authorizeAndContinueFunding() }
-            }
-        } message: {
-            Text("You are about to deposit \(formatKas(review.depositSompi)) into this Protected Vault.\n\nDestination: \(review.vaultAddress)\n\nAuthenticate to continue.")
-        }
         .navigationDestination(isPresented: $showingM5Signing) {
             VerifiedSigningPreparationView(
-                review: signingReview,
-                protectedVaultMode: true,
-                onBroadcastComplete: { transactionID in
-                    protectedVaultStore.recordFundingBroadcast(
-                        id: review.vaultID,
-                        transactionID: transactionID
-                    )
+                review: signingReview, protectedVaultMode: true,
+                onVaultBroadcast: { signed in
+                    isBroadcastingTestnet = true
+                    defer { isBroadcastingTestnet = false }
+                    return try await broadcastSignedFunding(signed)
                 },
-                onComplete: {
-                    showingM5Signing = false
-                    NotificationCenter.default.post(
-                        name: .protectedVaultFundingCompleted,
-                        object: review.vaultID
-                    )
-                }
+                onVaultReviewChecks: { signed in try await verifySignedFundingReview(signed) },
+                onBroadcastComplete: { transactionID in onBroadcast(transactionID, broadcastWarning) },
+                onComplete: { showingM5Signing = false }
             )
         }
     }
@@ -7776,52 +8250,119 @@ private struct VerifiedVaultFundingReviewView: View {
             selectedInputsVerified: review.selectedInputsMatchDecodedPSKB,
             destinationVerified: review.vaultDepositMatches,
             changeVerified: review.changeOutputsMatchWallet,
-            feeVerified: review.feeMatchesInputOutputTotals
+            feeVerified: review.feeMatchesInputOutputTotals,
+            changeOutputs: review.changeOutputs
         )
     }
 
     private func formatKas(_ sompi: UInt64) -> String {
-        let amount = Decimal(sompi) / Decimal(100_000_000)
-        return "\(amount.formatted()) \(preferences.network.currencySymbol)"
+        KasAmountFormat.transaction(sompi) + " " + (preferences.network.currencySymbol)
     }
 
     @MainActor
-    private func signAndBroadcastTestnetFunding() async {
-        guard !isBroadcastingTestnet, preferences.network == .testnet10,
+    private func verifySignedFundingReview(_ signed: String) async throws -> [ProtectedVaultSecurityCheck] {
+        guard let context = review.context,
+              let profile = walletStore.profiles.first(where: { $0.id == review.profileID && $0.network == preferences.network.rawValue }),
               let vault = protectedVaultStore.vaults.first(where: { $0.id == review.vaultID }),
-              vault.recoveryAddress != nil, vault.recoveryPath != nil,
-              vault.vaultAddress == review.vaultAddress else { return }
+              let ownerIndex = vault.ownerDerivationIndex, let recovery = vault.recoveryAddress,
+              let recoveryPath = vault.recoveryPath,
+              vault.approvedAddresses == review.approvedAddresses,
+              vault.recoveryAddress == review.recoveryAddress else { throw VaultFundingBuildError.walletStateChanged }
+        try CovenantNetworkPolicy.requireCurrentReview(context,
+            current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+            accountID: review.profileID, selectedAccountID: walletStore.selectedProfileID)
+        let digest = SHA256.hash(data: Data(review.unsignedPSKB.utf8)).map { String(format: "%02x", $0) }.joined()
+        guard digest == review.digest else { throw KasSignerEngine.EngineError.javascript("The funding transaction changed. Prepare it again.") }
+        let unsigned = try await engine.summarizePSKB(review.unsignedPSKB, network: preferences.network)
+        let summary = try await engine.summarizePSKB(signed, network: preferences.network)
+        try SignedProtectedVaultFundingVerifier.verify(unsigned: unsigned, signed: summary)
+        let derived = try await engine.deriveProtectedVault(profile: profile, receiveIndex: ownerIndex,
+            approvedAddresses: vault.approvedAddresses, recoveryAddress: recovery,
+            emergencyAnytime: recoveryPath == .emergencyAnytime,
+            delayDAA: try engine.protectedVaultDelayDAA(vault), scriptVersion: vault.effectiveScriptVersion)
+        guard derived.redeemScriptHex.caseInsensitiveCompare(vault.redeemScriptHex ?? "") == .orderedSame,
+              derived.vaultAddress.caseInsensitiveCompare(review.vaultAddress) == .orderedSame else {
+            throw KasSignerEngine.EngineError.javascript("The saved vault rules changed. Prepare funding again.")
+        }
+        let plan = try ProtectedVaultFundingPlan(inputs: review.selectedInputs, depositSompi: review.depositSompi, feeSompi: review.feeSompi)
+        for change in review.changeOutputs {
+            guard profile.changeAddresses.indices.contains(change.addressIndex),
+                  profile.changeAddresses[change.addressIndex].caseInsensitiveCompare(change.address) == .orderedSame else {
+                throw VaultFundingBuildError.walletStateChanged
+            }
+        }
+        _ = try ProtectedVaultFundingVerifier.verify(summary: summary, plan: plan,
+            vaultAddress: derived.vaultAddress, expectedChangeAddress: review.changeOutputs.first?.address,
+            requiresExactFee: true)
+        try await engine.verifyStandardPSKBSignatures(signed)
+        _ = try await engine.finalizeSignedPSKB(signed)
+        await syncService.refresh(profile: profile, walletStore: walletStore, engine: engine,
+            preferences: preferences, force: true, includeTransactionHistory: false)
+        guard syncService.state == .connected, let current = syncService.snapshot?.utxos,
+              !review.selectedInputs.isEmpty,
+              review.selectedInputs.allSatisfy({ selected in current.contains { VaultLiveOutputVerifier.unchanged($0, reviewed: selected) } }) else {
+            throw KasSignerEngine.EngineError.javascript("The selected funding inputs changed. Prepare funding again.")
+        }
+        try Task.checkCancellation()
+        try CovenantNetworkPolicy.requireCurrentReview(context,
+            current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+            accountID: review.profileID, selectedAccountID: walletStore.selectedProfileID)
+        return [
+            .init(title: "Selected funding inputs are verified and unspent", passed: true),
+            .init(title: "Vault destination and deposit match", passed: true),
+            .init(title: "Wallet change verified", passed: true),
+            .init(title: "Fee matches signed input and output totals", passed: true),
+            .init(title: "Funding signatures verified", passed: true),
+            .init(title: "Covenant matches saved vault rules", passed: true)
+        ]
+    }
+
+    @MainActor
+    private func broadcastSignedFunding(_ signed: String) async throws -> String {
+        guard testnetTransactionID == nil else { throw VaultFundingBuildError.walletStateChanged }
+        guard protectedVaultStore.storageError == nil || protectedVaultStore.retryStorage() else {
+            throw KasSignerEngine.EngineError.javascript(protectedVaultStore.storageError ?? "Vault storage is unavailable.")
+        }
+        if protectedVaultStore.fundingAttempt(id: review.vaultID, type: .protected) == nil {
+            _ = try await verifySignedFundingReview(signed)
+        }
+        _ = try await protectedVaultStore.stageFundingBroadcast(id: review.vaultID, type: .protected, signed: signed,
+            network: preferences.network, amount: review.depositSompi, fee: review.feeSompi, engine: engine)
+        guard let context = review.context else { throw VaultFundingBuildError.walletStateChanged }
+        try CovenantNetworkPolicy.requireCurrentReview(context,
+            current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+            accountID: review.profileID, selectedAccountID: walletStore.selectedProfileID)
+        guard let profile = walletStore.profiles.first(where: { $0.id == review.profileID }) else { throw VaultFundingBuildError.walletStateChanged }
+        let txid = try await protectedVaultStore.submitFundingBroadcast(id: review.vaultID, type: .protected,
+            profile: profile, network: preferences.network, engine: engine, node: preferences.nodeConfiguration,
+            verifyContext: {
+                try CovenantNetworkPolicy.requireCurrentReview(context,
+                    current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+                    accountID: review.profileID, selectedAccountID: walletStore.selectedProfileID)
+            })
+        testnetTransactionID = txid
+        let vaultRecorded = protectedVaultStore.storageError == nil
+        let walletRecorded = walletStore.recordBroadcastedTransaction(profileID: review.profileID,
+            transactionID: txid, destination: review.vaultAddress, amountSompi: review.depositSompi,
+            feeSompi: review.feeSompi, committedChangeIndices: review.changeOutputs.map(\.addressIndex))
+        broadcastWarning = (!vaultRecorded || !walletRecorded)
+            ? "The transaction was broadcast, but its local record could not be saved. Keep transaction ID \(txid) and refresh before sending again."
+            : nil
+        return txid
+    }
+
+    @MainActor
+    private func signAndBroadcastVerifiedFunding() async {
+        guard !isBroadcastingTestnet, CovenantNetworkPolicy.permitsLocalSigning(preferences.network) else { return }
         isBroadcastingTestnet = true
         fundingError = nil
         defer { isBroadcastingTestnet = false }
         do {
-            let digest = SHA256.hash(data: Data(review.unsignedPSKB.utf8))
-                .map { String(format: "%02x", $0) }.joined()
-            guard digest == review.digest else {
-                throw KasSignerEngine.EngineError.javascript("Funding PSKB changed since review.")
-            }
             let mnemonic = try TestnetSeedStore.load(for: review.profileID)
             let signed = try await engine.signTestnet10FundingPSKB(review.unsignedPSKB, mnemonic: mnemonic)
-            let unsignedSummary = try await engine.summarizePSKB(review.unsignedPSKB, network: .testnet10)
-            let signedSummary = try await engine.summarizePSKB(signed, network: .testnet10)
-            try SignedProtectedVaultFundingVerifier.verify(unsigned: unsignedSummary, signed: signedSummary)
-            try await engine.verifyStandardPSKBSignatures(signed)
-            _ = try await engine.finalizeSignedPSKB(signed)
-            let txid = try await engine.broadcastSignedPSKB(signed, nodeConfiguration: preferences.nodeConfiguration)
-            let vaultRecorded = protectedVaultStore.recordFundingBroadcast(id: review.vaultID, transactionID: txid)
-            let walletRecorded = walletStore.recordBroadcastedTransaction(
-                profileID: review.profileID, transactionID: txid,
-                destination: review.vaultAddress, amountSompi: review.depositSompi,
-                feeSompi: review.feeSompi
-            )
-            testnetTransactionID = txid
-            let warning = (!vaultRecorded || !walletRecorded)
-                ? "The transaction was broadcast, but its local record could not be saved. Refresh the wallet and check the transaction ID before sending again."
-                : nil
-            onBroadcast(txid, warning)
-        } catch {
-            fundingError = error.localizedDescription
-        }
+            let txid = try await broadcastSignedFunding(signed)
+            onBroadcast(txid, broadcastWarning)
+        } catch { fundingError = error.localizedDescription }
     }
 
     @MainActor
@@ -7840,8 +8381,8 @@ private struct VerifiedVaultFundingReviewView: View {
             return
         }
 
-        if preferences.network == .testnet10 {
-            await signAndBroadcastTestnetFunding()
+        if CovenantNetworkPolicy.supports(preferences.network) {
+            await signAndBroadcastVerifiedFunding()
         } else {
             showingM5Signing = true
         }
@@ -8356,22 +8897,7 @@ struct SendUTXOSelectionView: View {
     }
 
     private func formatKas(sompi: UInt64) -> String {
-        let whole = sompi / 100_000_000
-        let fractional = sompi % 100_000_000
-        let symbol = profile.network == KaspaNetwork.testnet10.rawValue ? "TKAS" : "KAS"
-
-        guard fractional != 0 else {
-            return "\(whole) \(symbol)"
-        }
-
-        let fractionalText = String(format: "%08llu", fractional)
-            .replacingOccurrences(
-                of: "0+$",
-                with: "",
-                options: .regularExpression
-            )
-
-        return "\(whole).\(fractionalText) \(symbol)"
+        KasAmountFormat.transaction(sompi) + " " + (profile.network == KaspaNetwork.testnet10.rawValue ? "TKAS" : "KAS")
     }
 
     private func utxoTypeLabel(for utxo: WalletUTXO) -> String {
