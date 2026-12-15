@@ -40,7 +40,9 @@ pub fn prepare(wire: &str, wallet_json: &str, network: u8) -> Result<String, Str
         let script = output["scriptPublicKey"].as_str().ok_or("Missing output script")?;
         let (version, spk) = crate::pskt::parse_spk_hex(script)?;
         if version != 0 || !((spk.len()==34 && spk[0]==0x20 && spk[33]==0xac)
-            || (spk.len()==35 && spk[0]==0xaa && spk[1]==0x20 && spk[34]==0x87)) {
+            || (spk.len()==35 && spk[0]==0xaa && spk[1]==0x20 && spk[34]==0x87)
+            || (spk.len()==35 && spk[0]==0x21 && spk[34]==0xab
+                && k256::PublicKey::from_sec1_bytes(&spk[1..34]).is_ok())) {
             return Err("Unsupported network signing output".into());
         }
         let (chain, index) = resolve(output, script, &wallet, &account, true)?.unwrap_or((0,0));

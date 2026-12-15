@@ -42,6 +42,11 @@
 		F50000000000000000000002 /* KasSigner/Resources/PriceHistory/KaspaDailyUSD.csv in Resources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000004 /* KasSigner/Resources/PriceHistory/KaspaDailyUSD.csv */; };
 		F60000000000000000000001 /* KasSigner/Models/PortfolioCSVImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F60000000000000000000002 /* KasSigner/Models/PortfolioCSVImporter.swift */; };
 		F70000000000000000000001 /* KasSignerTests/WalletStoreUpdateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F70000000000000000000002 /* KasSignerTests/WalletStoreUpdateTests.swift */; };
+		ABCD00000000000000000001 = {isa = PBXBuildFile; fileRef = ABCD00000000000000000002; };
+		ABCD00000000000000000003 = {isa = PBXBuildFile; productRef = ABCD00000000000000000004; };
+		ABCD00000000000000000006 = {isa = PBXBuildFile; fileRef = ABCD00000000000000000007; };
+		ABCD00000000000000000008 = {isa = PBXBuildFile; fileRef = ABCD00000000000000000009; };
+		ABCD00000000000000000010 = {isa = PBXBuildFile; fileRef = ABCD00000000000000000011; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -92,6 +97,10 @@
 		F50000000000000000000004 /* KasSigner/Resources/PriceHistory/KaspaDailyUSD.csv */ = {isa = PBXFileReference; lastKnownFileType = text; path = KasSigner/Resources/PriceHistory/KaspaDailyUSD.csv; sourceTree = "<group>"; };
 		F60000000000000000000002 /* KasSigner/Models/PortfolioCSVImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KasSigner/Models/PortfolioCSVImporter.swift; sourceTree = "<group>"; };
 		F70000000000000000000002 /* KasSignerTests/WalletStoreUpdateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KasSignerTests/WalletStoreUpdateTests.swift; sourceTree = "<group>"; };
+		ABCD00000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KasSigner/Views/TangemExperiment.swift; sourceTree = "<group>"; };
+		ABCD00000000000000000007 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KasSigner/Models/TangemProofCodec.swift; sourceTree = "<group>"; };
+		ABCD00000000000000000009 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KasSignerTests/TangemProofTests.swift; sourceTree = "<group>"; };
+		ABCD00000000000000000011 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KasSigner/Models/TangemFundedTest.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -99,6 +108,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				ABCD00000000000000000003 /* TangemSdk in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -125,6 +135,9 @@
 			isa = PBXGroup;
 			children = (
 				99C00F46C73F5A82BA55B83E /* KasSigner/App/KasSignerApp.swift */,
+				ABCD00000000000000000002 /* TangemExperiment.swift */,
+				ABCD00000000000000000007 /* TangemProofCodec.swift */,
+				ABCD00000000000000000011 /* TangemFundedTest.swift */,
 				D936ECD50D8257028EDB129F /* KasSigner/Models/WalletProfile.swift */,
 				E73C7914B54456A1A9C4C06E /* KasSigner/Models/WalletStore.swift */,
 				E90000000000000000000002 /* KasSigner/Models/ProtectedVaultStore.swift */,
@@ -134,6 +147,7 @@
 				F60000000000000000000002 /* KasSigner/Models/PortfolioCSVImporter.swift */,
 				F40000000000000000000002 /* KasSignerTests/PortfolioCalculationsTests.swift */,
 				F70000000000000000000002 /* KasSignerTests/WalletStoreUpdateTests.swift */,
+				ABCD00000000000000000009 /* TangemProofTests.swift */,
 				F50000000000000000000003 /* KasSigner/Services/HistoricalPriceCache.swift */,
 				F50000000000000000000004 /* KasSigner/Resources/PriceHistory/KaspaDailyUSD.csv */,
 				0424D32272095A5F93D8BB20 /* KasSigner/Services/KasSignerEngine.swift */,
@@ -178,6 +192,7 @@
 			);
 			dependencies = (
 			);
+			packageProductDependencies = (ABCD00000000000000000004);
 			name = KasSigner;
 			productName = KasSigner;
 			productReference = 2E9D668BFA8F548D9470136C /* KasSigner.app */;
@@ -213,6 +228,9 @@
 				TargetAttributes = {
 					BE1F5D545907559CB2F5BAEB = {
 						CreatedOnToolsVersion = 16.0;
+						SystemCapabilities = {
+							com.apple.NearFieldCommunicationTagReading = { enabled = 1; };
+						};
 					};
 					F40000000000000000000007 = {
 						CreatedOnToolsVersion = 16.0;
@@ -230,6 +248,7 @@
 			);
 			mainGroup = E269E802453A5921AE36517E;
 			productRefGroup = A910BCA13E1B5F2FB1CE74D5 /* Products */;
+			packageReferences = (ABCD00000000000000000005);
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
@@ -265,6 +284,9 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				ABCD00000000000000000001 /* TangemExperiment.swift in Sources */,
+				ABCD00000000000000000006 /* TangemProofCodec.swift in Sources */,
+				ABCD00000000000000000010 /* TangemFundedTest.swift in Sources */,
 				EC947F3EB01353DF8160A659 /* KasSigner/App/KasSignerApp.swift in Sources */,
 				74F77A10AF9654CEACA20ADC /* KasSigner/Models/WalletProfile.swift in Sources */,
 				E2DBABBC2EB755738881D92B /* KasSigner/Models/WalletStore.swift in Sources */,
@@ -301,6 +323,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				ABCD00000000000000000008 /* TangemProofTests.swift in Sources */,
 				F40000000000000000000001 /* KasSignerTests/PortfolioCalculationsTests.swift in Sources */,
 				F70000000000000000000001 /* KasSignerTests/WalletStoreUpdateTests.swift in Sources */,
 			);
@@ -316,6 +339,16 @@
 		};
 /* End PBXTargetDependency section */
 
+/* Begin XCRemoteSwiftPackageReference section */
+		ABCD00000000000000000005 = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/tangem/tangem-sdk-ios";
+			requirement = {kind = revision; revision = 243d778811ca966b98c15807b1d45600a575a3aa; };
+		};
+/* End XCRemoteSwiftPackageReference section */
+/* Begin XCSwiftPackageProductDependency section */
+		ABCD00000000000000000004 = {isa = XCSwiftPackageProductDependency; package = ABCD00000000000000000005; productName = TangemSdk; };
+/* End XCSwiftPackageProductDependency section */
 /* Begin XCBuildConfiguration section */
 		955FCF893AE85857A281101E /* Debug */ = {
 			isa = XCBuildConfiguration;
@@ -343,6 +376,9 @@
 				DEVELOPMENT_TEAM = XGKP3E53F2;
 				ENABLE_TESTABILITY = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = KasSigner/ExperimentInfo.plist;
+				CODE_SIGN_ENTITLEMENTS = KasSigner/TangemExperiment.entitlements;
+				INFOPLIST_KEY_NFCReaderUsageDescription = "Verify Tangem addresses and test signatures.";
 				INFOPLIST_KEY_CADisableMinimumFrameDurationOnPhone = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "KasSigner-iOS";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
@@ -358,8 +394,8 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 7.1;
-				PRODUCT_BUNDLE_IDENTIFIER = org.kassigner.KasSigner.dev;
+				MARKETING_VERSION = 8.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.baileytripp.kassigner.tangemexperiment;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -415,6 +451,9 @@
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = XGKP3E53F2;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = KasSigner/ExperimentInfo.plist;
+				CODE_SIGN_ENTITLEMENTS = KasSigner/TangemExperiment.entitlements;
+				INFOPLIST_KEY_NFCReaderUsageDescription = "Verify Tangem addresses and test signatures.";
 				INFOPLIST_KEY_CADisableMinimumFrameDurationOnPhone = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "KasSigner-iOS";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
@@ -430,7 +469,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 7.1;
+				MARKETING_VERSION = 8.0;
 				PRODUCT_BUNDLE_IDENTIFIER = org.kassigner.KasSigner;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;

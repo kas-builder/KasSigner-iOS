@@ -1167,6 +1167,22 @@ private final class TestnetActivityFixtureProtocol: URLProtocol {
 
 @MainActor
 final class TestnetDiscoveryAndIndexerTests: XCTestCase {
+    func testTangemCoverageBatchesKeepLegacyDefaultsAndAllAddresses() throws {
+        let addresses = (0..<1024).map { "kaspatest:qyfixture\($0)" }
+        let legacy = try KaspaIndexerAPI.activityRequests(addresses: addresses, network: .testnet10)
+        let tangem = try KaspaIndexerAPI.activityRequests(addresses: addresses, network: .testnet10, batchSize: 50)
+        XCTAssertEqual(legacy.count, 5)
+        XCTAssertEqual(tangem.count, 21)
+        let flattened = try tangem.flatMap { request -> [String] in
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: request.httpBody!) as? [String: [String]])
+            let values = try XCTUnwrap(body["addresses"])
+            XCTAssertLessThanOrEqual(values.count, 50)
+            return values
+        }
+        XCTAssertEqual(flattened, addresses)
+        XCTAssertThrowsError(try KaspaIndexerAPI.activityRequests(addresses: addresses, network: .testnet10, batchSize: 0))
+    }
+
     private func session() -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [TestnetActivityFixtureProtocol.self]

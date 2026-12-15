@@ -192,6 +192,44 @@ enum UTXOCardDefault: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum AppTab: String, CaseIterable, Identifiable {
+    case wallet
+    case activity
+    case portfolio
+    case utxos
+    case settings
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .wallet: "Wallet"
+        case .activity: "Transactions"
+        case .portfolio: "Portfolio"
+        case .utxos: "UTXOs"
+        case .settings: "Settings"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .wallet: "wallet.pass"
+        case .activity: "clock.arrow.circlepath"
+        case .portfolio: "briefcase.fill"
+        case .utxos: "square.stack.3d.up"
+        case .settings: "gearshape"
+        }
+    }
+
+    static func restoredOrder(from values: [String]?) -> [Self] {
+        var seen = Set<Self>()
+        let saved = (values ?? []).compactMap(Self.init(rawValue:)).filter {
+            seen.insert($0).inserted
+        }
+        return saved + allCases.filter { !seen.contains($0) }
+    }
+}
+
 struct WalletPreferences: Codable, Equatable {
     var appearanceTheme: AppearanceTheme = .dark
     var kasBalanceDecimalPlaces: KasBalanceDecimalPlaces = .three
@@ -221,6 +259,14 @@ private struct WalletPreferencesDocument: Codable {
 
 @MainActor
 final class AppPreferences: ObservableObject {
+    // Tab layout is app-wide, independent of the selected wallet or network.
+    @Published private(set) var tabOrder: [AppTab] {
+        didSet { defaults.set(tabOrder.map(\.rawValue), forKey: Key.tabOrder) }
+    }
+    func moveTabs(from offsets: IndexSet, to destination: Int) {
+        tabOrder.move(fromOffsets: offsets, toOffset: destination)
+    }
+
     @Published var network: KaspaNetwork { didSet { saveGlobal() } }
     @Published var appearanceTheme: AppearanceTheme { didSet { saveWallet() } }
     @Published var kasBalanceDecimalPlaces: KasBalanceDecimalPlaces { didSet { saveWallet() } }
@@ -248,6 +294,7 @@ final class AppPreferences: ObservableObject {
     private var legacyPreferences = WalletPreferences()
 
     private enum Key {
+        static let tabOrder = "kassigner.tabOrder.v1"
         static let network = "kassigner.network.v1"
         static let appearanceTheme = "kassigner.appearanceTheme.v1"
         static let kasBalanceDecimalPlaces = "kassigner.kasBalanceDecimalPlaces.v1"
@@ -266,6 +313,7 @@ final class AppPreferences: ObservableObject {
     init(defaults: UserDefaults = .standard, storage: ProtectedWalletStorage = .shared) {
         self.defaults = defaults
         self.storage = storage
+        tabOrder = AppTab.restoredOrder(from: defaults.stringArray(forKey: Key.tabOrder))
         network = KaspaNetwork(rawValue: defaults.string(forKey: Key.network) ?? "") ?? .mainnet
         appearanceTheme = AppearanceTheme(
             rawValue: defaults.string(forKey: Key.appearanceTheme) ?? ""

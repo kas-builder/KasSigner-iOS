@@ -1329,6 +1329,14 @@ fn classify_output_script(spk: &[u8], network_prefix: &str) -> (String, Option<S
             Some(crate::address::encode_p2pk_address(&pk, network_prefix)),
         );
     }
+    if spk.len() == 35 && spk[0] == 0x21 && spk[34] == 0xab {
+        if let Ok(key) = <[u8;33]>::try_from(&spk[1..34]) {
+            if k256::PublicKey::from_sec1_bytes(&key).is_ok() {
+                return ("p2pk-ecdsa".into(), Some(crate::address::encode_ecdsa_address(&key, network_prefix)));
+            }
+        }
+    }
+
     ("unknown".into(), None)
 }
 

@@ -48,6 +48,8 @@ mod rpc;
 mod stealth;
 mod stealth_api;
 mod testnet_hot_wallet;
+pub mod tangem_test;
+pub mod tangem_send;
 mod vault_api;
 mod vault_policy;
 mod vault_discovery;
@@ -2060,7 +2062,7 @@ pub fn derive_protected_vault_pending_versioned(
 /// Decode a Kaspa address → JSON { version, payload_hex }
 #[wasm_bindgen]
 pub fn decode_address(addr: &str) -> Result<String, JsValue> {
-    let (version, payload) = address::decode_address(addr).map_err(|e| JsValue::from_str(&e))?;
+    let (version, payload) = address::decode_address_payload(addr).map_err(|e| JsValue::from_str(&e))?;
     let result = serde_json::json!({
         "version": version,
         "payload": hex::encode(payload),

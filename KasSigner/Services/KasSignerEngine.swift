@@ -58,10 +58,17 @@ enum StandardSendFee {
         return UInt64(fee)
     }
 
-    static func requiredFee(summary: PSKTSummary, rate: Double) -> UInt64? {
+    static func requiredFee(summary: PSKTSummary, rate: Double, tangemInputs: Bool = false) -> UInt64? {
         guard let inputs = summary.inputs, let outputs = summary.outputs,
               inputs.count == summary.inputCount, outputs.count == summary.outputCount,
-              inputs.allSatisfy({ $0.scriptHex?.count == 68 && $0.redeemScriptHex == nil }),
+              inputs.allSatisfy({ input in
+                  guard input.redeemScriptHex == nil else { return false }
+                  if tangemInputs {
+                      guard input.covenantID == nil, let script = input.scriptHex else { return false }
+                      return script.count == 70 && script.hasPrefix("21") && script.hasSuffix("ab") && script.allSatisfy(\.isHexDigit)
+                  }
+                  return input.scriptHex?.count == 68
+              }),
               outputs.allSatisfy({
                   guard let script = $0.scriptHex else { return false }
                   return !script.isEmpty && script.count.isMultiple(of: 2) && script.allSatisfy(\.isHexDigit)
@@ -647,19 +654,21 @@ final class KasSignerEngine: NSObject, ObservableObject {
 
     func buildUTXOSubscriptionRequest(
         address: String,
-        requestID: UInt64
+        requestID: UInt64,
+        tangem: Bool = false
     ) async throws -> Data {
         try await ensureReady()
 
         let result = try await webView.callAsyncJavaScript(
             """
             return Array.from(
-                window.kaspi.buildUTXOSubscriptionRequest(address, requestID)
+                window.kaspi.buildUTXOSubscriptionRequest(address, requestID, tangem)
             );
             """,
             arguments: [
                 "address": address,
-                "requestID": String(requestID)
+                "requestID": String(requestID),
+                "tangem": tangem
             ],
             in: nil,
             contentWorld: .page
@@ -703,6 +712,51 @@ final class KasSignerEngine: NSObject, ObservableObject {
             throw EngineError.invalidResponse
         }
         return Array(Set(matched)).sorted()
+    }
+
+    func tangemSendCall(_ operation: String, arguments: [String: Any]) async throws -> Any {
+        try await ensureReady()
+        let result = try await webView.callAsyncJavaScript(
+            """
+            try {
+                let value;
+                switch (operation) {
+                case "preflight": value = window.kaspi.tangemSendPreflight(args.wire, args.wallet); break;
+                case "prepare": value = await window.kaspi.tangemSendPrepare(args.wire, args.wallet, args.node); break;
+                case "verify": value = window.kaspi.tangemSendVerify(args.plan, args.signatures); break;
+                case "broadcast": value = await window.kaspi.tangemSendBroadcast(args.plan, args.signatures, args.node); break;
+                case "status": value = await window.kaspi.tangemSendStatus(args.plan, args.anchor, args.node); break;
+                default: throw new Error("Unknown Tangem send operation");
+                }
+                return {ok: true, value};
+            } catch (error) { return {ok: false, error: String(error?.message ?? error)}; }
+            """,
+            arguments: ["operation": operation, "args": arguments], in: nil, contentWorld: .page)
+        guard let envelope = result as? [String: Any] else { throw EngineError.invalidResponse }
+        guard envelope["ok"] as? Bool == true else {
+            throw EngineError.javascript(envelope["error"] as? String ?? "Tangem send failed.")
+        }
+        guard let value = envelope["value"] else { throw EngineError.invalidResponse }
+        return value
+    }
+
+    func prepareTangemSend(_ wire: String, profile: WalletProfile, node: [String: Any]) async throws -> (json: String, plan: TangemNormalSendPlan, anchor: String) {
+        guard profile.isTangemWallet, KaspaNetwork(rawValue: profile.network) != nil,
+              node["network"] as? String == profile.network else {
+            throw EngineError.javascript("Tangem account and node networks do not match.")
+        }
+        let wallet: [String: Any] = ["kpub": profile.kpub, "receive_addresses": profile.receiveAddresses,
+            "change_addresses": profile.changeAddresses, "next_receive_index": profile.nextReceiveIndex,
+            "next_change_index": profile.nextChangeIndex]
+        guard let raw = try await tangemSendCall("prepare", arguments: ["wire": wire, "wallet": wallet, "node": node]) as? String else {
+            throw EngineError.invalidResponse
+        }
+        guard let envelope = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: String],
+              let planJSON = envelope["plan"], let anchor = envelope["anchor"],
+              anchor.count == 64, anchor.allSatisfy(\.isHexDigit) else { throw EngineError.invalidResponse }
+        let plan = try JSONDecoder().decode(TangemNormalSendPlan.self, from: Data(planJSON.utf8))
+        try plan.validate(profile: profile, wire: wire)
+        return (planJSON, plan, anchor)
     }
 
     func importKpub(_ kpub: String, network: KaspaNetwork = .mainnet) async throws -> WalletImportResult {
@@ -796,6 +850,7 @@ final class KasSignerEngine: NSObject, ObservableObject {
         delayDAA: UInt64,
         scriptVersion: Int = 2
     ) async throws -> ProtectedVaultDescriptor {
+        guard !profile.isTangemWallet else { throw EngineError.javascript("Programmable UTXOs are not available for Tangem accounts yet.") }
         guard [KaspaNetwork.mainnet.rawValue, KaspaNetwork.testnet10.rawValue].contains(profile.network) else {
             throw EngineError.javascript(
                 "Unsupported vault network."
@@ -1071,6 +1126,13 @@ final class KasSignerEngine: NSObject, ObservableObject {
 
 
     func buildUnsignedPSKB(from draft: SendDraft) async throws -> String {
+        if draft.profile.isTangemWallet {
+            guard KaspaNetwork(rawValue: draft.profile.network) != nil,
+                  draft.profile.tangem?.accountPath == TangemProofAccount.accountPath,
+                  draft.profile.tangem?.cardID.isEmpty == false else {
+                throw EngineError.javascript("Unsupported Tangem signing account.")
+            }
+        }
         try await ensureReady()
 
         let wallet: [String: Any] = [
@@ -1169,6 +1231,9 @@ final class KasSignerEngine: NSObject, ObservableObject {
             )
         }
 
+        if draft.profile.isTangemWallet {
+            _ = try await tangemSendCall("preflight", arguments: ["wire": normalized.lowercased(), "wallet": wallet])
+        }
         return normalized.lowercased()
     }
 
@@ -2362,7 +2427,8 @@ final class KasSignerEngine: NSObject, ObservableObject {
             "receive_addresses": profile.receiveAddresses,
             "change_addresses": profile.changeAddresses,
             "next_receive_index": profile.nextReceiveIndex,
-            "next_change_index": profile.nextChangeIndex
+            "next_change_index": profile.nextChangeIndex,
+            "address_type": profile.isTangemWallet ? "ecdsa" : "schnorr"
         ]
 
         let result = try await webView.callAsyncJavaScript(
@@ -2397,7 +2463,8 @@ final class KasSignerEngine: NSObject, ObservableObject {
             "receive_addresses": [address],
             "change_addresses": [],
             "next_receive_index": 0,
-            "next_change_index": 0
+            "next_change_index": 0,
+            "address_type": (address.hasPrefix("kaspatest:qy") || address.hasPrefix("kaspa:qy")) ? "ecdsa" : "schnorr"
         ]
         let result = try await webView.callAsyncJavaScript(
             "return await window.kaspi.syncWallet(wallet, nodeConfig);",
@@ -2419,11 +2486,47 @@ final class KasSignerEngine: NSObject, ObservableObject {
         }
     }
 
+    private var tangemAddressPools: [String: WalletImportResult] = [:]
+
+    private func extendTangemAddresses(for profile: WalletProfile, receiveCount: Int, changeCount: Int) async throws -> WalletImportResult {
+        try await ensureReady()
+        let receiveTarget = profile.receiveAddresses.count + receiveCount
+        let changeTarget = profile.changeAddresses.count + changeCount
+        guard receiveTarget <= 10000, changeTarget <= 10000 else { throw EngineError.javascript("Address limit exceeded.") }
+        let cached = tangemAddressPools[profile.kpub]
+        let base = cached ?? WalletImportResult(kpub: profile.kpub, receiveAddresses: [], changeAddresses: [])
+        let pool: WalletImportResult
+        if base.receiveAddresses.count >= receiveTarget && base.changeAddresses.count >= changeTarget {
+            pool = base
+        } else {
+            let wallet: [String: Any] = ["kpub": profile.kpub, "receive_addresses": base.receiveAddresses, "change_addresses": base.changeAddresses]
+            let result = try await webView.callAsyncJavaScript(
+                "return window.kaspi.tangemExtendAddresses(wallet, receiveCount, changeCount);",
+                arguments: ["wallet": wallet, "receiveCount": max(0, receiveTarget - base.receiveAddresses.count),
+                    "changeCount": max(0, changeTarget - base.changeAddresses.count)], in: nil, contentWorld: .page)
+            guard let raw = result as? String else { throw EngineError.invalidResponse }
+            pool = try JSONDecoder().decode(WalletImportResult.self, from: Data(raw.utf8))
+        }
+        let derived = WalletImportResult(kpub: pool.kpub, receiveAddresses: Array(pool.receiveAddresses.prefix(receiveTarget)),
+            changeAddresses: Array(pool.changeAddresses.prefix(changeTarget)))
+        try validateExtendedAddresses(derived, original: profile, receiveCount: receiveCount, changeCount: changeCount)
+        tangemAddressPools[profile.kpub] = pool
+        return derived
+    }
+
     func extendAddresses(
         for profile: WalletProfile,
         receiveCount: Int = 20,
         changeCount: Int = 20
     ) async throws -> WalletImportResult {
+        if profile.isTangemWallet {
+            guard KaspaNetwork(rawValue: profile.network) != nil,
+                  profile.tangem?.accountPath == TangemProofAccount.accountPath,
+                  receiveCount >= 0, changeCount >= 0 else {
+                throw EngineError.javascript("Unsupported Tangem account configuration.")
+            }
+            return try await extendTangemAddresses(for: profile, receiveCount: receiveCount, changeCount: changeCount)
+        }
         try await ensureReady()
 
         let wallet: [String: Any] = [

@@ -167,8 +167,9 @@ struct AddWalletView: View {
         AccountDiscoveryPresentationModel
 
     private enum TestnetAccountType: String, CaseIterable {
-        case external = "M5/ Watch Only"
-        case local = "TN-10 Hot Wallet"
+        case external = "M5Stack Core S3"
+        case local = "Hot Wallet"
+        case tangem = "Tangem"
     }
     @State private var testnetAccountType: TestnetAccountType = .external
     @State private var walletName = ""
@@ -193,13 +194,16 @@ struct AddWalletView: View {
     var body: some View {
         NavigationStack {
             Form {
-                if preferences.network == .testnet10 {
-                    Section {
-                        Picker("Signing", selection: $testnetAccountType) {
+                Section {
+                    Picker("Signing", selection: $testnetAccountType) {
+                        if preferences.network == .testnet10 {
                             ForEach(TestnetAccountType.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        } else {
+                            Text(TestnetAccountType.external.rawValue).tag(TestnetAccountType.external)
+                            Text("Tangem").tag(TestnetAccountType.tangem)
                         }
-                        .disabled(isImporting)
                     }
+                    .disabled(isImporting)
                 }
                 if preferences.network == .testnet10 && testnetAccountType == .local {
                     Section("Testnet 10 Account") {
@@ -225,19 +229,24 @@ struct AddWalletView: View {
                 Section("Account") {
                     TextField("Account name", text: $walletName)
 
-                    TextField("Paste kpub", text: $kpub, axis: .vertical)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .lineLimit(4...8)
+                    if usesTangemImport {
+                        Button { importTangemAccount() } label: {
+                            Label("Scan Tangem Card", systemImage: "wave.3.right")
+                        }
+                        .disabled(!canImportTangem)
+                    } else {
+                        TextField("Paste kpub", text: $kpub, axis: .vertical)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .lineLimit(4...8)
 
-                    Button {
-                        isShowingScanner = true
-                    } label: {
-                        Label("Scan kpub", systemImage: "qrcode.viewfinder")
+                        Button { isShowingScanner = true } label: {
+                            Label("Scan kpub", systemImage: "qrcode.viewfinder")
+                        }
                     }
                 }
 
-                if preferences.network == .mainnet {
+                if preferences.network == .mainnet && !usesTangemImport {
                 Text("KasSigner stores watch-only public wallet data. It never requests or stores the seed phrase or private keys.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -256,7 +265,7 @@ struct AddWalletView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
-                        .disabled(preferences.network == .testnet10 && isImporting)
+                        .disabled((preferences.network == .testnet10 || usesTangemImport) && isImporting)
                 }
                 ToolbarItem(placement: .principal) {
                     Text("Add Account")
@@ -386,12 +395,20 @@ struct AddWalletView: View {
                 .interactiveDismissDisabled(testnetImport.isRunning || testnetImport.needsSeedCleanup)
             }
         }
-        .interactiveDismissDisabled(preferences.network == .testnet10 && (isImporting || testnetImport.isRunning))
+        .interactiveDismissDisabled((preferences.network == .testnet10 || usesTangemImport) && (isImporting || testnetImport.isRunning))
         .tint(teal)
     }
 
+    private var usesTangemImport: Bool {
+        testnetAccountType == .tangem
+    }
+
+    private var canImportTangem: Bool {
+        usesTangemImport && !isImporting && !walletName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var usesPublicImport: Bool {
-        preferences.network == .mainnet || testnetAccountType == .external
+        !usesTangemImport && (preferences.network == .mainnet || testnetAccountType == .external)
     }
 
     private var canImport: Bool {
@@ -538,6 +555,36 @@ struct AddWalletView: View {
         lastScannedFrame = ""
         isProcessingScan = false
         Task { try? await engine.resetQRDecoder() }
+    }
+
+    private func importTangemAccount() {
+        guard canImportTangem else { return }
+        isImporting = true
+        errorMessage = nil
+        // Dismiss the keyboard before Tangem presents its native NFC screens.
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        let network = preferences.network
+        let name = walletName.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task { @MainActor in
+            defer { isImporting = false }
+            do {
+                let profile = try await TangemAccountSetup.importAccount(name: name, network: network)
+                guard usesTangemImport, preferences.network == network else {
+                    throw TangemProofError.message("The account selection changed. Import again.")
+                }
+                if let existing = walletStore.profiles.first(where: {
+                    $0.network == network.rawValue && KpubQRPayload.sameTestnetAccount($0.kpub, profile.kpub)
+                }) {
+                    guard !walletStore.pendingAccountDeletionIDs.contains(existing.id) else {
+                        throw TangemProofError.message("Account cleanup is still pending.")
+                    }
+                    duplicateProfile = existing
+                    return
+                }
+                guard walletStore.add(profile) else { throw TangemProofError.message("Unable to save account.") }
+                dismiss()
+            } catch { errorMessage = error.localizedDescription }
+        }
     }
 
     private func importWallet() {

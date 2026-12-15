@@ -161,19 +161,20 @@ enum KaspaIndexerAPI {
         URL(string: network == .testnet10 ? "https://api-tn10.kaspa.org" : "https://api.kaspa.org")!
     }
 
-    static func activityRequests(addresses: [String], network: KaspaNetwork) throws -> [URLRequest] {
+    static func activityRequests(addresses: [String], network: KaspaNetwork, batchSize: Int = 250) throws -> [URLRequest] {
+        guard (1...250).contains(batchSize) else { throw TransactionHistoryError.invalidResponse }
         var seen = Set<String>()
         let addresses = addresses.map { $0.lowercased() }.filter { seen.insert($0).inserted }
         guard addresses.allSatisfy({ $0.hasPrefix(network.addressPrefix) }) else {
             throw TransactionHistoryError.invalidResponse
         }
-        return try stride(from: 0, to: addresses.count, by: 250).map { start in
+        return try stride(from: 0, to: addresses.count, by: batchSize).map { start in
             var request = URLRequest(url: baseURL(network: network).appending(path: "addresses/active"))
             request.httpMethod = "POST"
             request.timeoutInterval = 20
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONEncoder().encode(ActiveAddressRequest(
-                addresses: Array(addresses[start..<min(start + 250, addresses.count)])
+                addresses: Array(addresses[start..<min(start + batchSize, addresses.count)])
             ))
             return request
         }
@@ -444,7 +445,7 @@ struct TransactionHistoryClient: Sendable {
         guard !addresses.isEmpty else {
             return TransactionHistorySyncResult(transactions: [], graphs: [])
         }
-        let activeAddresses = try await activeAddresses(in: addresses, network: network).sorted()
+        let activeAddresses = try await activeAddresses(in: addresses, network: network, batchSize: profile.isTangemWallet ? 50 : 250).sorted()
         guard !activeAddresses.isEmpty else {
             return TransactionHistorySyncResult(transactions: [], graphs: [])
         }
@@ -673,9 +674,9 @@ struct TransactionHistoryClient: Sendable {
         )
     }
 
-    func activeAddresses(in addresses: [String], network: KaspaNetwork = .mainnet) async throws -> Set<String> {
+    func activeAddresses(in addresses: [String], network: KaspaNetwork = .mainnet, batchSize: Int = 250) async throws -> Set<String> {
         var active = Set<String>()
-        for request in try KaspaIndexerAPI.activityRequests(addresses: addresses, network: network) {
+        for request in try KaspaIndexerAPI.activityRequests(addresses: addresses, network: network, batchSize: batchSize) {
             try Task.checkCancellation()
             let expected = Set(try JSONDecoder().decode(ActiveAddressRequest.self, from: request.httpBody!).addresses)
             let (bytes, _) = try await data(for: request)
@@ -1283,6 +1284,7 @@ final class WalletSyncService: ObservableObject {
         task: Task<Void, Never>
     )?
     private var lastHistoricalDiscoveryAttempt: [UUID: Date] = [:]
+    private var tangemHistoricalRetryAfter: [UUID: Date] = [:]
     private var virtualBlueScoreRefreshInFlight = false
     private var lastVirtualBlueScoreAttempt: Date?
     private var latestObservedVirtualBlueScore: UInt64?
@@ -1364,6 +1366,8 @@ final class WalletSyncService: ObservableObject {
 
         let latest = walletStore.profiles.first(where: { $0.id == profile.id }) ?? profile
         let now = Date()
+        if !force, profile.isTangemWallet,
+           let retryAfter = tangemHistoricalRetryAfter[profile.id], now < retryAfter { return }
         if !force,
            let lastCheck = latest.lastHistoricalDiscoveryAt,
            now.timeIntervalSince(lastCheck) < 5 * 60 {
@@ -1408,7 +1412,8 @@ final class WalletSyncService: ObservableObject {
                 )
                 try Task.checkCancellation()
                 let active = try await self.transactionHistoryClient.activeAddresses(
-                    in: candidates.receiveAddresses + candidates.changeAddresses, network: network
+                    in: candidates.receiveAddresses + candidates.changeAddresses, network: network,
+                    batchSize: profile.isTangemWallet ? 50 : 250
                 )
                 try Task.checkCancellation()
                 guard self.activeProfileID == profile.id,
@@ -1429,6 +1434,7 @@ final class WalletSyncService: ObservableObject {
                 discovered.nextReceiveIndex = plan.nextReceiveIndex
                 discovered.nextChangeIndex = plan.nextChangeIndex
                 discovered.lastHistoricalDiscoveryAt = Date()
+                self.tangemHistoricalRetryAfter.removeValue(forKey: profile.id)
                 let normalizedActive = Set(active.map { $0.lowercased() })
                 discovered.earliestFreshReceiveIndex = discovered.receiveAddresses.firstIndex {
                     !normalizedActive.contains($0.lowercased())
@@ -1464,6 +1470,10 @@ final class WalletSyncService: ObservableObject {
             } catch {
                 guard self.activeProfileID == profile.id,
                       self.activeProfileGeneration == generation else { return }
+                if profile.isTangemWallet {
+                    // Back off from completion, so a slow failed request cannot immediately restart.
+                    self.tangemHistoricalRetryAfter[profile.id] = Date().addingTimeInterval(5 * 60)
+                }
                 self.historicalDiscoveryError = "Historical address coverage could not be checked. Cached addresses and current UTXOs remain available. Pull to refresh to retry."
             }
         }
@@ -2502,7 +2512,7 @@ final class WalletSyncService: ObservableObject {
                 try await engine.extendAddresses(for: profile, receiveCount: receiveCount, changeCount: changeCount)
             },
             activityLookup: { network, addresses in
-                return try await self.transactionHistoryClient.activeAddresses(in: addresses, network: network)
+                return try await self.transactionHistoryClient.activeAddresses(in: addresses, network: network, batchSize: profile.isTangemWallet ? 50 : 250)
             },
             progress: { progress in
                 self.initialDiscoveryProgress = progress
@@ -2722,6 +2732,7 @@ final class WalletSyncService: ObservableObject {
         isCheckingHistoricalAddresses = false
         historicalDiscoveryError = nil
         lastHistoricalDiscoveryAttempt.removeAll()
+        tangemHistoricalRetryAfter.removeAll()
         initialHistoryRun?.task.cancel()
         initialHistoryRun = nil
         transactionProgressStallTask?.cancel()

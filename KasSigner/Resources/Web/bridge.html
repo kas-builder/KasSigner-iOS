@@ -145,7 +145,7 @@
   try {
     post({ event: "status", message: "Loading KasSigner module…" });
     const runtimeVersion = "db218007d8f955c5";
-    const transactionRuntimeVersion = "571eeba995075ba7";
+    const transactionRuntimeVersion = "5e85cf57e639d48c";
     const module = await import(
       `./pkg/kassee_web.js?runtime=${runtimeVersion}`
     );
@@ -177,6 +177,10 @@
     });
 
     const requiredTransactionExports = [
+      "tangem_send_status",
+      "tangem_extend_addresses",
+      "tangem_utxo_subscribe_request",
+      "tangem_send_prepare", "tangem_send_check", "tangem_send_verify", "tangem_send_finalize", "tangem_send_broadcast",
       "vault_transaction_policy",
       "create_send_pskb_with_utxos",
       "create_protected_vault_funding_pskb_with_utxos",
@@ -253,22 +257,19 @@
     }
 
     function scriptPublicKeyForAddress(address) {
-      const decoded = JSON.parse(module.decode_address(String(address)));
+      const decoded = JSON.parse(transactionModule.decode_address(String(address)));
       const payload = String(decoded.payload ?? "");
-
-      if (!/^[0-9a-fA-F]{64}$/.test(payload)) {
+      const version = Number(decoded.version);
+      const expectedLength = version === 1 ? 66 : 64;
+      if (payload.length !== expectedLength || !/^[0-9a-fA-F]+$/.test(payload)) {
         throw new Error("Address decoder returned an invalid payload.");
       }
-
-      const payloadBytes = payload.match(/.{2}/g).map(byte => parseInt(byte, 16));
-
-      switch (Number(decoded.version)) {
-        case 0:
-          return [0x20, ...payloadBytes, 0xac];
-        case 8:
-          return [0xaa, 0x20, ...payloadBytes, 0x87];
-        default:
-          throw new Error("Unsupported Kaspa address version.");
+      const bytes = payload.match(/.{2}/g).map(byte => parseInt(byte, 16));
+      switch (version) {
+        case 0: return [0x20, ...bytes, 0xac];
+        case 1: return [0x21, ...bytes, 0xab];
+        case 8: return [0xaa, 0x20, ...bytes, 0x87];
+        default: throw new Error("Unsupported Kaspa address version.");
       }
     }
 
@@ -574,13 +575,7 @@
       },
 
       validateAddress(address) {
-        const runtime = String(address).trim().toLowerCase().startsWith("kaspatest:")
-          ? transactionModule : module;
-        return JSON.parse(
-          runtime.validate_kaspa_address(
-            String(address).trim()
-          )
-        );
+        return JSON.parse(transactionModule.validate_kaspa_address(String(address).trim()));
       },
 
       deriveProtectedVault(kpub, receiveIndex, approvedAddresses, recoveryAddress, delayDAA, emergencyAnytime, network = "mainnet", scriptVersion = 2) {
@@ -873,11 +868,11 @@
         transactionModule.reset_qr_decoder();
       },
 
-      buildUTXOSubscriptionRequest(address, requestID) {
-        return module.build_utxo_subscribe_request(
-          String(address),
-          BigInt(String(requestID))
-        );
+      buildUTXOSubscriptionRequest(address, requestID, tangem = false) {
+        if (tangem) {
+          return transactionModule.tangem_utxo_subscribe_request(String(address), BigInt(String(requestID)));
+        }
+        return module.build_utxo_subscribe_request(String(address), BigInt(String(requestID)));
       },
 
       async getFeeEstimate(nodeConfig) {
@@ -975,6 +970,33 @@
         return String(result.value);
       },
 
+      tangemExtendAddresses(wallet, receiveCount, changeCount) {
+        return transactionModule.tangem_extend_addresses(JSON.stringify(wallet), Number(receiveCount), Number(changeCount));
+      },
+      tangemSendPreflight(wire, wallet) {
+        return transactionModule.tangem_send_prepare(String(wire), JSON.stringify(wallet));
+      },
+      async tangemSendPrepare(wire, wallet, nodeConfig) {
+        const plan = this.tangemSendPreflight(wire, wallet);
+        if (!["mainnet", "testnet-10"].includes(nodeConfig?.network) || JSON.parse(plan).network !== nodeConfig.network) throw new Error("Tangem account and node networks do not match.");
+        const checked = await runWithNodeFailover(nodeConfig, resolved => transactionModule.tangem_send_check(plan, String(resolved.nodeURL)));
+        return JSON.stringify({plan, anchor: checked.value});
+      },
+      tangemSendVerify(plan, signatures) {
+        return transactionModule.tangem_send_verify(String(plan), String(signatures));
+      },
+      async tangemSendStatus(plan, anchor, nodeConfig) {
+        if (JSON.parse(plan).network !== nodeConfig?.network) throw new Error("Tangem account and node networks do not match.");
+        const checked = await runWithNodeFailover(nodeConfig,
+          resolved => transactionModule.tangem_send_status(String(plan), String(anchor), String(resolved.nodeURL)));
+        return checked.value;
+      },
+      async tangemSendBroadcast(plan, signatures, nodeConfig) {
+        if (!["mainnet", "testnet-10"].includes(nodeConfig?.network) || JSON.parse(plan).network !== nodeConfig.network) throw new Error("Tangem account and node networks do not match.");
+        // Submission is explicit and is never automatically retried.
+        const resolved = await resolveNode(nodeConfig);
+        return transactionModule.tangem_send_broadcast(String(plan), String(signatures), String(resolved.nodeURL));
+      },
       async syncWallet(wallet, nodeConfig) {
         const walletJSON = JSON.stringify(wallet);
         const syncResult = await runWithNodeFailover(
@@ -985,7 +1007,8 @@
               throw new Error("Resolved Kaspa node URL is empty.");
             }
 
-            const utxosJSON = await module.fetch_utxos(walletJSON, nodeURL);
+            const syncRuntime = wallet.address_type === "ecdsa" ? transactionModule : module;
+            const utxosJSON = await syncRuntime.fetch_utxos(walletJSON, nodeURL);
             return { nodeURL, utxosJSON };
           }
         );

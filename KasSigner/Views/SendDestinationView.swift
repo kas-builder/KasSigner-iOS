@@ -243,7 +243,11 @@ struct SendDestinationView: View {
         // P2SH scripts are one byte longer; the builder verifies the final scripts.
         let addresses = [destinationAddress] + additionalRecipients.map(\.address)
             + (sendMax ? [] : changeOutputs.map(\.address))
-        var lengths = addresses.map { $0.lowercased().hasPrefix("\(preferences.network.addressPrefix)p") ? 35 : 34 }
+        var lengths = addresses.map { address in
+            let normalized = address.lowercased()
+            return normalized.hasPrefix("\(preferences.network.addressPrefix)p")
+                || normalized.hasPrefix("\(preferences.network.addressPrefix)qy") ? 35 : 34
+        }
         while lengths.count < recipientCount + changeCount { lengths.append(34) }
         return StandardSendFee.estimate(inputCount: selectedUTXOs.count,
             outputScriptLengths: lengths, rate: rate)
@@ -923,7 +927,7 @@ struct SendDestinationView: View {
 
             let summary = try await engine.summarizePSKB(pskb, network: preferences.network)
 
-            guard let requiredFee = StandardSendFee.requiredFee(summary: summary, rate: freshFeeRate),
+            guard let requiredFee = StandardSendFee.requiredFee(summary: summary, rate: freshFeeRate, tangemInputs: activeProfile.isTangemWallet),
                   let actualFee = summary.feeSompi else {
                 showBuildError("Could not calculate the transaction fee. Try again.")
                 return
@@ -2211,6 +2215,9 @@ private struct VerifiedTransactionReviewView: View {
     @State private var isCheckingReviewFee = false
     @State private var reviewFeeErrorMessage: String?
     @State private var isBroadcastingTestnet = false
+    @State private var isScanningTangemCard = false
+    @State private var pendingTangemSubmission: TangemSubmissionCheckpoint?
+    @State private var confirmingTangemRetry = false
     @State private var testnetErrorMessage: String?
     @State private var testnetTransactionID: String?
     @State private var showingBroadcastSuccess = false
@@ -2221,6 +2228,10 @@ private struct VerifiedTransactionReviewView: View {
         green: 0.62,
         blue: 0.57
     )
+
+    private var usesTangemSigning: Bool {
+        walletStore.profiles.first(where: { $0.id == review.profileID })?.isTangemWallet == true
+    }
 
     private var usesLocalTestnetSigning: Bool {
         preferences.network == .testnet10 && walletStore.profiles.first(where: { $0.id == review.profileID })?.isLocalTestnetWallet == true
@@ -2233,7 +2244,7 @@ private struct VerifiedTransactionReviewView: View {
                     review: review
                 )
                 securityChecksCard
-                if preferences.network == .testnet10, let testnetErrorMessage {
+                if preferences.network == .testnet10 || usesTangemSigning, let testnetErrorMessage {
                     Text(testnetErrorMessage)
                         .font(.footnote)
                         .foregroundStyle(.red)
@@ -2241,7 +2252,16 @@ private struct VerifiedTransactionReviewView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 }
-                if !usesLocalTestnetSigning {
+                if usesTangemSigning, let checkpoint = pendingTangemSubmission {
+                    HStack {
+                        Button("Check Submission") { Task { await recoverTangemSubmission(checkpoint, retry: false) } }
+                        Spacer()
+                        Button("Retry Submission") { confirmingTangemRetry = true }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isBroadcastingTestnet)
+                }
+                if !usesLocalTestnetSigning && !usesTangemSigning {
                     continueButton
                 }
             }
@@ -2253,7 +2273,33 @@ private struct VerifiedTransactionReviewView: View {
         .navigationTitle("Review Transaction")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
-        .onDisappear { signingSessionID = UUID() }
+        .onDisappear {
+            if !isScanningTangemCard { signingSessionID = UUID() }
+        }
+        .navigationBarBackButtonHidden(usesTangemSigning && isBroadcastingTestnet)
+        .task(id: review.id) {
+            guard usesTangemSigning, let profile = walletStore.profiles.first(where: { $0.id == review.profileID }) else { return }
+            do {
+                if let checkpoint = try TangemSubmissionStore.pending(profile: profile, outpoints: review.selectedOutpoints) {
+                    pendingTangemSubmission = checkpoint
+                    testnetTransactionID = checkpoint.transactionID
+                    testnetErrorMessage = "Previous submission status is uncertain. Transaction: " + checkpoint.transactionID
+                }
+            } catch { testnetErrorMessage = error.localizedDescription }
+        }
+        .confirmationDialog("Retry Previous Submission?", isPresented: $confirmingTangemRetry, titleVisibility: .visible) {
+            if let checkpoint = pendingTangemSubmission {
+                Button("Retry Submission") { Task { await recoverTangemSubmission(checkpoint, retry: true) } }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            if let checkpoint = pendingTangemSubmission {
+                let recipients = checkpoint.recipients.isEmpty
+                    ? "To: \(checkpoint.destination)\nAmount: \(formatKas(checkpoint.amount))"
+                    : checkpoint.recipients.map { "\($0.address)\n\(formatKas($0.amount))" }.joined(separator: "\n\n")
+                Text(recipients + "\nFee: \(formatKas(checkpoint.fee))")
+            }
+        }
         .toolbar {
             if preferences.network == .testnet10 {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -2262,7 +2308,9 @@ private struct VerifiedTransactionReviewView: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            if usesLocalTestnetSigning {
+            if usesTangemSigning {
+                tangemBroadcastButton
+            } else if usesLocalTestnetSigning {
                 testnetBroadcastButton
             }
         }
@@ -2399,6 +2447,38 @@ private struct VerifiedTransactionReviewView: View {
         }
     }
 
+    private var tangemBroadcastButton: some View {
+        Button {
+            Task { await signAndBroadcastTangem() }
+        } label: {
+            Group {
+                if isBroadcastingTestnet { ProgressView() }
+                else { Text("Sign & Broadcast with Tangem").font(.headline) }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(isBroadcastingTestnet || testnetTransactionID != nil
+            || !review.selectedInputsVerified || !review.destinationVerified || !review.changeVerified || !review.feeVerified)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(.ultraThinMaterial)
+    }
+
+    private func refreshedTangemFeeError(node: [String: Any]) async -> String? {
+        do {
+            guard let network = KaspaNetwork(rawValue: node["network"] as? String ?? "") else { return "Unsupported Tangem network." }
+            let estimate = try await engine.getFeeEstimate(nodeConfiguration: node)
+            let summary = try await engine.summarizePSKB(review.unsignedPSKB, network: network)
+            guard let fee = StandardSendFee.requiredFee(summary: summary,
+                rate: review.usesExactFee ? 0 : estimate.normalSompiPerGram, tangemInputs: true) else {
+                return "Could not verify the transaction fee. Go back and try again."
+            }
+            return review.feeSompi < fee ? "Fee too low. Required: \(fee) sompi. Go back to update the transaction." : nil
+        } catch { return "Could not update the network fee. Try again." }
+    }
+
     private var testnetBroadcastButton: some View {
         VStack(spacing: 10) {
             Button {
@@ -2454,6 +2534,204 @@ private struct VerifiedTransactionReviewView: View {
         KasAmountFormat.transaction(sompi) + " " + (preferences.network.currencySymbol)
     }
 
+    @MainActor
+    private func recoverTangemSubmission(_ checkpoint: TangemSubmissionCheckpoint, retry: Bool) async {
+        guard !isBroadcastingTestnet, let profile = walletStore.profiles.first(where: { $0.id == review.profileID }),
+              profile.isTangemWallet else { return }
+        isBroadcastingTestnet = true
+        testnetErrorMessage = nil
+        defer { isBroadcastingTestnet = false }
+        let node = preferences.nodeConfiguration
+        let sessionID = signingSessionID
+        let context = VaultRefreshCoordinator.Context(network: preferences.network.rawValue, node: node)
+        func verifyContext() throws {
+            try CovenantNetworkPolicy.requireCurrentReview(context,
+                current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+                accountID: profile.id, selectedAccountID: walletStore.selectedProfileID)
+            guard signingSessionID == sessionID, walletStore.selectedProfileID == profile.id,
+                  checkpoint.network == preferences.network.rawValue, checkpoint.network == profile.network,
+                  checkpoint.accountIdentity == profile.stableIdentity,
+                  walletStore.profiles.contains(where: { $0.id == profile.id && $0.kpub == profile.kpub && $0.tangem == profile.tangem }),
+                  node["network"] as? String == preferences.network.rawValue else {
+                throw SendVerificationError.walletStateChanged
+            }
+        }
+        do {
+            try verifyContext()
+            let plan = try JSONDecoder().decode(TangemNormalSendPlan.self, from: Data(checkpoint.planJSON.utf8))
+            try plan.validate(profile: profile, wire: plan.wire)
+            guard plan.transaction_id == checkpoint.transactionID, plan.fee == checkpoint.fee else { throw SendVerificationError.integrityCheckFailed }
+            let signaturesJSON = String(decoding: try JSONEncoder().encode(checkpoint.signatures), as: UTF8.self)
+            let accepted: Bool
+            do {
+                accepted = try await engine.tangemSendCall("status", arguments: ["plan": checkpoint.planJSON, "anchor": checkpoint.anchor, "node": node]) as? Bool == true
+            } catch {
+                // An explicit exact-transaction retry can still use fresh input/network
+                // checks if the old status anchor is no longer available on this node.
+                guard retry else { throw error }
+                accepted = false
+            }
+            try verifyContext()
+            if !accepted {
+                guard retry else {
+                    testnetErrorMessage = "Not confirmed yet. Transaction: " + checkpoint.transactionID
+                    return
+                }
+                guard let id = try await TransactionBroadcastAuthorization.run(verifyContext: verifyContext,
+                    authorize: { await appLockService.authorizeTransactionBroadcast() },
+                    broadcast: {
+                        guard let id = try await engine.tangemSendCall("broadcast", arguments: ["plan": checkpoint.planJSON, "signatures": signaturesJSON, "node": node]) as? String,
+                              id == checkpoint.transactionID else { throw SendVerificationError.integrityCheckFailed }
+                        return id
+                    }), id == checkpoint.transactionID else { return }
+            }
+            try verifyContext()
+            testnetTransactionID = checkpoint.transactionID
+            guard walletStore.recordBroadcastedTransaction(profileID: profile.id, transactionID: checkpoint.transactionID,
+                destination: checkpoint.destination, amountSompi: checkpoint.amount, feeSompi: checkpoint.fee,
+                committedChangeIndices: checkpoint.changeIndices) else {
+                testnetErrorMessage = "Transaction submitted, but local state could not be saved. Refresh before sending again."
+                return
+            }
+            try TangemSubmissionStore.acknowledge(checkpoint)
+            pendingTangemSubmission = nil
+            showingBroadcastSuccess = true
+            await syncService.refresh(profile: profile, walletStore: walletStore, engine: engine,
+                preferences: preferences, force: true, includeTransactionHistory: false)
+        } catch { testnetErrorMessage = "Check transaction \(checkpoint.transactionID). " + error.localizedDescription }
+    }
+
+    @MainActor
+    private func signAndBroadcastTangem() async {
+        guard !isBroadcastingTestnet, testnetTransactionID == nil,
+              let profile = walletStore.profiles.first(where: {
+                  $0.id == review.profileID && $0.network == preferences.network.rawValue && $0.isTangemWallet
+              }) else { return }
+        let network = preferences.network
+        isBroadcastingTestnet = true
+        testnetErrorMessage = nil
+        defer { isBroadcastingTestnet = false }
+        let sessionID = signingSessionID
+        let node = preferences.nodeConfiguration
+        let context = VaultRefreshCoordinator.Context(network: preferences.network.rawValue, node: node)
+        func verifyContext() throws {
+            guard signingSessionID == sessionID else { throw ExternalVaultDiscoveryError.changedDuringRefresh }
+            try CovenantNetworkPolicy.requireCurrentReview(context,
+                current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+                accountID: review.profileID, selectedAccountID: walletStore.selectedProfileID)
+            guard walletStore.profiles.contains(where: { $0.id == profile.id && $0.kpub == profile.kpub && $0.isTangemWallet && $0.tangem == profile.tangem }) else {
+                throw SendVerificationError.walletStateChanged
+            }
+        }
+        do {
+            try verifyContext()
+            if let checkpoint = try TangemSubmissionStore.pending(profile: profile, outpoints: review.selectedOutpoints) {
+                pendingTangemSubmission = checkpoint
+                testnetTransactionID = checkpoint.transactionID
+                testnetErrorMessage = "Previous submission status is uncertain. Transaction: " + checkpoint.transactionID
+                return
+            }
+            let feeError = await refreshedTangemFeeError(node: node)
+            try verifyContext()
+            if let feeError { testnetErrorMessage = feeError; return }
+            let digest = SHA256.hash(data: Data(review.unsignedPSKB.utf8))
+                .map { String(format: "%02x", $0) }.joined()
+            guard digest == review.verifiedDigest,
+                  review.selectedInputsVerified, review.destinationVerified,
+                  review.changeVerified, review.feeVerified else {
+                throw SendVerificationError.integrityCheckFailed
+            }
+            // The Tangem plan checks the selected live inputs directly. A whole-wallet
+            // discovery pass here repeats that work and can block on unrelated history.
+            let unsigned = try await engine.summarizePSKB(review.unsignedPSKB, network: network)
+            try verifyContext()
+            let prepared = try await engine.prepareTangemSend(review.unsignedPSKB, profile: profile, node: node)
+            try verifyContext()
+            guard prepared.plan.fee == review.feeSompi,
+                  Set(prepared.plan.inputs.map { $0.id.lowercased() }) == Set(review.selectedOutpoints.map { $0.lowercased() }) else {
+                throw SendVerificationError.integrityCheckFailed
+            }
+            isScanningTangemCard = true
+            let signatures: [String]
+            do {
+                signatures = try await TangemAccountSetup.sign(plan: prepared.plan, profile: profile, wire: review.unsignedPSKB)
+                isScanningTangemCard = false
+            } catch {
+                isScanningTangemCard = false
+                throw error
+            }
+            try verifyContext()
+            let signaturesJSON = String(decoding: try JSONEncoder().encode(signatures), as: UTF8.self)
+            guard try await engine.tangemSendCall("verify", arguments: ["plan": prepared.json, "signatures": signaturesJSON]) as? Bool == true else {
+                throw TangemProofError.message("Tangem signature verification failed.")
+            }
+            try verifyContext()
+            if let feeError = await refreshedTangemFeeError(node: node) { testnetErrorMessage = feeError; return }
+            try verifyContext()
+            let signedSummary = unsigned
+            guard let txid = try await TransactionBroadcastAuthorization.run(verifyContext: verifyContext,
+                // The fresh card session and verified signatures above authorize this exact review.
+                // Saved-transaction retries retain their separate app authentication.
+                authorize: { true },
+                broadcast: {
+                    let checkpoint = TangemSubmissionCheckpoint(accountIdentity: profile.stableIdentity, network: profile.network,
+                        transactionID: prepared.plan.transaction_id, planJSON: prepared.json, signatures: signatures,
+                        anchor: prepared.anchor, outpoints: review.selectedOutpoints, destination: review.destination,
+                        amount: review.recipientTotalSompi, fee: review.feeSompi, changeIndices: review.changeOutputs.map(\.addressIndex),
+                        recipients: review.recipients.map { .init(address: $0.address, amount: $0.amountSompi) })
+                    try TangemSubmissionStore.save(checkpoint)
+                    pendingTangemSubmission = checkpoint
+                    testnetTransactionID = prepared.plan.transaction_id
+                    guard let id = try await engine.tangemSendCall("broadcast", arguments: ["plan": prepared.json, "signatures": signaturesJSON, "node": node]) as? String,
+                          id == prepared.plan.transaction_id else { throw TangemProofError.message("Unexpected transaction ID.") }
+                    return id
+                }) else {
+                testnetErrorMessage = appLockService.authenticationError.map {
+                    "Authentication failed: \($0)"
+                } ?? "Authentication is required to broadcast this transaction."
+                return
+            }
+            testnetTransactionID = txid
+            let labelsForBroadcast = review.labelAssignment.flatMap {
+                BroadcastLabelAssignment.make(profile: $0.profile, draft: $0.draft,
+                                              changeOutputs: $0.changeOutputs, outputs: signedSummary.outputs ?? [])
+            }
+            coinControlStore.saveBroadcastLabels(labelsForBroadcast, transactionID: txid)
+            let recorded = walletStore.recordBroadcastedTransaction(
+                profileID: review.profileID, transactionID: txid,
+                destination: review.recipients.count == 1
+                    ? review.destination : "\(review.recipients.count) Destinations",
+                amountSompi: review.recipientTotalSompi, feeSompi: review.feeSompi,
+                committedChangeIndices: review.changeOutputs.map(\.addressIndex)
+            )
+            guard recorded else {
+                testnetErrorMessage = "Broadcast succeeded, but the local change-address state was not saved. Refresh before sending again."
+                return
+            }
+            if let checkpoint = pendingTangemSubmission {
+                try TangemSubmissionStore.acknowledge(checkpoint)
+                pendingTangemSubmission = nil
+            }
+            if let onTestnetBroadcast {
+                onTestnetBroadcast(txid)
+            } else {
+                showingBroadcastSuccess = true
+            }
+            if context == .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration), walletStore.selectedProfileID == profile.id {
+                await syncService.refresh(profile: profile, walletStore: walletStore,
+                    engine: engine, preferences: preferences, force: true,
+                    includeTransactionHistory: false)
+            }
+        } catch {
+            if let id = testnetTransactionID {
+                testnetErrorMessage = "Submission failed or is uncertain. Check transaction \(id) before retrying. " + error.localizedDescription
+                return
+            }
+            testnetErrorMessage = error is ExternalVaultDiscoveryError
+                ? "The account or network changed. Go back and review this transaction again."
+                : StandardSendFee.errorMessage(error.localizedDescription)
+        }
+    }
     @MainActor
     private func signAndBroadcastTestnet() async {
         guard !isBroadcastingTestnet, testnetTransactionID == nil, preferences.network == .testnet10,

@@ -149,6 +149,12 @@ struct SettingsView: View {
                         Text("Currency")
                     }
 
+                    NavigationLink {
+                        TabsSettingsView()
+                    } label: {
+                        Text("Tabs")
+                    }
+
                     Picker("Explorer", selection: $preferences.explorer) {
                         ForEach(ExplorerChoice.allCases) { explorer in
                             Text(explorer.title).tag(explorer)
@@ -170,8 +176,6 @@ struct SettingsView: View {
                     }
                 } header: {
                     Text("Preferences")
-                } footer: {
-                    Text("Checks each displayed receive address using the selected network's public API to determine whether it is fresh or has been used.")
                 }
                 .disabled(walletStore.selectedProfile == nil)
 
@@ -257,13 +261,7 @@ struct SettingsView: View {
                     } header: {
                         Text("Address Derivation")
                     } footer: {
-                        Text("Extends the watch-only receive and change address pools from the imported kpub. Private keys remain on the signing device.")
-                    }
-                }
-
-                Section {
-                    NavigationLink("Saved Wallet Settings") {
-                        SavedWalletSettingsView()
+                        Text("Extends the watch-only receive and change address pools from the imported kpub.")
                     }
                 }
 
@@ -290,12 +288,6 @@ struct SettingsView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(SubtlePressButtonStyle())
-
-                    NavigationLink {
-                        DonateView()
-                    } label: {
-                        Text("Donate")
-                    }
                 }
             }
             .sheet(isPresented: Binding(
@@ -699,6 +691,24 @@ private struct AccountReorderView: View {
     }
 }
 
+private struct TabsSettingsView: View {
+    @EnvironmentObject private var preferences: AppPreferences
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(preferences.tabOrder) { tab in
+                    Text(tab.title)
+                }
+                .onMove(perform: preferences.moveTabs)
+            }
+        }
+        .environment(\.editMode, .constant(.active))
+        .navigationTitle("Tabs")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
 private struct OtherSettingsView: View {
     @EnvironmentObject private var preferences: AppPreferences
     @EnvironmentObject private var priceService: PriceService
@@ -806,75 +816,6 @@ private struct OtherSettingsView: View {
                 .foregroundStyle(.orange)
                 .multilineTextAlignment(.trailing)
         }
-    }
-}
-
-private struct DonateView: View {
-    private let donationAddress =
-        "kaspa:qqpzpn5e7enn2ylfdxvlwtm3829gn6j9z9dnnmcsw5arkgnurktty6ulgzkfk"
-
-    @EnvironmentObject private var copyFeedbackCenter: CopyFeedbackCenter
-
-    var body: some View {
-        ScrollView {
-            VStack(spacing: 22) {
-                Button {
-                    copyDonationAddress()
-                } label: {
-                    SharedQRCodeView(payload: donationAddress)
-                }
-                .buttonStyle(SubtlePressButtonStyle())
-                .accessibilityLabel("Donation address QR code")
-                .accessibilityHint("Copies the full donation address")
-
-                HStack(spacing: 12) {
-                    Button {
-                        copyDonationAddress()
-                    } label: {
-                        Text(twoLineDonationAddress)
-                            .font(.body.monospaced())
-                            .foregroundStyle(.primary)
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(SubtlePressButtonStyle())
-                    .accessibilityLabel(donationAddress)
-                    .accessibilityHint("Copies the full donation address")
-
-                    Button {
-                        copyDonationAddress()
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                            .font(.title3.weight(.semibold))
-                            .frame(width: 44, height: 44)
-                    }
-                    .buttonStyle(SubtlePressButtonStyle())
-                    .accessibilityLabel("Copy donation address")
-                }
-                .modifier(AppAddressBubble())
-            }
-            .padding()
-        }
-        .background(Color(.systemGroupedBackground))
-        .navigationTitle("Donate")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private var twoLineDonationAddress: String {
-        let midpoint = donationAddress.index(
-            donationAddress.startIndex,
-            offsetBy: donationAddress.count / 2
-        )
-        return String(donationAddress[..<midpoint])
-            + "\n"
-            + String(donationAddress[midpoint...])
-    }
-
-    private func copyDonationAddress() {
-        UIPasteboard.general.string = donationAddress
-        copyFeedbackCenter.showCopied(donationAddress)
     }
 }
 

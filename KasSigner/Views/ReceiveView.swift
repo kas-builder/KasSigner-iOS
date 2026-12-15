@@ -226,7 +226,7 @@ struct ReceiveView: View {
                     Button {
                         copyCurrentAddress()
                     } label: {
-                        Text(twoLineAddress)
+                        Text(currentAddress)
                             .font(.body.monospaced())
                             .foregroundStyle(.primary)
                             .multilineTextAlignment(.center)
@@ -397,15 +397,6 @@ struct ReceiveView: View {
                 >= currentAddresses.count
         }
         return selectedAddressIndex + 1 >= currentAddresses.count
-    }
-
-    private var twoLineAddress: String {
-        guard !currentAddress.isEmpty else { return "" }
-        let midpoint = currentAddress.index(
-            currentAddress.startIndex,
-            offsetBy: currentAddress.count / 2
-        )
-        return String(currentAddress[..<midpoint]) + "\n" + String(currentAddress[midpoint...])
     }
 
     private var addressUsageTaskID: String {

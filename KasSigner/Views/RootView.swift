@@ -281,13 +281,7 @@ final class AccountDiscoveryPresentationModel: ObservableObject {
 }
 
 struct RootView: View {
-    private enum Tab: Hashable {
-        case wallet
-        case activity
-        case portfolio
-        case utxos
-        case settings
-    }
+    private typealias Tab = AppTab
 
     @EnvironmentObject private var walletStore: WalletStore
     @EnvironmentObject private var engine: KasSignerEngine
@@ -311,12 +305,31 @@ struct RootView: View {
     @State private var notificationRefreshRequested = false
     @State private var automaticallyRefreshedHistoryProfileID: UUID?
 
+    // Recreate the complete tab container when the account context changes.
+    // Resetting individual NavigationStacks inside a retained TabView can leave
+    // UIKit navigation items attached to the previous navigation bar.
+    // Shared stores and saved preferences keep their existing identity.
+    private var tabNavigationContext: String {
+        "\(preferences.network.rawValue)-\(walletStore.selectedProfileID?.uuidString ?? "no-profile")"
+    }
+
     private var tabs: some View {
         TabView(selection: $selectedTab) {
-            WalletHomeView()
-                .tag(Tab.wallet)
-                .tabItem { Label("Wallet", systemImage: "wallet.pass") }
+            ForEach(preferences.tabOrder) { tab in
+                tabContent(tab)
+                    .tag(tab)
+                    .tabItem { Label(tab.title, systemImage: tab.systemImage) }
+            }
+        }
+        .id(tabNavigationContext)
+    }
 
+    @ViewBuilder
+    private func tabContent(_ tab: AppTab) -> some View {
+        switch tab {
+        case .wallet:
+            WalletHomeView()
+        case .activity:
             ActivityView(onRetryInitialHistory: {
                 if let profile = walletStore.selectedProfile,
                    await syncService.retryInitialHistoryPersistenceIfNeeded(
@@ -327,22 +340,14 @@ struct RootView: View {
                 }
                 await refreshAfterLaunchOrActivation()
             })
-                .tag(Tab.activity)
-                .tabItem { Label("Transactions", systemImage: "clock.arrow.circlepath") }
-
+        case .portfolio:
             PortfolioView()
-                .tag(Tab.portfolio)
-                .tabItem { Label("Portfolio", systemImage: "briefcase.fill") }
-
+        case .utxos:
             UTXOsView()
-                .tag(Tab.utxos)
-                .tabItem { Label("UTXOs", systemImage: "square.stack.3d.up") }
-
+        case .settings:
             SettingsView { profile in
                 selectWallet(profile)
             }
-                .tag(Tab.settings)
-                .tabItem { Label("Settings", systemImage: "gearshape") }
         }
     }
 
@@ -358,6 +363,7 @@ struct RootView: View {
         .tint(Color(red: 0.20, green: 0.62, blue: 0.57))
         .background {
             WalletTabContextMenu(
+                tabOrder: preferences.tabOrder,
                 profiles: walletStore.activeProfiles,
                 selectedProfileID: walletStore.selectedProfileID,
                 selectedNetwork: preferences.network,
@@ -478,6 +484,7 @@ struct RootView: View {
             }
         }
         .onChange(of: walletStore.selectedProfileID) { _, profileID in
+            selectedTab = .wallet
             syncService.preload(profile: walletStore.selectedProfile)
             preferences.activate(walletStore.selectedProfile)
             coinControlStore.activate(profile: walletStore.selectedProfile)
@@ -1051,6 +1058,7 @@ struct RootView: View {
 }
 
 private struct WalletTabContextMenu: UIViewControllerRepresentable {
+    let tabOrder: [AppTab]
     let profiles: [WalletProfile]
     let selectedProfileID: UUID?
     let selectedNetwork: KaspaNetwork
@@ -1060,6 +1068,7 @@ private struct WalletTabContextMenu: UIViewControllerRepresentable {
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
+            tabOrder: tabOrder,
             profiles: profiles,
             selectedProfileID: selectedProfileID,
             selectedNetwork: selectedNetwork,
@@ -1081,21 +1090,49 @@ private struct WalletTabContextMenu: UIViewControllerRepresentable {
         _ uiViewController: InstallerViewController,
         context: Context
     ) {
+        context.coordinator.tabOrder = tabOrder
         context.coordinator.profiles = profiles
         context.coordinator.selectedProfileID = selectedProfileID
         context.coordinator.selectedNetwork = selectedNetwork
         context.coordinator.onSelect = onSelect
         context.coordinator.onSelectNetwork = onSelectNetwork
         context.coordinator.onAddWallet = onAddWallet
-        uiViewController.findTabBar()
+        uiViewController.refreshInstallation()
+    }
+
+    static func dismantleUIViewController(_ uiViewController: InstallerViewController, coordinator: Coordinator) {
+        uiViewController.onTabBarAvailable = nil
+        coordinator.removeInteractions()
     }
 
     final class InstallerViewController: UIViewController {
         var onTabBarAvailable: ((UITabBar) -> Void)?
 
+        private final class WindowObserverView: UIView {
+            var onWindowChanged: (() -> Void)?
+            override func didMoveToWindow() {
+                super.didMoveToWindow()
+                onWindowChanged?()
+            }
+        }
+
+        override func loadView() {
+            let observer = WindowObserverView()
+            observer.backgroundColor = .clear
+            observer.isUserInteractionEnabled = false
+            observer.onWindowChanged = { [weak self] in self?.refreshInstallation() }
+            view = observer
+        }
+
+        func refreshInstallation() {
+            findTabBar()
+            // SwiftUI may replace/reorder UIKit tab controls after this update.
+            DispatchQueue.main.async { [weak self] in self?.findTabBar() }
+        }
+
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
-            findTabBar()
+            refreshInstallation()
         }
 
         override func viewDidLayoutSubviews() {
@@ -1110,7 +1147,8 @@ private struct WalletTabContextMenu: UIViewControllerRepresentable {
         }
 
         private func findTabBar(in view: UIView) -> UITabBar? {
-            if let tabBar = view as? UITabBar {
+            guard !view.isHidden, view.alpha > 0 else { return nil }
+            if let tabBar = view as? UITabBar, tabBar.items?.isEmpty == false {
                 return tabBar
             }
 
@@ -1125,6 +1163,7 @@ private struct WalletTabContextMenu: UIViewControllerRepresentable {
     }
 
     final class Coordinator: NSObject, UIContextMenuInteractionDelegate {
+        var tabOrder: [AppTab]
         var profiles: [WalletProfile]
         var selectedProfileID: UUID?
         var selectedNetwork: KaspaNetwork
@@ -1132,12 +1171,11 @@ private struct WalletTabContextMenu: UIViewControllerRepresentable {
         var onSelectNetwork: (KaspaNetwork) -> Void
         var onAddWallet: () -> Void
 
-        private weak var installedWalletControl: UIControl?
-        private weak var installedSettingsControl: UIControl?
-        private var walletInteraction: UIContextMenuInteraction?
-        private var settingsInteraction: UIContextMenuInteraction?
+        private weak var installedTabBar: UITabBar?
+        private var installedInteractions: [UIContextMenuInteraction] = []
 
         init(
+            tabOrder: [AppTab],
             profiles: [WalletProfile],
             selectedProfileID: UUID?,
             selectedNetwork: KaspaNetwork,
@@ -1145,6 +1183,7 @@ private struct WalletTabContextMenu: UIViewControllerRepresentable {
             onSelectNetwork: @escaping (KaspaNetwork) -> Void,
             onAddWallet: @escaping () -> Void
         ) {
+            self.tabOrder = tabOrder
             self.profiles = profiles
             self.selectedProfileID = selectedProfileID
             self.selectedNetwork = selectedNetwork
@@ -1153,46 +1192,76 @@ private struct WalletTabContextMenu: UIViewControllerRepresentable {
             self.onAddWallet = onAddWallet
         }
 
+        func removeInteractions() {
+            for interaction in installedInteractions { interaction.view?.removeInteraction(interaction) }
+            installedInteractions.removeAll()
+            installedTabBar = nil
+        }
+
+        private func itemControls(in view: UIView) -> [UIControl] {
+            guard !view.isHidden, view.alpha > 0 else { return [] }
+            let nested = view.subviews.flatMap { itemControls(in: $0) }
+            if !nested.isEmpty { return nested }
+            guard let control = view as? UIControl,
+                  control.bounds.width > 0, control.bounds.height > 0 else { return [] }
+            return [control]
+        }
+
         func installIfNeeded(on tabBar: UITabBar) {
-            let itemControls = tabBar.subviews
-                .compactMap { $0 as? UIControl }
-                .filter { !$0.isHidden && $0.alpha > 0 }
-                .sorted { $0.frame.minX < $1.frame.minX }
-
-            guard let walletControl = itemControls.first,
-                  let settingsControl = itemControls.last else { return }
-
-            if installedWalletControl !== walletControl {
-                if let installedWalletControl, let walletInteraction {
-                    installedWalletControl.removeInteraction(walletInteraction)
+            if installedTabBar !== tabBar { removeInteractions(); installedTabBar = tabBar }
+            let controls = itemControls(in: tabBar)
+            installedInteractions.removeAll { interaction in
+                guard let view = interaction.view, controls.contains(where: { $0 === view }) else {
+                    interaction.view?.removeInteraction(interaction)
+                    return true
                 }
-                let interaction = UIContextMenuInteraction(delegate: self)
-                walletControl.addInteraction(interaction)
-                installedWalletControl = walletControl
-                walletInteraction = interaction
+                return false
             }
+            for control in controls {
+                guard !installedInteractions.contains(where: { $0.view === control }) else { continue }
+                let interaction = UIContextMenuInteraction(delegate: self)
+                control.addInteraction(interaction)
+                installedInteractions.append(interaction)
+            }
+        }
 
-            if installedSettingsControl !== settingsControl {
-                if let installedSettingsControl, let settingsInteraction {
-                    installedSettingsControl.removeInteraction(settingsInteraction)
-                }
-                let interaction = UIContextMenuInteraction(delegate: self)
-                settingsControl.addInteraction(interaction)
-                installedSettingsControl = settingsControl
-                settingsInteraction = interaction
+        private func labelTitles(in view: UIView) -> [String] {
+            let own = (view as? UILabel)?.text.map { [$0] } ?? []
+            return own + view.subviews.flatMap { labelTitles(in: $0) }
+        }
+
+        private func tab(for control: UIControl) -> AppTab? {
+            guard let tabBar = installedTabBar, control.isDescendant(of: tabBar),
+                  !control.isHidden, control.alpha > 0 else { return nil }
+            // Visible titles work even when UIKit leaves the control's accessibility
+            // label unset or augments it. Resolve identity again when the menu opens.
+            let labels = labelTitles(in: control) + [control.accessibilityLabel].compactMap { $0 }
+            let identified = Set(AppTab.allCases.filter { labels.contains($0.title) })
+            if identified.count == 1 { return identified.first }
+
+            // Read the live UITabBarItem order, not a cached index or preference
+            // order that may be ahead of UIKit while a reorder is being applied.
+            let controls = itemControls(in: tabBar).sorted {
+                let lhs = $0.convert($0.bounds, to: tabBar).midX
+                let rhs = $1.convert($1.bounds, to: tabBar).midX
+                return tabBar.effectiveUserInterfaceLayoutDirection == .rightToLeft ? lhs > rhs : lhs < rhs
             }
+            guard let items = tabBar.items, items.count == controls.count,
+                  let index = controls.firstIndex(where: { $0 === control }),
+                  let title = items[index].title else { return nil }
+            return AppTab.allCases.first { $0.title == title }
         }
 
         func contextMenuInteraction(
             _ interaction: UIContextMenuInteraction,
             configurationForMenuAtLocation location: CGPoint
         ) -> UIContextMenuConfiguration? {
+            guard let control = interaction.view as? UIControl,
+                  let selected = tab(for: control), selected == .wallet || selected == .settings else { return nil }
             return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) {
-                [weak self] _ in
-                guard let self else { return nil }
-                return interaction === self.settingsInteraction
-                    ? self.networkMenu()
-                    : self.walletMenu()
+                [weak self, weak control] _ in
+                guard let self, let control, self.tab(for: control) == selected else { return nil }
+                return selected == .settings ? self.networkMenu() : self.walletMenu()
             }
         }
 

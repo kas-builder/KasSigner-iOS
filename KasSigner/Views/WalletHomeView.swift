@@ -870,7 +870,8 @@ struct WalletHomeView: View {
     }
 
     private func presentTestnetBroadcast(transactionID: String) {
-        guard preferences.network == .testnet10 else { return }
+        // Keep the existing Testnet presentation and also handle native Tangem Mainnet sends.
+        guard preferences.network == .testnet10 || walletStore.selectedProfile?.isTangemWallet == true else { return }
         testnetBroadcastReceipt = TestnetBroadcastReceipt(transactionID: transactionID)
     }
 
@@ -994,6 +995,12 @@ struct WalletHomeView: View {
                     .buttonStyle(.bordered)
                 }
 
+                let activeVaultCount = protectedVaultStore.vaults(for: profile.id)
+                    .filter { $0.status != .spent }.count
+                    + protectedVaultStore.setupDrafts(for: profile.id).count
+                    + protectedVaultStore.timeLockedSetupDrafts(for: profile.id)
+                        .filter { $0.step != .spent }.count
+
                 Button {
                     navigationPath.append(WalletRoute.programmableUTXOTypes(profile.id))
                 } label: {
@@ -1003,6 +1010,21 @@ struct WalletHomeView: View {
                         .padding(.vertical, 5)
                 }
                 .buttonStyle(.bordered)
+                .disabled(profile.isTangemWallet)
+                .overlay(alignment: .topTrailing) {
+                    if activeVaultCount > 0 {
+                        Text(activeVaultCount > 99 ? "99+" : String(activeVaultCount))
+                            .font(.caption2.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .frame(minWidth: 20, minHeight: 20)
+                            .background(Color(red: 0.20, green: 0.62, blue: 0.57), in: Capsule())
+                            .offset(x: 6, y: -6)
+                            .allowsHitTesting(false)
+                            .accessibilityLabel("\(activeVaultCount) active vaults")
+                    }
+                }
                 if preferences.network == .testnet10 && syncService.snapshot == nil {
                     VStack(alignment: .leading, spacing: 8) {
                         if case .failed(let message) = syncService.state {
@@ -1708,6 +1730,20 @@ struct WalletHomeView: View {
     private func refreshSelectedWallet(force: Bool) async {
         guard let profile = walletStore.selectedProfile else { return }
         if !force, syncService.snapshot != nil { return }
+        if profile.isTangemWallet {
+            await syncService.refresh(profile: profile, walletStore: walletStore, engine: engine,
+                preferences: preferences, force: true, includeTransactionHistory: false)
+            if force {
+                Task { @MainActor in
+                    await syncService.checkHistoricalAddressesIfNeeded(profile: profile, walletStore: walletStore,
+                        engine: engine, preferences: preferences, force: true)
+                    guard walletStore.selectedProfileID == profile.id else { return }
+                    await syncService.refreshTransactionHistory(profile: walletStore.selectedProfile ?? profile,
+                        walletStore: walletStore, force: true)
+                }
+            }
+            return
+        }
         await syncService.refresh(
             profile: profile,
             walletStore: walletStore,
@@ -8618,6 +8654,16 @@ struct SendUTXOSelectionView: View {
     @State private var activeSessionID: UUID?
     @State private var activeSession: SendSession?
 
+    private var destinationSession: SendSession? {
+        guard let id = activeSessionID else { return nil }
+        if let live = walletStore.sendSession(id: id, profileID: profile.id) { return live }
+        // A successful broadcast clears the live send session. Retain the matching
+        // Tangem view snapshot until the receipt dismisses the whole send flow.
+        guard profile.isTangemWallet, let saved = activeSession,
+              saved.id == id, saved.profileID == profile.id else { return nil }
+        return saved
+    }
+
     private let accentColor = Color(red: 0.20, green: 0.62, blue: 0.57)
 
     var body: some View {
@@ -8681,10 +8727,7 @@ struct SendUTXOSelectionView: View {
         .background(Color(.systemGroupedBackground))
         .navigationDestination(isPresented: $showingDestination) {
             if let activeSessionID,
-               let session = walletStore.sendSession(
-                   id: activeSessionID,
-                   profileID: profile.id
-               ) {
+               let session = destinationSession {
                 SendDestinationView(
                     profile: profile,
                     selectedUTXOs: session.selectedUTXOs,
