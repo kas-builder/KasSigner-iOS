@@ -68,6 +68,13 @@ The final local verification build has code hash `5d56a052696b9f9c3f71baa4e5efb3
 
 The firmware base remains a7109bdeb2b40ca6564147aa98fb3af79e7d37e6. The iOS base remains 58f11f2bbe380e579ecef339fb2f157e37d9e79d. No commit, push, merge or additional hardware flash was performed during this review.
 
+## Accepted limitation and build cleanup — December 15, 2026
+
+- Testnet 10 M5-to-ECDSA/Tangem payments are not supported by the current network-bound firmware parser. The user explicitly chose to retain this limitation. It fails before signing with InvalidVaultSigningContext. Mainnet M5-to-Tangem payments and native Tangem signing on both networks remain supported; no firmware parser changes were made.
+- The firmware provenance manifest now identifies commit e1783d2 and matches all pinned source-file hashes. This identifies source compatibility, not a production-signed firmware image.
+- Local Web backups were moved intact to ignored tmp/web-backups/2026-12-15, outside the app's resource folder. Its manifest records original paths and SHA256 values. The backups are preserved and are not included in clean app builds or source snapshots.
+- The established local M5 workflow is an unsigned development build with code-hash convergence. No firmware-signing key or production installer is required. See the M5 repository's docs/BUILD_FLASH_GUIDE.md, section 4. Development firmware verification and wallet transaction signing are separate concerns.
+
 ## Checks
 
 ```sh

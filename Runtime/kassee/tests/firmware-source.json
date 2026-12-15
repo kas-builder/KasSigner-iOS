@@ -1,15 +1,15 @@
 {
   "repository": "https://github.com/kas-builder/KasSigner-M5Stack-fork-brt.git",
-  "baseRevision": "f725c95902b16e73afa54a4e7deeaacdef5fa340",
-  "note": "Content hashes are authoritative: this includes uncommitted firmware changes. Host tests do not execute the board UI or flash a device.",
+  "baseRevision": "e1783d2d51de9da0d815bd698a03b054dbba44bc",
+  "note": "Content hashes identify the committed ECDSA-display firmware source and the local build-guide update. The local M5 uses an unsigned development build with code-hash verification. Host tests do not flash a device or replace physical UI verification.",
   "files": {
     "bootloader/Cargo.lock": "315a4ee2d9c4c10d4a6d45a65bee8c462740440bc0867a2b135067c7c5e0bcfe",
     "bootloader/Cargo.toml": "5dc8692c7baeb06d52792ceea01962bc298bd2e3c5ce9867f44cc7dfe1cc231b",
     "bootloader/src/app/signing.rs": "af8d46df9a560ad97c3acf645423fa6fc9217d422cb4aaefd3070bb866c219e5",
     "bootloader/src/handlers/camera_loop.rs": "6f75fdee52ce1ef3900cca6cf3cbbe1871e84fe4e717ba5031ade00af3f5a546",
     "bootloader/src/ui/redraw.rs": "9ad29352343266b0d2a2c2f6287aff1b0699a5a6615a7c7845a1486acc421606",
-    "bootloader/src/ui/screens.rs": "5badbeb30986cb0e8138d8ea30d6168a97d62be963c0aa40a695329d72f21a6a",
-    "bootloader/src/wallet/address.rs": "0ff2750f8c739f781d9b1169eab037b2a2b1d929ef909a53753b70e7d7011aef",
+    "bootloader/src/ui/screens.rs": "8dbea0888855774b14ea680d7fee17d328a0e2c0b43b51352cbbef806b888c7f",
+    "bootloader/src/wallet/address.rs": "0fcf1f39d995c5f986dcef92ac590138455fc8f34ac6a1bf78fdd3eae11c20e6",
     "bootloader/src/wallet/bip32.rs": "f529166eff4e2844bac53f409fd68a8c39b20232bb6c8e59584f366bf05fb026",
     "bootloader/src/wallet/bip39.rs": "7feb5190cfef88f45c930eb777b6b5f5fa3e6051866b30eea30d6e3ad7249cbf",
     "bootloader/src/wallet/bip39_wordlist.rs": "5761f9766e189dea659c16ffddfb2a639864d7a14844aa7de6c5633b609657a3",
@@ -29,8 +29,9 @@
     "docs/COVENANT_CHANGE_RECORD.md": "9cc8ecaa92e8bf97214df91005c3df38c6084eb59af97a85aad7df841f5a53ab",
     "tests/host-wallet/Cargo.lock": "bf1aa07976c47ea76d037ecc2afd96f10909eacbd52ac2a556058da3dfb3fd7a",
     "tests/host-wallet/Cargo.toml": "888c9c204138f6ce3850e1f7f1321a3cf239233a356afb23563afbecd558d9f3",
-    "tests/host-wallet/lib.rs": "76fede2cc68494aaca7181b63058a1295f0106ff5cddcd1f9f60ccb3a8281897",
+    "tests/host-wallet/lib.rs": "dbd878765be13da3af214290a6e58e7b32a463464c37eee362b65442a1b8fc73",
     "tests/host-wallet/main.rs": "b587e192a074b7e04e7a436458b30f7c00b36e163fd622ec4c3270b9c8dd4f65",
-    "tests/host-wallet/wallet.rs": "021d4bc80da859889474eeb48e99cb05678cb11f1c16cbcc76a1ef50b639b348"
+    "tests/host-wallet/wallet.rs": "021d4bc80da859889474eeb48e99cb05678cb11f1c16cbcc76a1ef50b639b348",
+    "docs/BUILD_FLASH_GUIDE.md": "70c6238f32f42bb2aaea666a324729dfbd4b1c30ca903a8ee47a63d58247f188"
   }
 }
