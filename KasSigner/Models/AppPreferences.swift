@@ -242,6 +242,7 @@ struct WalletPreferences: Codable, Equatable {
     var showsCurrencyConverterInWallet = false
     // Optional for records written before preview privacy became wallet-specific.
     var hideAppSwitcherPreview: Bool? = true
+    var showsProgrammableUTXOBadge: Bool? = true
 }
 
 struct SavedWalletPreferences: Codable, Identifiable, Equatable {
@@ -279,6 +280,7 @@ final class AppPreferences: ObservableObject {
     @Published var priceProvider: PriceProviderChoice { didSet { saveWallet() } }
     @Published var showsCurrencyConverterInWallet: Bool { didSet { saveWallet() } }
 
+    @Published var showsProgrammableUTXOBadge = true { didSet { saveWallet() } }
     @Published var hideAppSwitcherPreview = true { didSet { saveWallet() } }
     @Published var persistenceAlert: String?
     @Published private(set) var savedWallets: [SavedWalletPreferences] = []
@@ -431,7 +433,8 @@ final class AppPreferences: ObservableObject {
             explorer: explorer, showsGraphColors: showsGraphColors, utxoCardDefault: utxoCardDefault,
             addressStatusDisplayMode: addressStatusDisplayMode, secondaryCurrency: secondaryCurrency,
             priceProvider: priceProvider, showsCurrencyConverterInWallet: showsCurrencyConverterInWallet,
-            hideAppSwitcherPreview: hideAppSwitcherPreview
+            hideAppSwitcherPreview: hideAppSwitcherPreview,
+            showsProgrammableUTXOBadge: showsProgrammableUTXOBadge
         )
     }
 
@@ -447,6 +450,7 @@ final class AppPreferences: ObservableObject {
         secondaryCurrency = value.secondaryCurrency
         priceProvider = value.priceProvider
         showsCurrencyConverterInWallet = value.showsCurrencyConverterInWallet
+        showsProgrammableUTXOBadge = value.showsProgrammableUTXOBadge ?? true
         hideAppSwitcherPreview = value.hideAppSwitcherPreview
             ?? legacyPreferences.hideAppSwitcherPreview ?? true
     }

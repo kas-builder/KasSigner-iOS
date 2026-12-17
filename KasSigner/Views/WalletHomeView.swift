@@ -491,6 +491,7 @@ struct WalletHomeView: View {
     private enum WalletRoute: Hashable {
         case receive(UUID)
         case programmableUTXOTypes(UUID)
+        case programmableUTXOSettings(UUID)
         case timeLockedUTXORules(UUID)
         case timeLockedSetupDraft(UUID, isArchived: Bool)
         case protectedVaultRules(UUID)
@@ -615,6 +616,16 @@ struct WalletHomeView: View {
                     if let profile = walletStore.profiles.first(where: { $0.id == profileID }) {
                         if profile.network == preferences.network.rawValue {
                             programmableUTXOTypeSelection(profile)
+                        } else {
+                            vaultNetworkUnavailableView
+                        }
+                    } else {
+                        unavailableAccountView
+                    }
+                case .programmableUTXOSettings(let profileID):
+                    if let profile = walletStore.profiles.first(where: { $0.id == profileID }) {
+                        if profile.network == preferences.network.rawValue {
+                            programmableUTXOSettings(profile)
                         } else {
                             vaultNetworkUnavailableView
                         }
@@ -804,6 +815,61 @@ struct WalletHomeView: View {
                     }
                 }
             }
+        }
+        .confirmationDialog(
+            contextVaultRemovalTitle,
+            isPresented: $showingContextVaultRemoval,
+            titleVisibility: .visible
+        ) {
+            Button(contextVaultRemovalAction, role: contextVaultRemovalIsDelete ? .destructive : nil) {
+                let saved: Bool
+                if let contextVault {
+                    saved = contextVault.status == .localDraft
+                        ? protectedVaultStore.cancelProtectedDraft(id: contextVault.id)
+                        : protectedVaultStore.setArchived(true, for: contextVault.id, type: .protected)
+                } else if let contextTimeLockedDraft {
+                    saved = contextTimeLockedDraft.fundingTransactionID == nil
+                        ? protectedVaultStore.removeTimeLockedSetupDraft(id: contextTimeLockedDraft.id)
+                        : protectedVaultStore.setArchived(true, for: contextTimeLockedDraft.id, type: .timeLocked)
+                } else if let contextProtectedVaultSetupDraft {
+                    saved = protectedVaultStore.cancelProtectedDraft(id: contextProtectedVaultSetupDraft.id)
+                } else { saved = true }
+                guard saved else {
+                    vaultActionError = protectedVaultStore.storageError ?? "The vault changed and could not be removed. Refresh its status before trying again."
+                    return
+                }
+                contextVault = nil
+                contextTimeLockedDraft = nil
+                contextProtectedVaultSetupDraft = nil
+            }
+        } message: {
+            Text(contextVaultRemovalMessage)
+        }
+        .alert("Vault Could Not Be Updated", isPresented: Binding(get: { vaultActionError != nil }, set: { if !$0 { vaultActionError = nil } })) {
+            Button("OK", role: .cancel) { vaultActionError = nil }
+        } message: { Text(vaultActionError ?? "") }
+        .alert("Rename Vault", isPresented: $showingContextVaultRename) {
+            TextField("Vault name", text: $contextVaultRenameText)
+                .textInputAutocapitalization(.words)
+            Button("Cancel", role: .cancel) {
+                contextVault = nil
+                contextTimeLockedDraft = nil
+                contextProtectedVaultSetupDraft = nil
+            }
+            Button("Save") {
+                if let contextVault {
+                    protectedVaultStore.rename(id: contextVault.id, to: contextVaultRenameText)
+                }
+                if let contextTimeLockedDraft {
+                    protectedVaultStore.renameTimeLockedVault(id: contextTimeLockedDraft.id, to: contextVaultRenameText)
+                }
+                contextVault = nil
+                contextTimeLockedDraft = nil
+                contextProtectedVaultSetupDraft = nil
+            }
+            .disabled(contextVaultRenameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } message: {
+            Text("Choose a name for this vault.")
         }
         .fullScreenCover(item: $vaultBroadcastReceipt) { receipt in
             BroadcastSuccessView(
@@ -1012,7 +1078,7 @@ struct WalletHomeView: View {
                 .buttonStyle(.bordered)
                 .disabled(profile.isTangemWallet)
                 .overlay(alignment: .topTrailing) {
-                    if activeVaultCount > 0 {
+                    if preferences.showsProgrammableUTXOBadge && activeVaultCount > 0 {
                         Text(activeVaultCount > 99 ? "99+" : String(activeVaultCount))
                             .font(.caption2.weight(.semibold))
                             .monospacedDigit()
@@ -1314,6 +1380,30 @@ struct WalletHomeView: View {
             }
 
             Section {
+                NavigationLink(value: WalletRoute.programmableUTXOSettings(profile.id)) {
+                    Text("Settings")
+                }
+            }
+
+        }
+        .navigationTitle("Programmable UTXOs")
+        .task(id: profile.id) {
+            await protectedVaultStore.refreshProgrammableUTXOs(profile: profile, engine: engine, preferences: preferences)
+        }
+        .refreshable {
+            await protectedVaultStore.refreshProgrammableUTXOs(profile: profile, engine: engine, preferences: preferences)
+        }
+        .navigationBarTitleDisplayMode(.large)
+
+    }
+
+    private func programmableUTXOSettings(_ profile: WalletProfile) -> some View {
+        List {
+            Section {
+                Toggle("Badge Alerts", isOn: $preferences.showsProgrammableUTXOBadge)
+            }
+
+            Section {
                 DisclosureGroup(isExpanded: $isArchivedVaultsExpanded) {
                     let archivedProtectedVaults = protectedVaultStore.vaults(for: profile.id)
                         .filter { $0.archivedAt != nil }
@@ -1361,7 +1451,9 @@ struct WalletHomeView: View {
                                         Label("Rename Vault", systemImage: "pin")
                                     }
                                     Button {
-                                        _ = protectedVaultStore.setArchived(false, for: vault.id, type: .protected)
+                                        if !protectedVaultStore.setArchived(false, for: vault.id, type: .protected) {
+                                            vaultActionError = protectedVaultStore.storageError ?? "The vault could not be restored. Try again."
+                                        }
                                     } label: {
                                         Label("Restore Vault", systemImage: "arrow.uturn.backward")
                                     }
@@ -1384,7 +1476,9 @@ struct WalletHomeView: View {
                                         Label("Rename Vault", systemImage: "pin")
                                     }
                                     Button {
-                                        _ = protectedVaultStore.setArchived(false, for: draft.id, type: .timeLocked)
+                                        if !protectedVaultStore.setArchived(false, for: draft.id, type: .timeLocked) {
+                                            vaultActionError = protectedVaultStore.storageError ?? "The vault could not be restored. Try again."
+                                        }
                                     } label: {
                                         Label("Restore Vault", systemImage: "arrow.uturn.backward")
                                     }
@@ -1403,71 +1497,9 @@ struct WalletHomeView: View {
                 }
                 .tint(.secondary)
             }
-
         }
-        .navigationTitle("Programmable UTXOs")
-        .task(id: profile.id) {
-            await protectedVaultStore.refreshProgrammableUTXOs(profile: profile, engine: engine, preferences: preferences)
-        }
-        .refreshable {
-            await protectedVaultStore.refreshProgrammableUTXOs(profile: profile, engine: engine, preferences: preferences)
-        }
-        .navigationBarTitleDisplayMode(.large)
-        .confirmationDialog(
-            contextVaultRemovalTitle,
-            isPresented: $showingContextVaultRemoval,
-            titleVisibility: .visible
-        ) {
-            Button(contextVaultRemovalAction, role: contextVaultRemovalIsDelete ? .destructive : nil) {
-                let saved: Bool
-                if let contextVault {
-                    saved = contextVault.status == .localDraft
-                        ? protectedVaultStore.cancelProtectedDraft(id: contextVault.id)
-                        : protectedVaultStore.setArchived(true, for: contextVault.id, type: .protected)
-                } else if let contextTimeLockedDraft {
-                    saved = contextTimeLockedDraft.fundingTransactionID == nil
-                        ? protectedVaultStore.removeTimeLockedSetupDraft(id: contextTimeLockedDraft.id)
-                        : protectedVaultStore.setArchived(true, for: contextTimeLockedDraft.id, type: .timeLocked)
-                } else if let contextProtectedVaultSetupDraft {
-                    saved = protectedVaultStore.cancelProtectedDraft(id: contextProtectedVaultSetupDraft.id)
-                } else { saved = true }
-                guard saved else {
-                    vaultActionError = protectedVaultStore.storageError ?? "The vault changed and could not be removed. Refresh its status before trying again."
-                    return
-                }
-                contextVault = nil
-                contextTimeLockedDraft = nil
-                contextProtectedVaultSetupDraft = nil
-            }
-        } message: {
-            Text(contextVaultRemovalMessage)
-        }
-        .alert("Vault Could Not Be Updated", isPresented: Binding(get: { vaultActionError != nil }, set: { if !$0 { vaultActionError = nil } })) {
-            Button("OK", role: .cancel) { vaultActionError = nil }
-        } message: { Text(vaultActionError ?? "") }
-        .alert("Rename Vault", isPresented: $showingContextVaultRename) {
-            TextField("Vault name", text: $contextVaultRenameText)
-                .textInputAutocapitalization(.words)
-            Button("Cancel", role: .cancel) {
-                contextVault = nil
-                contextTimeLockedDraft = nil
-                contextProtectedVaultSetupDraft = nil
-            }
-            Button("Save") {
-                if let contextVault {
-                    protectedVaultStore.rename(id: contextVault.id, to: contextVaultRenameText)
-                }
-                if let contextTimeLockedDraft {
-                    protectedVaultStore.renameTimeLockedVault(id: contextTimeLockedDraft.id, to: contextVaultRenameText)
-                }
-                contextVault = nil
-                contextTimeLockedDraft = nil
-                contextProtectedVaultSetupDraft = nil
-            }
-            .disabled(contextVaultRenameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        } message: {
-            Text("Choose a name for this vault.")
-        }
+        .navigationTitle("Settings")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private var contextVaultRemovalTitle: String {

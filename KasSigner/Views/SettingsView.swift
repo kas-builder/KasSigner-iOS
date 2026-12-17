@@ -8,6 +8,8 @@ struct SettingsView: View {
 
     @EnvironmentObject private var walletStore: WalletStore
     @EnvironmentObject private var protectedVaultStore: ProtectedVaultStore
+    @EnvironmentObject private var appLockService: AppLockService
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var engine: KasSignerEngine
     @EnvironmentObject private var preferences: AppPreferences
     @EnvironmentObject private var syncService: WalletSyncService
@@ -20,6 +22,7 @@ struct SettingsView: View {
     @State private var renameDraft = ""
     @State private var profilePendingDeletion: WalletProfile?
     @State private var showingAccountReorder = false
+    @State private var recoveryWordsRequestID = UUID()
     @State private var revealedTestnetWords: String?
     @State private var seedRevealError: String?
     @State private var vaultRecoveryDocument: ProtectedVaultRecoveryDocument?
@@ -290,6 +293,10 @@ struct SettingsView: View {
                     .buttonStyle(SubtlePressButtonStyle())
                 }
             }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background { clearRevealedWords() }
+            }
+            .onDisappear { clearRevealedWords() }
             .sheet(isPresented: Binding(
                 get: { revealedTestnetWords != nil },
                 set: { if !$0 { revealedTestnetWords = nil } }
@@ -324,7 +331,7 @@ struct SettingsView: View {
             }
             .navigationTitle("Settings")
             .toolbar {
-                if walletStore.profiles.count > 1 {
+                if walletStore.activeProfiles.count > 1 {
                     Button("Edit") {
                         showingAccountReorder = true
                     }
@@ -588,7 +595,15 @@ struct SettingsView: View {
     }
 
     @MainActor
+    private func clearRevealedWords() {
+        recoveryWordsRequestID = UUID()
+        revealedTestnetWords = nil
+    }
+
+    @MainActor
     private func revealTestnetWords(for profile: WalletProfile) async {
+        let requestID = UUID()
+        recoveryWordsRequestID = requestID
         guard profile.isLocalTestnetWallet else { return }
         let context = LAContext()
         var policyError: NSError?
@@ -601,7 +616,9 @@ struct SettingsView: View {
                 .deviceOwnerAuthentication,
                 localizedReason: "Show Testnet 10 recovery words"
             )
-            guard authorized else { return }
+            guard authorized, scenePhase != .background, recoveryWordsRequestID == requestID,
+                  walletStore.selectedProfileID == profile.id,
+                  !appLockService.requiresForegroundAuthentication else { return }
             revealedTestnetWords = try TestnetSeedStore.load(for: profile.id)
         } catch {
             seedRevealError = error.localizedDescription
@@ -654,12 +671,14 @@ private struct TestnetRecoveryWordsView: View {
 private struct AccountReorderView: View {
     @EnvironmentObject private var walletStore: WalletStore
     @Environment(\.dismiss) private var dismiss
+    @State private var saveError: String?
 
     var body: some View {
+        let network = walletStore.activeNetwork
         NavigationStack {
             List {
                 Section("Accounts") {
-                    ForEach(walletStore.profiles) { profile in
+                    ForEach(walletStore.activeProfiles) { profile in
                         HStack {
                             VStack(alignment: .leading) {
                                 Text(profile.name)
@@ -674,8 +693,19 @@ private struct AccountReorderView: View {
                             }
                         }
                     }
-                    .onMove(perform: walletStore.moveProfiles)
+                    .onMove { source, destination in
+                        if !walletStore.moveProfiles(from: source, to: destination, network: network) {
+                            saveError = "The account order could not be saved. Unlock the device and try again."
+                        }
+                    }
                 }
+            }
+            .alert("Account Order", isPresented: Binding(
+                get: { saveError != nil }, set: { if !$0 { saveError = nil } }
+            )) {
+                Button("OK", role: .cancel) { saveError = nil }
+            } message: {
+                Text(saveError ?? "")
             }
             .environment(\.editMode, .constant(.active))
             .navigationTitle("Reorder Accounts")

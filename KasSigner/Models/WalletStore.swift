@@ -732,6 +732,24 @@ private final class WalletTransactionCache {
     }
 }
 
+/// Move visible accounts only within their existing slots in the saved list.
+enum WalletAccountOrdering {
+    static func reordered(_ profiles: [WalletProfile], visibleIDs: Set<UUID>,
+                          from source: IndexSet, to destination: Int) -> [WalletProfile]? {
+        let slots = profiles.indices.filter { visibleIDs.contains(profiles[$0].id) }
+        guard (0...slots.count).contains(destination),
+              source.allSatisfy({ slots.indices.contains($0) }) else { return nil }
+        let visible = slots.map { profiles[$0] }
+        let moving = source.map { visible[$0] }
+        var remaining = visible.enumerated().filter { !source.contains($0.offset) }.map(\.element)
+        let insertion = destination - source.filter { $0 < destination }.count
+        remaining.insert(contentsOf: moving, at: insertion)
+        var result = profiles
+        for (slot, profile) in zip(slots, remaining) { result[slot] = profile }
+        return result
+    }
+}
+
 @MainActor
 final class WalletStore: ObservableObject {
     @Published private(set) var activeNetwork: KaspaNetwork = .mainnet
@@ -919,9 +937,21 @@ final class WalletStore: ObservableObject {
         return true
     }
 
-    func moveProfiles(from source: IndexSet, to destination: Int) {
-        profiles.move(fromOffsets: source, toOffset: destination)
-        save()
+    @discardableResult
+    func moveProfiles(from source: IndexSet, to destination: Int, network: KaspaNetwork) -> Bool {
+        guard network == activeNetwork,
+              let reordered = WalletAccountOrdering.reordered(profiles,
+                  visibleIDs: Set(activeProfiles.map(\.id)), from: source, to: destination) else { return false }
+        guard reordered != profiles else { return true }
+        let previousProfiles = profiles
+        let previousState = persistentState
+        profiles = reordered
+        guard save() else {
+            profiles = previousProfiles
+            persistentState = previousState
+            return false
+        }
+        return true
     }
 
     @discardableResult

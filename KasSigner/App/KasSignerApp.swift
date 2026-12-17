@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import UIKit
 
 @main
 struct KasSignerApp: App {
@@ -147,7 +148,7 @@ private struct AppSecurityContainer<Content: View>: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("kassigner.security.decoyLaunchScreenEnabled")
     private var decoyLaunchScreenEnabled = false
-    @State private var privacyCoverUnlocked = false
+    @State private var deferPrivacyCoverUntilBackground = false
     @State private var didAttemptAutomaticUnlock = false
 
     let content: Content
@@ -157,41 +158,23 @@ private struct AppSecurityContainer<Content: View>: View {
     }
 
     var body: some View {
-        ZStack {
-            if appLockService.isEnabled &&
-                decoyLaunchScreenEnabled &&
-                !privacyCoverUnlocked &&
-                !appLockService.isPrivacyCoverSuspendedForSession {
-                WeatherCoverView {
-                    if await appLockService.unlockFromPrivacyCover() {
-                        privacyCoverUnlocked = true
-                    }
-                }
-                .zIndex(2)
-            } else {
-                content
-                    .allowsHitTesting(!appLockService.requiresForegroundAuthentication)
-                    .accessibilityHidden(appLockService.requiresForegroundAuthentication)
-
-                if shouldCoverContent {
-                    Color(uiColor: .systemBackground)
-                        .ignoresSafeArea()
-                        .overlay {
-                            if scenePhase == .active, appLockService.isLocked,
-                               didAttemptAutomaticUnlock, !appLockService.isAuthenticating {
-                                unlockRetryButton
-                            }
-                        }
-                        .transaction { $0.animation = nil }
-                        .zIndex(1)
-                }
+        // Keep the same content position while protected so tabs and navigation
+        // stacks survive authentication and brief background interruptions.
+        content
+            .allowsHitTesting(!isProtected)
+            .accessibilityHidden(isProtected)
+            .opacity(isProtected ? 0 : 1)
+            .background {
+                AppSecurityWindow(isPresented: isProtected, shield: securityShield
+                    .environmentObject(appLockService)
+                    .preferredColorScheme(coverColorScheme))
+                    .frame(width: 0, height: 0)
             }
-        }
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
             case .background:
                 syncService.persistObservedVirtualBlueScore()
-                privacyCoverUnlocked = false
+                deferPrivacyCoverUntilBackground = false
                 didAttemptAutomaticUnlock = false
                 appLockService.sceneDidEnterBackground()
             case .active:
@@ -215,16 +198,49 @@ private struct AppSecurityContainer<Content: View>: View {
             // Enabling the cover from Security settings must not hide those
             // settings before the user finishes choosing the unlock gesture.
             // The cover takes effect after the app backgrounds or relaunches.
-            privacyCoverUnlocked = true
+            deferPrivacyCoverUntilBackground = true
         }
     }
 
     private func automaticallyUnlockIfNeeded() async {
         guard scenePhase == .active, appLockService.isLocked,
-              !decoyLaunchScreenEnabled, !didAttemptAutomaticUnlock,
+              !showsWeatherCover, !didAttemptAutomaticUnlock,
               !appLockService.isAuthenticating else { return }
         didAttemptAutomaticUnlock = true
         await appLockService.unlock()
+    }
+
+    private var showsWeatherCover: Bool {
+        appLockService.shouldPresentPrivacyCover(enabled: decoyLaunchScreenEnabled,
+            deferredUntilBackground: deferPrivacyCoverUntilBackground)
+    }
+
+    private var isProtected: Bool { showsWeatherCover || shouldCoverContent }
+
+    private var coverColorScheme: ColorScheme? {
+        switch preferences.appearanceTheme {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+
+    @ViewBuilder private var securityShield: some View {
+        if showsWeatherCover {
+            WeatherCoverView {
+                _ = await appLockService.unlockFromPrivacyCover()
+            }
+        } else {
+            Color(uiColor: .systemBackground)
+                .ignoresSafeArea()
+                .overlay {
+                    if scenePhase == .active, appLockService.isLocked,
+                       didAttemptAutomaticUnlock, !appLockService.isAuthenticating {
+                        unlockRetryButton
+                    }
+                }
+                .transaction { $0.animation = nil }
+        }
     }
 
     private var shouldCoverContent: Bool {
@@ -245,5 +261,87 @@ private struct AppSecurityContainer<Content: View>: View {
         .disabled(appLockService.isAuthenticating)
         .frame(maxWidth: 280)
         .padding()
+    }
+}
+
+/// A scene-local window also covers sheets presented above the main hosting view.
+/// The underlying app stays mounted; authentication never recreates its navigation.
+private struct AppSecurityWindow<Shield: View>: UIViewRepresentable {
+    let isPresented: Bool
+    let shield: Shield
+
+    func makeCoordinator() -> Coordinator { Coordinator(shield: shield) }
+
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.isUserInteractionEnabled = false
+        view.onWindowChanged = { [weak coordinator = context.coordinator, weak view] in
+            coordinator?.refresh(source: view?.window)
+        }
+        return view
+    }
+
+    func updateUIView(_ view: AnchorView, context: Context) {
+        context.coordinator.shield = shield
+        context.coordinator.isPresented = isPresented
+        context.coordinator.refresh(source: view.window)
+    }
+
+    static func dismantleUIView(_ view: AnchorView, coordinator: Coordinator) {
+        view.onWindowChanged = nil
+        coordinator.hide()
+    }
+
+    final class AnchorView: UIView {
+        var onWindowChanged: (() -> Void)?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onWindowChanged?()
+        }
+    }
+
+    @MainActor final class Coordinator {
+        var shield: Shield
+        var isPresented = false
+        private var window: UIWindow?
+        private var host: UIHostingController<Shield>?
+        private weak var previousKeyWindow: UIWindow?
+
+        init(shield: Shield) { self.shield = shield }
+
+        func refresh(source: UIWindow?) {
+            guard isPresented else { hide(); return }
+            guard let source, let scene = source.windowScene else { return }
+            if window?.windowScene !== scene {
+                hide()
+                let host = UIHostingController(rootView: shield)
+                host.view.backgroundColor = .systemBackground
+                host.view.accessibilityViewIsModal = true
+                let window = UIWindow(windowScene: scene)
+                window.windowLevel = .alert + 1
+                window.backgroundColor = .systemBackground
+                window.rootViewController = host
+                self.host = host
+                self.window = window
+            }
+            host?.rootView = shield
+            if let window, window.isHidden {
+                previousKeyWindow = scene.windows.first(where: \.isKeyWindow) ?? source
+                source.endEditing(true)
+                window.makeKeyAndVisible()
+                UIAccessibility.post(notification: .screenChanged, argument: nil)
+            }
+        }
+
+        func hide() {
+            guard let window else { return }
+            let restoreKeyWindow = window.isKeyWindow
+            window.isHidden = true
+            window.rootViewController = nil
+            self.window = nil
+            host = nil
+            if restoreKeyWindow { previousKeyWindow?.makeKey() }
+            previousKeyWindow = nil
+        }
     }
 }

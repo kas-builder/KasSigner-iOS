@@ -106,12 +106,15 @@ final class AppLockService: ObservableObject {
 
     func unlockFromPrivacyCover() async -> Bool {
         guard isEnabled else { return false }
-        guard isLocked else { return true }
+        guard requiresForegroundAuthentication else { return true }
+        // The deadline can expire before the foreground lifecycle callback.
+        isLocked = true
         let generation = authenticationGeneration
         let succeeded = await authenticate(reason: "Open protected content")
         guard generation == authenticationGeneration, isEnabled else { return false }
         if succeeded {
             isLocked = false
+            backgroundedAt = nil
         }
         return succeeded
     }
@@ -142,6 +145,11 @@ final class AppLockService: ObservableObject {
         if isLocked { return true }
         guard let backgroundedAt else { return false }
         return now().timeIntervalSince(backgroundedAt) >= lockDelay.interval
+    }
+
+    func shouldPresentPrivacyCover(enabled: Bool, deferredUntilBackground: Bool = false) -> Bool {
+        enabled && !deferredUntilBackground && !isPrivacyCoverSuspendedForSession
+            && requiresForegroundAuthentication
     }
 
     static func shouldCoverContent(needsAuthentication: Bool, hidePreview: Bool, phase: ScenePhase) -> Bool {
