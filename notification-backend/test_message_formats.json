@@ -1,0 +1,146 @@
+[
+  {
+    "name": "whole",
+    "changeSompi": 2500000000,
+    "balanceSompi": 100000000000,
+    "network": "mainnet",
+    "format": {
+      "title": "KasSigner",
+      "decimalPlaces": 1,
+      "showTotalBalance": true
+    },
+    "expected": "Entity X +25 KAS\nTotal Balance: 1,000 KAS"
+  },
+  {
+    "name": "fraction",
+    "changeSompi": 2550000000,
+    "balanceSompi": 100000000000,
+    "network": "mainnet",
+    "format": {
+      "title": "KasSigner",
+      "decimalPlaces": 1,
+      "showTotalBalance": true
+    },
+    "expected": "Entity X +25.5 KAS\nTotal Balance: 1,000 KAS"
+  },
+  {
+    "name": "large",
+    "changeSompi": 123456700000000,
+    "balanceSompi": 1000000000000000000,
+    "network": "mainnet",
+    "format": {
+      "title": "KasSigner",
+      "decimalPlaces": 1,
+      "showTotalBalance": true
+    },
+    "expected": "Entity X +1,234,567 KAS\nTotal Balance: 10,000,000,000 KAS"
+  },
+  {
+    "name": "tiny",
+    "changeSompi": 1,
+    "balanceSompi": 1,
+    "network": "mainnet",
+    "format": {
+      "title": "KasSigner",
+      "decimalPlaces": 1,
+      "showTotalBalance": true
+    },
+    "expected": "Entity X +<0.1 KAS\nTotal Balance: <0.1 KAS"
+  },
+  {
+    "name": "zero-balance",
+    "changeSompi": 2500000000,
+    "balanceSompi": 0,
+    "network": "mainnet",
+    "format": {
+      "title": "KasSigner",
+      "decimalPlaces": 1,
+      "showTotalBalance": true
+    },
+    "expected": "Entity X +25 KAS\nTotal Balance: 0 KAS"
+  },
+  {
+    "name": "threshold",
+    "changeSompi": 10000000,
+    "balanceSompi": 10000000,
+    "network": "mainnet",
+    "format": {
+      "title": "KasSigner",
+      "decimalPlaces": 1,
+      "showTotalBalance": true
+    },
+    "expected": "Entity X +0.1 KAS\nTotal Balance: 0.1 KAS"
+  },
+  {
+    "name": "round-carry",
+    "changeSompi": 99995000000,
+    "balanceSompi": 99995000000,
+    "network": "mainnet",
+    "format": {
+      "title": "KasSigner",
+      "decimalPlaces": 1,
+      "showTotalBalance": true
+    },
+    "expected": "Entity X +1,000 KAS\nTotal Balance: 1,000 KAS"
+  },
+  {
+    "name": "whole-round",
+    "changeSompi": 2550000000,
+    "balanceSompi": 100000000000,
+    "network": "mainnet",
+    "format": {
+      "title": "KasSigner",
+      "decimalPlaces": 0,
+      "showTotalBalance": true
+    },
+    "expected": "Entity X +26 KAS\nTotal Balance: 1,000 KAS"
+  },
+  {
+    "name": "tiny-whole",
+    "changeSompi": 50000000,
+    "balanceSompi": 0,
+    "network": "mainnet",
+    "format": {
+      "title": "KasSigner",
+      "decimalPlaces": 0,
+      "showTotalBalance": true
+    },
+    "expected": "Entity X +<1 KAS\nTotal Balance: 0 KAS"
+  },
+  {
+    "name": "no-balance",
+    "changeSompi": 2550000000,
+    "balanceSompi": 100000000000,
+    "network": "mainnet",
+    "format": {
+      "title": "KasSigner",
+      "decimalPlaces": 1,
+      "showTotalBalance": false
+    },
+    "expected": "Entity X +25.5 KAS"
+  },
+  {
+    "name": "outgoing",
+    "changeSompi": -2550000000,
+    "balanceSompi": 100000000000,
+    "network": "mainnet",
+    "format": {
+      "title": "KasSigner",
+      "decimalPlaces": 1,
+      "showTotalBalance": true
+    },
+    "expected": "Entity X -25.5 KAS\nTotal Balance: 1,000 KAS"
+  },
+  {
+    "name": "testnet",
+    "changeSompi": 2550000000,
+    "balanceSompi": 100000000000,
+    "network": "testnet-10",
+    "format": {
+      "title": "KasSigner",
+      "decimalPlaces": 1,
+      "showTotalBalance": true
+    },
+    "expected": "Entity X +25.5 TKAS\nTotal Balance: 1,000 TKAS"
+  }
+]

@@ -240,7 +240,6 @@ struct WalletPreferences: Codable, Equatable {
     var secondaryCurrency: SecondaryCurrency = .usd
     var priceProvider: PriceProviderChoice = .automatic
     var showsCurrencyConverterInWallet = false
-    var opensToFreshAddress = true
     // Optional for records written before preview privacy became wallet-specific.
     var hideAppSwitcherPreview: Bool? = true
 }
@@ -280,7 +279,6 @@ final class AppPreferences: ObservableObject {
     @Published var priceProvider: PriceProviderChoice { didSet { saveWallet() } }
     @Published var showsCurrencyConverterInWallet: Bool { didSet { saveWallet() } }
 
-    @Published var opensToFreshAddress = true { didSet { saveWallet() } }
     @Published var hideAppSwitcherPreview = true { didSet { saveWallet() } }
     @Published var persistenceAlert: String?
     @Published private(set) var savedWallets: [SavedWalletPreferences] = []
@@ -344,7 +342,6 @@ final class AppPreferences: ObservableObject {
         showsCurrencyConverterInWallet = defaults.object(
             forKey: Key.showsCurrencyConverterInWallet
         ) as? Bool ?? false
-        opensToFreshAddress = defaults.object(forKey: "kassigner.receive.openToFreshAddress.v1") as? Bool ?? true
         hideAppSwitcherPreview = defaults.object(forKey: "kassigner.security.hideAppSwitcherPreview") as? Bool ?? true
         legacyPreferences = currentWalletPreferences
         do {
@@ -434,7 +431,6 @@ final class AppPreferences: ObservableObject {
             explorer: explorer, showsGraphColors: showsGraphColors, utxoCardDefault: utxoCardDefault,
             addressStatusDisplayMode: addressStatusDisplayMode, secondaryCurrency: secondaryCurrency,
             priceProvider: priceProvider, showsCurrencyConverterInWallet: showsCurrencyConverterInWallet,
-            opensToFreshAddress: opensToFreshAddress,
             hideAppSwitcherPreview: hideAppSwitcherPreview
         )
     }
@@ -451,7 +447,6 @@ final class AppPreferences: ObservableObject {
         secondaryCurrency = value.secondaryCurrency
         priceProvider = value.priceProvider
         showsCurrencyConverterInWallet = value.showsCurrencyConverterInWallet
-        opensToFreshAddress = value.opensToFreshAddress
         hideAppSwitcherPreview = value.hideAppSwitcherPreview
             ?? legacyPreferences.hideAppSwitcherPreview ?? true
     }

@@ -155,6 +155,12 @@ struct SettingsView: View {
                         Text("Tabs")
                     }
 
+                    NavigationLink {
+                        NotificationsSettingsView()
+                    } label: {
+                        Text("Notifications")
+                    }
+
                     Picker("Explorer", selection: $preferences.explorer) {
                         ForEach(ExplorerChoice.allCases) { explorer in
                             Text(explorer.title).tag(explorer)

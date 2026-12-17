@@ -138,7 +138,6 @@ final class WalletPreferencesPersistenceTests: XCTestCase {
         XCTAssertEqual(value.secondaryCurrency, .usd, file: file, line: line)
         XCTAssertEqual(value.priceProvider, .automatic, file: file, line: line)
         XCTAssertFalse(value.showsCurrencyConverterInWallet, file: file, line: line)
-        XCTAssertTrue(value.opensToFreshAddress, file: file, line: line)
         XCTAssertTrue(value.hideAppSwitcherPreview, file: file, line: line)
     }
 
@@ -173,7 +172,6 @@ final class WalletPreferencesPersistenceTests: XCTestCase {
             value.secondaryCurrency = .btc
             value.priceProvider = .coinPaprika
             value.showsCurrencyConverterInWallet = true
-            value.opensToFreshAddress = false
             value.hideAppSwitcherPreview = false
             value.activate(other)
             assertDefaults(value)
@@ -191,7 +189,6 @@ final class WalletPreferencesPersistenceTests: XCTestCase {
             XCTAssertEqual(reloaded.secondaryCurrency, .btc)
             XCTAssertEqual(reloaded.priceProvider, .coinPaprika)
             XCTAssertTrue(reloaded.showsCurrencyConverterInWallet)
-            XCTAssertFalse(reloaded.opensToFreshAddress)
             XCTAssertFalse(reloaded.hideAppSwitcherPreview)
             XCTAssertEqual(reloaded.savedWallets.first { $0.id == first.stableIdentity }?.name, "Renamed")
             reloaded.activate(other)
@@ -222,6 +219,13 @@ final class WalletPreferencesPersistenceTests: XCTestCase {
         XCTAssertEqual(reloaded.customNodeURL, "wss://example.invalid")
     }
 
+    func testLegacyFreshAddressFieldDoesNotAffectRemainingPreferences() throws {
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(WalletPreferences())) as? [String: Any])
+        object["opensToFreshAddress"] = false
+        let restored = try JSONDecoder().decode(WalletPreferences.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertEqual(restored, WalletPreferences())
+    }
+
     func testMigrationPreservesLegacyChoicesOnlyForExistingWallets() {
         defaults.set("light", forKey: "kassigner.appearanceTheme.v1")
         defaults.set(2, forKey: "kassigner.kasBalanceDecimalPlaces.v1")
@@ -238,7 +242,6 @@ final class WalletPreferencesPersistenceTests: XCTestCase {
             XCTAssertEqual(value.kasBalanceDecimalPlaces, .two)
             XCTAssertEqual(value.addressStatusDisplayMode, .off)
             XCTAssertEqual(value.utxoCardDefault, .kyc)
-            XCTAssertFalse(value.opensToFreshAddress)
         }
         value.appearanceTheme = .dark
         let reloaded = makePreferences()

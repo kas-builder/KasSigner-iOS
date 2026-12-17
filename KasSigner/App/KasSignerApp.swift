@@ -14,6 +14,8 @@ struct KasSignerApp: App {
     @StateObject private var appLockService = AppLockService()
     @StateObject private var copyFeedbackCenter = CopyFeedbackCenter()
     @StateObject private var protectedVaultStore = ProtectedVaultStore()
+    @StateObject private var notificationSettings = NotificationSettings()
+    @StateObject private var notificationBackend = NotificationBackendClient()
 
     var body: some Scene {
         WindowGroup {
@@ -42,6 +44,22 @@ struct KasSignerApp: App {
             .environmentObject(appLockService)
             .environmentObject(copyFeedbackCenter)
             .environmentObject(protectedVaultStore)
+            .environmentObject(notificationSettings)
+            .environmentObject(notificationBackend)
+            .task(id: notificationSettings.configuration) {
+                guard notificationSettings.storageError == nil, notificationBackend.isPaired else { return }
+                do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
+                await notificationBackend.perform("sync", settings: notificationSettings)
+            }
+            .task {
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                    guard scenePhase == .active, notificationSettings.storageError == nil,
+                          notificationBackend.isPaired, !notificationBackend.busy,
+                          notificationBackend.synchronizedConfiguration != notificationSettings.configuration else { continue }
+                    await notificationBackend.perform("sync", settings: notificationSettings)
+                }
+            }
             .modelContainer(for: [PortfolioAccount.self, PortfolioTransaction.self])
             .alert("Wallet Settings", isPresented: Binding(
                 get: { preferences.persistenceAlert != nil },
@@ -65,6 +83,10 @@ struct KasSignerApp: App {
             }
             .onChange(of: scenePhase) { _, phase in
                 guard phase == .active else { return }
+                notificationSettings.reload()
+                if notificationBackend.isPaired {
+                    Task { await notificationBackend.perform("sync", settings: notificationSettings) }
+                }
                 _ = walletStore.resumePendingAccountDeletions { profileID in
                     WalletSnapshotCache.shared.remove(profileID: profileID)
                     coinControlStore.removeProfileSession(profileID: profileID)

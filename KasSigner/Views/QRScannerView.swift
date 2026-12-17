@@ -12,14 +12,20 @@ struct QRScannerView: View {
     let onScan: (String) -> Void
     let feedback: QRScanFeedback
     let progressText: String?
+    let title: String
+    let permissionMessage: String
 
     init(
         feedback: QRScanFeedback = .idle,
         progressText: String? = nil,
+        title: String = "Scan Wallet",
+        permissionMessage: String = "Allow camera access in Settings to scan the public wallet QR shown by your M5 KasSigner.",
         onScan: @escaping (String) -> Void
     ) {
         self.feedback = feedback
         self.progressText = progressText
+        self.title = title
+        self.permissionMessage = permissionMessage
         self.onScan = onScan
     }
 
@@ -37,7 +43,7 @@ struct QRScannerView: View {
                     ContentUnavailableView {
                         Label("Camera Access Required", systemImage: "camera.fill")
                     } description: {
-                        Text("Allow camera access in Settings to scan the public wallet QR shown by your M5 KasSigner.")
+                        Text(permissionMessage)
                     }
                     .foregroundStyle(.white)
                 } else {
@@ -91,7 +97,7 @@ struct QRScannerView: View {
                     }
                 }
             }
-            .navigationTitle("Scan Wallet")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbarColorScheme(.dark, for: .navigationBar)
             .toolbarBackground(.hidden, for: .navigationBar)

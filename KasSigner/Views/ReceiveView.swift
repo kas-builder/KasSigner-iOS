@@ -29,6 +29,10 @@ actor AddressUsageChecker {
 
     private let freshCacheLifetime: TimeInterval = 30
     private var cachedStatuses: [String: CacheEntry] = [:]
+    private var inFlight: [String: Task<AddressUsageStatus, Error>] = [:]
+    private let session: URLSession
+
+    init(session: URLSession = .shared) { self.session = session }
 
     func status(
         for address: String,
@@ -41,38 +45,70 @@ actor AddressUsageChecker {
             }
         }
 
-        let apiBase: String
-        if address.hasPrefix("kaspa:") {
-            apiBase = "https://api.kaspa.org"
-        } else if address.hasPrefix("kaspatest:") {
-            apiBase = "https://api-tn10.kaspa.org"
-        } else {
-            throw AddressUsageError.invalidAddress
+        if let pending = inFlight[address] {
+            return try await pending.value
         }
 
-        let url = URL(string: apiBase)!
-            .appending(path: "addresses")
-            .appending(path: address)
-            .appending(path: "transactions-count")
+        let session = session
+        let pending = Task<AddressUsageStatus, Error> {
+            let apiBase: String
+            if address.hasPrefix("kaspa:") {
+                apiBase = "https://api.kaspa.org"
+            } else if address.hasPrefix("kaspatest:") {
+                apiBase = "https://api-tn10.kaspa.org"
+            } else {
+                throw AddressUsageError.invalidAddress
+            }
 
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 10
-        request.cachePolicy = .reloadIgnoringLocalCacheData
+            let url = URL(string: apiBase)!
+                .appending(path: "addresses")
+                .appending(path: address)
+                .appending(path: "transactions-count")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse,
-              (200...299).contains(httpResponse.statusCode) else {
-            throw AddressUsageError.invalidResponse
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 10
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+
+            let (data, response) = try await session.data(for: request)
+            guard let httpResponse = response as? HTTPURLResponse,
+                  (200...299).contains(httpResponse.statusCode) else {
+                throw AddressUsageError.invalidResponse
+            }
+
+            let result = try JSONDecoder().decode(AddressTransactionCountResponse.self, from: data)
+            guard result.total >= 0 else {
+                throw AddressUsageError.invalidTransactionCount
+            }
+
+            let status: AddressUsageStatus = result.total == 0 ? .fresh : .used
+            return status
         }
-
-        let result = try JSONDecoder().decode(AddressTransactionCountResponse.self, from: data)
-        guard result.total >= 0 else {
-            throw AddressUsageError.invalidTransactionCount
-        }
-
-        let status: AddressUsageStatus = result.total == 0 ? .fresh : .used
+        inFlight[address] = pending
+        defer { inFlight.removeValue(forKey: address) }
+        let status = try await pending.value
         cachedStatuses[address] = CacheEntry(status: status, checkedAt: Date())
         return status
+    }
+}
+
+/// Select the first historical gap, never the highest derived or last viewed index.
+@MainActor
+enum FreshReceiveAddressSelection {
+    static func index(in addresses: [String], cachedIndex: Int?,
+                      isLocallyUsed: (String) -> Bool,
+                      verifyCached: (String) async throws -> Bool,
+                      fetchActive: ([String]) async throws -> Set<String>) async throws -> Int? {
+        try Task.checkCancellation()
+        guard !addresses.isEmpty else { return nil }
+        if let cachedIndex, addresses.indices.contains(cachedIndex),
+           !isLocallyUsed(addresses[cachedIndex]),
+           try await verifyCached(addresses[cachedIndex]) {
+            try Task.checkCancellation()
+            return cachedIndex
+        }
+        let active = Set(try await fetchActive(addresses).map { $0.lowercased() })
+        try Task.checkCancellation()
+        return addresses.firstIndex { !active.contains($0.lowercased()) && !isLocallyUsed($0) }
     }
 }
 
@@ -90,6 +126,7 @@ struct ReceiveView: View {
     @EnvironmentObject private var engine: KasSignerEngine
     @EnvironmentObject private var preferences: AppPreferences
     @EnvironmentObject private var copyFeedbackCenter: CopyFeedbackCenter
+    @EnvironmentObject private var notificationSettings: NotificationSettings
 
     let profile: WalletProfile
 
@@ -102,7 +139,7 @@ struct ReceiveView: View {
     @State private var addressChain: AddressChain = .receive
     @State private var showingChangeAddressWarning = false
     @State private var showingAddressPicker = false
-    private var opensToFreshAddress: Bool { preferences.opensToFreshAddress }
+    @State private var freshAddressSelectionID: UUID?
 
     private let context = CIContext()
     private let filter = CIFilter.qrCodeGenerator()
@@ -238,11 +275,23 @@ struct ReceiveView: View {
                     .accessibilityHint("Copies the full receive address")
                     .modifier(AppAddressBubble())
 
-                    if addressChain == .receive {
-                        Toggle("Open to Fresh Address", isOn: $preferences.opensToFreshAddress)
-                            .tint(Color(red: 0.20, green: 0.62, blue: 0.57))
-                            .padding(.horizontal, 16)
-                    }
+                    Toggle("Track Address Activity", isOn: Binding(
+                        get: {
+                            notificationSettings.isTracking(address: currentAddress, network: activeProfile.network)
+                        },
+                        set: { enabled in
+                            notificationSettings.setTracking(enabled, address: currentAddress,
+                                profile: activeProfile,
+                                label: "\(addressChain.rawValue) \(selectedAddressIndex + 1)")
+                            if let error = notificationSettings.storageError {
+                                addressErrorTitle = "Unable to Save Tracking"
+                                addressErrorMessage = error
+                            }
+                        }
+                    ))
+                    .tint(Color(red: 0.20, green: 0.62, blue: 0.57))
+                    .padding(.horizontal, 16)
+                    .disabled(currentAddress.isEmpty)
                 }
 
                 if needsMoreDerivedAddresses {
@@ -312,7 +361,7 @@ struct ReceiveView: View {
             await checkAddressUsage(currentAddress)
         }
         .task(id: oldestFreshAddressTaskID) {
-            guard addressChain == .receive, opensToFreshAddress else { return }
+            guard addressChain == .receive else { return }
             await selectOldestFreshAddress()
         }
         .onAppear {
@@ -323,15 +372,8 @@ struct ReceiveView: View {
             addressWasManuallySelected = false
             selectInitialAddress()
         }
-        .onChange(of: opensToFreshAddress) { _, _ in
-            guard addressChain == .receive else { return }
-            addressWasManuallySelected = false
-            selectInitialAddress()
-        }
         .onDisappear {
-            if addressChain != .receive
-                || !opensToFreshAddress
-                || addressWasManuallySelected {
+            if addressChain != .receive || addressWasManuallySelected {
                 persistSelectedAddressIndex()
             }
         }
@@ -404,7 +446,7 @@ struct ReceiveView: View {
     }
 
     private var oldestFreshAddressTaskID: String {
-        "\(profile.id.uuidString):\(addressChain.rawValue):\(currentAddresses.count):\(opensToFreshAddress)"
+        "\(profile.id.uuidString):\(addressChain.rawValue):\(currentAddresses.count)"
     }
 
     @ViewBuilder
@@ -567,55 +609,53 @@ struct ReceiveView: View {
     @MainActor
     private func selectOldestFreshAddress(forceRefresh: Bool = false) async {
         let addresses = activeProfile.receiveAddresses
-        guard !addresses.isEmpty else { return }
+        guard addressChain == .receive, !addressWasManuallySelected, !addresses.isEmpty else { return }
 
-        if !forceRefresh,
-           let cachedIndex = activeProfile.earliestFreshReceiveIndex,
-           addresses.indices.contains(cachedIndex),
-           !walletStore.isReceiveAddressLocallyUsed(
-               addresses[cachedIndex],
-               profileID: profile.id
-           ) {
-            selectedAddressIndex = cachedIndex
-            addressUsageStatus = .fresh
-            return
+        let selectionID = UUID()
+        freshAddressSelectionID = selectionID
+        defer {
+            if freshAddressSelectionID == selectionID { freshAddressSelectionID = nil }
         }
-
         do {
-            let historicallyActive: Set<String>
-            if preferences.network == .testnet10 {
-                historicallyActive = try await Testnet10AddressActivityClient()
-                    .activeAddresses(in: addresses)
-            } else {
-                historicallyActive = try await TransactionHistoryClient()
-                    .activeAddresses(in: addresses)
-            }
+            let network = activeProfile.network
+            let earliestFreshIndex = try await FreshReceiveAddressSelection.index(
+                in: addresses,
+                cachedIndex: forceRefresh ? nil : activeProfile.earliestFreshReceiveIndex,
+                isLocallyUsed: { walletStore.isReceiveAddressLocallyUsed($0, profileID: profile.id) },
+                verifyCached: { try await AddressUsageChecker.shared.status(for: $0) == .fresh },
+                fetchActive: { addresses in
+                    if network == KaspaNetwork.testnet10.rawValue {
+                        return try await Testnet10AddressActivityClient().activeAddresses(in: addresses)
+                    }
+                    return try await TransactionHistoryClient().activeAddresses(in: addresses)
+                }
+            )
             try Task.checkCancellation()
-            guard !addressWasManuallySelected else { return }
-
-            guard let earliestFreshIndex = addresses.firstIndex(where: { address in
-                !historicallyActive.contains(address.lowercased())
-                    && !walletStore.isReceiveAddressLocallyUsed(
-                        address,
-                        profileID: profile.id
-                    )
-            }) else { return }
-
-            var updatedProfile = activeProfile
-            updatedProfile.earliestFreshReceiveIndex = earliestFreshIndex
-            guard walletStore.update(updatedProfile) else {
-                addressErrorTitle = "Unable to Save Address"
-                addressErrorMessage = "KasSigner couldn't save the fresh receive-address choice. Your current address was kept. Please try again."
+            guard addressChain == .receive, !addressWasManuallySelected,
+                  freshAddressSelectionID == selectionID else { return }
+            guard let earliestFreshIndex else {
+                addressUsageStatus = .used
                 return
+            }
+
+            if activeProfile.earliestFreshReceiveIndex != earliestFreshIndex {
+                var updatedProfile = activeProfile
+                updatedProfile.earliestFreshReceiveIndex = earliestFreshIndex
+                guard walletStore.update(updatedProfile) else {
+                    addressErrorTitle = "Unable to Save Address"
+                    addressErrorMessage = "KasSigner couldn't save the fresh receive-address choice. Your current address was kept. Please try again."
+                    return
+                }
             }
             selectedAddressIndex = earliestFreshIndex
             addressUsageStatus = .fresh
         } catch is CancellationError {
             return
         } catch {
-            // Keep the current address when complete historical activity
-            // cannot be verified; never guess that a later address is fresh.
-            return
+            // An unavailable indexer cannot establish freshness. Keep the last choice.
+            guard addressChain == .receive, !addressWasManuallySelected,
+                  freshAddressSelectionID == selectionID else { return }
+            addressUsageStatus = .unavailable
         }
     }
 
@@ -651,9 +691,9 @@ struct ReceiveView: View {
             guard address == currentAddress else { return }
             addressUsageStatus = status
             if addressChain == .receive,
-               opensToFreshAddress,
-               status == .used,
-               activeProfile.earliestFreshReceiveIndex == selectedAddressIndex {
+               !addressWasManuallySelected,
+               freshAddressSelectionID == nil,
+               status == .used {
                 await selectOldestFreshAddress(forceRefresh: true)
             }
         } catch is CancellationError {
@@ -673,25 +713,14 @@ struct ReceiveView: View {
 
         let preferredIndex: Int
         if addressChain == .receive {
-            if opensToFreshAddress {
-                if let cachedIndex = activeProfile.earliestFreshReceiveIndex,
-                   addresses.indices.contains(cachedIndex),
-                   !walletStore.isReceiveAddressLocallyUsed(
-                       addresses[cachedIndex],
-                       profileID: profile.id
-                   ) {
-                    preferredIndex = cachedIndex
-                } else {
-                    preferredIndex = walletStore.lastViewedReceiveIndex(
-                        for: profile.id,
-                        addressCount: addresses.count
-                    )
-                }
+            if let cachedIndex = activeProfile.earliestFreshReceiveIndex,
+               addresses.indices.contains(cachedIndex),
+               !walletStore.isReceiveAddressLocallyUsed(addresses[cachedIndex], profileID: profile.id) {
+                preferredIndex = cachedIndex
             } else {
-                preferredIndex = walletStore.lastViewedReceiveIndex(
-                    for: profile.id,
-                    addressCount: addresses.count
-                )
+                preferredIndex = addresses.firstIndex {
+                    !walletStore.isReceiveAddressLocallyUsed($0, profileID: profile.id)
+                } ?? 0
             }
         } else {
             preferredIndex = max(
