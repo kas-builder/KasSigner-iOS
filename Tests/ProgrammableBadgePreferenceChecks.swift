@@ -11,16 +11,17 @@ import Foundation
         let prefs = AppPreferences(defaults: defaults, storage: storage)
         prefs.migrateExistingWallets([])
         prefs.activate(main)
-        precondition(prefs.showsProgrammableUTXOBadge)
+        precondition(prefs.showsProgrammableUTXOBadge && prefs.openToFreshAddress)
+        prefs.openToFreshAddress = false
         prefs.showsProgrammableUTXOBadge = false
         precondition(prefs.persistenceAlert == nil)
         prefs.activate(test)
-        precondition(prefs.showsProgrammableUTXOBadge)
+        precondition(prefs.showsProgrammableUTXOBadge && prefs.openToFreshAddress)
         prefs.activate(main)
-        precondition(!prefs.showsProgrammableUTXOBadge)
+        precondition(!prefs.showsProgrammableUTXOBadge && !prefs.openToFreshAddress)
         let restored = AppPreferences(defaults: defaults, storage: storage)
         restored.activate(WalletProfile(name: "Reimported", kpub: main.kpub))
-        precondition(!restored.showsProgrammableUTXOBadge)
+        precondition(!restored.showsProgrammableUTXOBadge && !restored.openToFreshAddress)
         restored.activate(test)
         precondition(restored.showsProgrammableUTXOBadge)
 
@@ -32,13 +33,14 @@ import Foundation
         var account = wallets[main.stableIdentity] as! [String: Any]
         var settings = account["preferences"] as! [String: Any]
         settings.removeValue(forKey: "showsProgrammableUTXOBadge")
+        settings.removeValue(forKey: "openToFreshAddress")
         account["preferences"] = settings
         wallets[main.stableIdentity] = account
         document["wallets"] = wallets
         try JSONSerialization.data(withJSONObject: document).write(to: file, options: .atomic)
         let legacy = AppPreferences(defaults: defaults, storage: storage)
         legacy.activate(main)
-        precondition(legacy.persistenceAlert == nil && legacy.showsProgrammableUTXOBadge)
+        precondition(legacy.persistenceAlert == nil && legacy.showsProgrammableUTXOBadge && legacy.openToFreshAddress)
         print("Passed default-on badges, independent network/account settings, wallet switching, relaunch/reimport persistence, and legacy-record decoding")
     }
 }

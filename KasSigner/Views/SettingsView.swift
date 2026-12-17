@@ -183,6 +183,8 @@ struct SettingsView: View {
                             Text(mode.title).tag(mode)
                         }
                     }
+
+                    Toggle("Open to Fresh Address", isOn: $preferences.openToFreshAddress)
                 } header: {
                     Text("Preferences")
                 }

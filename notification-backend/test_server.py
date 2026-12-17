@@ -400,6 +400,102 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(self.backend.status()['pending'],0)
         self.assertEqual(server.groups(c)[0]['watched'],{B})
 
+    def test_pause_all_then_track_all_does_not_replay_accepted_but_unacknowledged_alert(self):
+        self.backend.save(config()); self.backend.tick()
+        self.pages[A] = [tx('already-received',outputs=[output(A,100000000)])]
+        transport = self.backend.transport
+        def lost_ack(url,data=None,headers=None):
+            result = transport(url,data,headers)
+            if data is not None: raise TimeoutError('Accepted upstream, response lost')
+            return result
+        self.backend.transport = lost_ack
+        self.backend.tick()
+        self.assertEqual(len(self.posts),1)
+        self.assertEqual(self.backend.status()['pending'],1)
+        paused = config()
+        for address in paused['addresses']: address['enabled'] = False
+        self.backend.save(paused)
+        self.assertEqual(self.backend.status()['pending'],0)
+        self.backend.save(config())
+        self.backend.transport = transport
+        self.backend.tick()
+        self.assertEqual(len(self.posts),1)
+        self.pages[A].insert(0,tx('new-after-resume',outputs=[output(A,200000000)],at=200))
+        self.backend.tick()
+        self.assertEqual(len(self.posts),2)
+
+    def test_pause_one_preserves_unrelated_retry_deadline_and_never_revives_canceled_alert(self):
+        self.backend.save(config()); self.backend.tick()
+        self.pages[A] = [tx('payment-a',outputs=[output(A,100000000)])]
+        self.pages[B] = [tx('payment-b',outputs=[output(B,200000000)])]
+        self.backend.scan(*self.backend.config())
+        transport = self.backend.transport
+        def failed(url,data=None,headers=None):
+            if data is not None: raise TimeoutError()
+            return transport(url,data,headers)
+        self.backend.transport = failed
+        self.backend.delivery_tick()
+        retry = self.backend.next_delivery
+        paused = config(); paused['addresses'][0]['enabled'] = False
+        self.backend.save(paused)
+        self.assertEqual(self.backend.status()['pending'],1)
+        self.assertEqual(self.backend.next_delivery,retry)
+        resumed = config(); resumed['messageFormat']['title']='Edited title'
+        self.backend.save(resumed)
+        self.assertEqual(self.backend.next_delivery,retry)
+        self.backend.transport = transport
+        self.backend.delivery_tick()
+        self.assertEqual(self.posts,[])
+        with patch('server.time.time',return_value=retry+1): self.backend.delivery_tick()
+        self.assertEqual(len(self.posts),1)
+        self.assertIn('Change 0',json.loads(self.posts[0][1])['message'])
+        self.backend.tick()
+        self.assertEqual(len(self.posts),1)
+
+    def test_pause_cancels_remaining_rows_already_fetched_by_delivery_worker(self):
+        self.backend.save(config()); self.backend.tick()
+        self.pages[A] = [tx('payment-a',outputs=[output(A,100000000)])]
+        self.pages[B] = [tx('payment-b',outputs=[output(B,200000000)])]
+        self.backend.scan(*self.backend.config())
+        transport = self.backend.transport
+        started,release = threading.Event(),threading.Event()
+        def in_flight(url,data=None,headers=None):
+            if data is not None:
+                started.set()
+                if not release.wait(3): raise TimeoutError()
+            return transport(url,data,headers)
+        self.backend.transport = in_flight
+        worker=threading.Thread(target=self.backend.delivery_tick); worker.start()
+        try:
+            self.assertTrue(started.wait(2))
+            paused=config()
+            for address in paused['addresses']: address['enabled']=False
+            self.backend.save(paused)
+            self.backend.save(config())
+        finally:
+            release.set(); worker.join(4)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(len(self.posts),1) # The first request was already in flight.
+        self.assertEqual(self.backend.status()['pending'],0)
+        self.backend.delivery_tick()
+        self.assertEqual(len(self.posts),1)
+
+    def test_canceled_legacy_and_address_alerts_stay_canceled_after_restart(self):
+        self.queue_payment_without_delivery()
+        with self.backend.db:
+            self.backend.db.execute('INSERT INTO outbox(group_id,txid,kind,body,server,topic,source_addresses) VALUES(?,?,?,?,?,?,?)',
+                (GROUP,'legacy-paused','incoming','Legacy','https://ntfy.sh','test-fixture',json.dumps([A])))
+        paused=config()
+        for address in paused['addresses']: address['enabled']=False
+        self.backend.save(paused)
+        self.assertEqual(self.backend.status()['pending'],0)
+        transport=self.backend.transport
+        self.backend.db.close()
+        self.backend=server.Backend(self.temp.name,transport)
+        self.backend.save(config()); self.backend.delivery_tick()
+        self.assertEqual(self.posts,[])
+        self.assertEqual(self.backend.status()['pending'],0)
+
     def test_remove_all_selected_addresses_stops_address_queries(self):
         c = config(); c['addresses'] = []; c['accounts'] = []
         self.backend.save(c)
@@ -563,7 +659,11 @@ class BackendTests(unittest.TestCase):
         self.backend.tick(); self.assertEqual(self.backend.status()['pending'],1)
         c['messageFormat']=dict(title='Updated',decimalPlaces=0,showTotalBalance=False)
         c['addresses'][0]['notificationName']='Entity Y'
+        retry = self.backend.next_delivery
         self.backend.save(c); self.backend.transport=transport; self.backend.tick()
+        self.assertEqual(self.posts,[])
+        self.assertEqual(self.backend.next_delivery,retry)
+        with patch('server.time.time',return_value=retry+1): self.backend.delivery_tick()
         payload=json.loads(self.posts[0][1])
         self.assertEqual(payload['title'],'Updated')
         self.assertEqual(payload['message'],'Entity Y +26 TKAS')
@@ -659,6 +759,69 @@ class BackendTests(unittest.TestCase):
         with self.assertRaises(ValueError): self.backend.save(c)
         c=config(); c['addresses'].append(dict(c['addresses'][0],id='duplicate',accountID=None))
         with self.assertRaises(ValueError): self.backend.save(c)
+
+    def test_http_delivery_conflicts_editability_and_restart(self):
+        http = ThreadingHTTPServer(('127.0.0.1',0),server.Handler)
+        http.backend, http.token = self.backend, 'fixture-only-token'
+        thread = threading.Thread(target=http.serve_forever,daemon=True); thread.start()
+        base = f'http://127.0.0.1:{http.server_port}/v1/'
+        def call(path, value=None, method='GET'):
+            request = Request(base+path, method=method,
+                data=json.dumps(value).encode() if value is not None else None,
+                headers={'Authorization':'Bearer fixture-only-token','Content-Type':'application/json'})
+            with urlopen(request) as response:
+                return json.load(response)
+        try:
+            first = config()
+            call('configuration',first,'PUT')
+            self.backend.tick()
+            old = copy.deepcopy(first)
+            remote = call('status')
+            self.assertIn('delivery-conflict-protection', remote['features'])
+            updated = copy.deepcopy(first)
+            updated['topic'] = 'new-editable-topic'
+            updated['expectedDelivery'] = remote['delivery']
+            call('configuration',updated,'PUT')
+            preserved = self.backend.config()
+            checkpoints = list(self.backend.db.execute('SELECT * FROM cursors'))
+            for stale in (old, dict(old, expectedDelivery=remote['delivery'])):
+                with self.assertRaises(HTTPError) as error:
+                    call('configuration',stale,'PUT')
+                self.assertEqual(error.exception.code,409)
+                error.exception.close()
+                self.assertEqual(self.backend.config(),preserved)
+            self.assertEqual(list(self.backend.db.execute('SELECT * FROM cursors')),checkpoints)
+            # A legacy device can update other settings only while its route matches.
+            unchanged = copy.deepcopy(updated); unchanged.pop('expectedDelivery')
+            unchanged['intervalSeconds'] = 120
+            call('configuration',unchanged,'PUT')
+            self.assertEqual(self.backend.config()[0]['topic'],'new-editable-topic')
+            # Restart does not remove protection or require a hardcoded topic.
+            reopened = server.Backend(self.temp.name,self.backend.transport)
+            try:
+                with self.assertRaises(server.DeliveryConflict):
+                    reopened.save(old,protect_delivery=True)
+            finally:
+                reopened.db.close()
+            # Deliberately editing again requires a fresh server acknowledgment.
+            final = copy.deepcopy(unchanged)
+            final['topic'] = 'another-editable-topic'
+            final['expectedDelivery'] = call('status')['delivery']
+            call('configuration',final,'PUT')
+            before = len(self.posts)
+            with self.assertRaises(HTTPError) as error:
+                call('test',{'expectedDelivery':remote['delivery']},'POST')
+            self.assertEqual(error.exception.code,409); error.exception.close()
+            self.assertEqual(len(self.posts),before)
+            call('test',{'expectedDelivery':call('status')['delivery']},'POST')
+            self.assertEqual(json.loads(self.posts[-1][1])['topic'],'another-editable-topic')
+            # New real activity follows the current route; baseline/checkpoints survive.
+            self.pages[A] = [tx('after-topic-edit',outputs=[output(A,100000000)])]
+            self.backend.tick()
+            self.assertEqual(json.loads(self.posts[-1][1])['topic'],'another-editable-topic')
+            self.assertEqual(self.backend.status()['pending'],0)
+        finally:
+            http.shutdown(); http.server_close(); thread.join()
 
     def test_api_requires_authentication(self):
         http = ThreadingHTTPServer(('127.0.0.1',0),server.Handler)

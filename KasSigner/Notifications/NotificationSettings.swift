@@ -185,10 +185,21 @@ final class NotificationSettings: ObservableObject {
         }
     }
 
-    func setAllTracking(_ enabled: Bool) {
+    func setAllTracking(_ enabled: Bool, network: KaspaNetwork) {
         update { config in
-            for index in config.addresses.indices {
+            for index in config.addresses.indices where config.addresses[index].network == network.rawValue {
                 config.addresses[index].enabled = enabled
+            }
+        }
+    }
+
+    func removeAllAddresses(network: KaspaNetwork) {
+        update { config in
+            config.addresses.removeAll { $0.network == network.rawValue }
+            config.accounts.removeAll { account in
+                account.network == network.rawValue
+                    && NotificationMessageFormat.singleLine(account.notificationName ?? "").isEmpty
+                    && !config.addresses.contains { $0.accountID == account.id }
             }
         }
     }
@@ -221,6 +232,11 @@ enum NotificationAddressReadiness: Equatable {
     }
 }
 
+struct NotificationDeliveryDestination: Codable, Equatable {
+    let server: String
+    let topic: String
+}
+
 struct NotificationBackendStatus: Decodable {
     struct Address: Decodable {
         let id: String
@@ -243,6 +259,7 @@ struct NotificationBackendStatus: Decodable {
     let features: [String]?
     let addresses: [Address]?
     let deliveryError: String?
+    let delivery: NotificationDeliveryDestination?
 
     var supportsMessageFormat: Bool {
         features?.contains("message-format") == true
@@ -502,6 +519,12 @@ final class NotificationBackendClient: ObservableObject {
             }
             return
         }
+        if action == "test" {
+            // Another paired device may have changed the server since our last sync.
+            await perform("sync", settings: settings, force: true)
+            guard error == nil, !busy,
+                  synchronizedConfiguration == settings.configuration else { return }
+        }
         let config = settings.configuration
         // Lifecycle, debounce, and queued callers may request the same settings.
         if action == "sync", !force, synchronizedConfiguration == config {
@@ -522,19 +545,42 @@ final class NotificationBackendClient: ObservableObject {
             }
         }
         do {
-            let endpoint = action == "sync" ? "configuration" : action
-            let body = action == "sync" ? try JSONEncoder().encode(config) : nil
+            let isSync = action == "sync" || action == "saveDelivery"
+            var expectedDelivery: NotificationDeliveryDestination?
+            if action == "saveDelivery" {
+                let remote: NotificationBackendStatus = try await request("v1/status", method: "GET", configuration: config)
+                guard generation == connectionGeneration else { return }
+                guard remote.features?.contains("delivery-conflict-protection") == true,
+                      let destination = remote.delivery else {
+                    throw Self.failure("Update the backend using the setup command before changing delivery settings.")
+                }
+                expectedDelivery = destination
+            }
+            let endpoint = isSync ? "configuration" : action
+            var body = isSync ? try JSONEncoder().encode(config) : nil
+            if isSync, let expectedDelivery {
+                var object = try JSONSerialization.jsonObject(with: body!) as! [String: Any]
+                object["expectedDelivery"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(expectedDelivery))
+                body = try JSONSerialization.data(withJSONObject: object)
+            } else if action == "test" {
+                let destination = NotificationDeliveryDestination(server: config.ntfyServer.trimmingCharacters(in: CharacterSet(charactersIn: "/")), topic: config.topic)
+                body = try JSONSerialization.data(withJSONObject: ["expectedDelivery": ["server": destination.server, "topic": destination.topic]])
+            }
             let response: NotificationBackendStatus = try await request("v1/\(endpoint)",
-                method: action == "sync" ? "PUT" : (action == "status" ? "GET" : "POST"),
+                method: isSync ? "PUT" : (action == "status" ? "GET" : "POST"),
                 configuration: config, body: body)
             guard generation == connectionGeneration else { return }
             status = response
             lastConnectionCheck = Date()
-            if action == "sync", !response.supportsMessageFormat {
+            if isSync, !response.supportsMessageFormat {
                 throw Self.failure("Update the backend using the setup command to apply notification settings.")
             }
+            if let delivery = response.delivery,
+               delivery.topic != config.topic || delivery.server != config.ntfyServer.trimmingCharacters(in: CharacterSet(charactersIn: "/")) {
+                throw Self.failure("Backend delivery settings do not match. Open Delivery and save the intended topic again.")
+            }
             error = nil
-            if action == "sync" {
+            if isSync {
                 synchronizedConfiguration = config
                 lastSynchronized = Date()
             }

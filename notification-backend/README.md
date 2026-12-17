@@ -90,8 +90,12 @@ the notification service and preserves its configuration and checkpoints.
 App-side changes made offline show as pending; they retry while the app is active,
 on reopening, or using **Activity → Synchronize Settings**. The Pi checks only
 enabled selections from the last acknowledged list while the phone is offline.
-Pausing/removing an address suppresses queued notifications attributable solely to
-that address; a message already being transmitted cannot be recalled.
+Pausing/removing an address cancels its queued notifications in the same database
+transaction as the settings save. Re-enabling tracking never revives canceled
+rows. Legacy combined messages containing paused addresses are canceled as a whole.
+Tracking/settings changes preserve retry backoff for unrelated queued alerts;
+a message already being transmitted cannot be recalled. Catch-up scanning still
+uses the saved checkpoints; genuinely unseen transactions can be discovered on resume.
 
 In **Monitoring**, choose events and interval, then turn monitoring on. Monitoring
 is off by default. Verify **Activity** reports synchronization and a successful
@@ -103,6 +107,25 @@ restarts. Paused, pending-sync, monitoring-off, and unpaired states remain disti
 Visible address screens refresh readiness while a first check is pending; they
 stop after readiness is established. An older backend reports readiness unavailable
 until its setup command is rerun.
+
+## Delivery conflict protection
+
+The setup command contains no fixed delivery topic. Delivery remains editable in
+KasSigner. Updated backends return their saved server/topic in status and reject
+HTTP configuration uploads with 409 if they change an existing destination without
+an `expectedDelivery` acknowledgment matching the current `{server, topic}`.
+This also blocks older paired apps from silently restoring an obsolete topic.
+Matching-route uploads and initial setup remain compatible with older clients.
+Other configuration fields are not protected from multi-device overwrites.
+
+Delivery → Save explicitly reads the current destination and submits that
+acknowledgment with the chosen settings. A concurrent destination change rejects
+the save; it is never automatically rebased. Retry Save deliberately after a
+conflict. The updated backend is required for explicit destination edits. Test
+notifications synchronize first and include their expected destination, so a route
+change between synchronization and testing fails instead of testing another topic.
+Backend updates preserve settings/checkpoints and do not correct a previously
+wrong topic automatically. Pending alerts retain their originally queued route.
 
 ## Manual pairing-token rotation
 

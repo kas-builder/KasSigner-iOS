@@ -262,14 +262,16 @@ private struct NotificationDeliveryView: View {
                         $0.ntfyServer = cleaned
                         $0.topic = cleanedTopic
                     }
-                    validationError = nil
+                    validationError = settings.storageError
                     testSent = false
+                    if settings.storageError == nil {
+                        Task { await backend.perform("saveDelivery", settings: settings) }
+                    }
                 }
-                .disabled(server == settings.configuration.ntfyServer && topic == settings.configuration.topic)
+                .disabled(backend.busy || (server == settings.configuration.ntfyServer
+                    && topic == settings.configuration.topic && backend.error == nil))
                 Button("Send Test Notification") {
                     Task {
-                        await backend.perform("sync", settings: settings)
-                        guard backend.error == nil else { return }
                         await backend.perform("test", settings: settings)
                         testSent = backend.error == nil
                     }
@@ -392,9 +394,15 @@ private struct NotificationAddressesView: View {
     @EnvironmentObject private var walletStore: WalletStore
     @State private var showingExternalAddress = false
     @State private var showingWalletNames = false
+    @State private var showingRemoveAllConfirmation = false
+    @State private var removalNetwork: KaspaNetwork?
+
+    private var networkAddresses: [NotificationAddress] {
+        settings.configuration.addresses.filter { $0.network == walletStore.activeNetwork.rawValue }
+    }
 
     private var accountIDs: [String] {
-        Array(Set(settings.configuration.addresses.map { $0.accountID ?? "" })).sorted {
+        Array(Set(networkAddresses.map { $0.accountID ?? "" })).sorted {
             title(for: $0).localizedStandardCompare(title(for: $1)) == .orderedAscending
         }
     }
@@ -407,12 +415,12 @@ private struct NotificationAddressesView: View {
     }
 
     private func addresses(for accountID: String) -> [NotificationAddress] {
-        settings.configuration.addresses.filter { ($0.accountID ?? "") == accountID }
+        networkAddresses.filter { ($0.accountID ?? "") == accountID }
     }
 
     var body: some View {
         List {
-            if settings.configuration.addresses.isEmpty {
+            if networkAddresses.isEmpty {
                 Section {
                     Text("No tracked addresses").foregroundStyle(.secondary)
                 }
@@ -460,6 +468,18 @@ private struct NotificationAddressesView: View {
         }
         .navigationTitle("Addresses")
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("Remove all tracked addresses on \(walletStore.activeNetwork.title)?", isPresented: $showingRemoveAllConfirmation,
+                            titleVisibility: .visible) {
+            Button("Remove All", role: .destructive) {
+                guard let removalNetwork, removalNetwork == walletStore.activeNetwork else { return }
+                settings.removeAllAddresses(network: removalNetwork)
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .onChange(of: walletStore.activeNetwork) { _, _ in
+            showingRemoveAllConfirmation = false
+            removalNetwork = nil
+        }
         .task(id: settings.configuration) { await backend.refreshAddressReadiness(settings: settings) }
         .refreshable { await backend.perform("status", settings: settings) }
         .sheet(isPresented: $showingExternalAddress) {
@@ -474,10 +494,15 @@ private struct NotificationAddressesView: View {
                     Button("Add External Address") { showingExternalAddress = true }
                     Button("Wallet Names") { showingWalletNames = true }
                     Divider()
-                    Button("Track All") { settings.setAllTracking(true) }
-                        .disabled(!settings.configuration.addresses.contains { !$0.enabled })
-                    Button("Pause All") { settings.setAllTracking(false) }
-                        .disabled(!settings.configuration.addresses.contains { $0.enabled })
+                    Button("Track All") { settings.setAllTracking(true, network: walletStore.activeNetwork) }
+                        .disabled(!networkAddresses.contains { !$0.enabled })
+                    Button("Pause All") { settings.setAllTracking(false, network: walletStore.activeNetwork) }
+                        .disabled(!networkAddresses.contains { $0.enabled })
+                    Button("Remove All", role: .destructive) {
+                        removalNetwork = walletStore.activeNetwork
+                        showingRemoveAllConfirmation = true
+                    }
+                        .disabled(networkAddresses.isEmpty)
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }

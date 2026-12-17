@@ -25,6 +25,14 @@ DEFAULT = dict(enabled=False, ntfyServer='https://ntfy.sh', topic='', intervalSe
                messageFormat=dict(title='KasSigner',decimalPlaces=1,showTotalBalance=True))
 
 
+class DeliveryConflict(ValueError):
+    pass
+
+
+def delivery_destination(config):
+    return dict(server=config['ntfyServer'].rstrip('/'), topic=config['topic'])
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -253,14 +261,40 @@ class Backend:
         self.db.execute('INSERT INTO logs(time,message) VALUES(?,?)', (int(time.time()), message))
         self.db.execute('DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT 100)')
 
-    def save(self, value):
+    def cancel_untracked_alerts(self, config):
+        # Called inside the same transaction that saves tracking changes.
+        active = {address_key(a['network'],a['address']) for a in config['addresses'] if a['enabled']}
+        watched = {g['id']: g['watched'] for g in groups(config)}
+        canceled = 0
+        for row in self.db.execute('SELECT * FROM outbox WHERE sent=0').fetchall():
+            if row['address'] is not None:
+                keep = row['group_id'] in active
+            else:
+                sources = set(json.loads(row['source_addresses']))
+                keep = row['group_id'] in watched and (not sources or sources.issubset(watched[row['group_id']]))
+            if not keep:
+                self.db.execute('UPDATE outbox SET sent=1 WHERE id=? AND sent=0', (row['id'],))
+                canceled += 1
+        if canceled:
+            self.log(f'Canceled {canceled} queued alerts for paused or removed addresses.')
+            if not self.db.execute('SELECT 1 FROM outbox WHERE sent=0 LIMIT 1').fetchone():
+                self.delivery_error = None
+                self.next_delivery = 0
+
+    def save(self, value, protect_delivery=False):
         config = validate_config(value)
         with self.lock, self.db:
             current, _ = self.config()
+            if protect_delivery:
+                expected = value.get('expectedDelivery')
+                destination = delivery_destination(current)
+                if ((expected is not None and expected != destination)
+                        or (current['topic'] and delivery_destination(config) != destination and expected is None)):
+                    raise DeliveryConflict('Delivery settings changed on the backend. Open Delivery and save the intended topic again.')
             if config != current:
                 self.db.execute('UPDATE settings SET value=?, revision=revision+1 WHERE id=1', (json.dumps(config),))
+                self.cancel_untracked_alerts(config)
                 self.next_check = 0
-                self.next_delivery = 0
                 self.log('Configuration synchronized.')
         return self.status()
 
@@ -269,7 +303,7 @@ class Backend:
         with self.lock:
             state = dict(self.db.execute('SELECT last_check,error FROM status WHERE id=1').fetchone())
             ready_addresses = {(row['network'], row['address']) for row in self.db.execute('SELECT network,address FROM cursors')}
-            return dict(service='kassigner-notifications', version=1, features=['message-format','compact-messages','wallet-names','address-readiness','independent-delivery'], revision=revision, enabled=config['enabled'],
+            return dict(service='kassigner-notifications', version=1, features=['message-format','compact-messages','wallet-names','address-readiness','independent-delivery','delivery-conflict-protection'], revision=revision, enabled=config['enabled'], delivery=delivery_destination(config),
                 lastCheck=state['last_check'], nextCheck=self.next_check if config['enabled'] else 0,
                 error=state['error'] or self.delivery_error, deliveryError=self.delivery_error,
                 addresses=[dict(id=a['id'], ready=(a['network'], a['address']) in ready_addresses)
@@ -406,8 +440,10 @@ class Backend:
         payload = json.dumps(dict(topic=topic,title=title,message=body),ensure_ascii=False).encode('utf-8')
         self.transport(server.rstrip('/') + '/', data=payload, headers={'Content-Type':'application/json'})
 
-    def test(self):
+    def test(self, expected_delivery=None):
         config, _ = self.config()
+        if expected_delivery is not None and expected_delivery != delivery_destination(config):
+            raise DeliveryConflict('Delivery settings changed before the test. Open Delivery and save the intended topic again.')
         if not config['topic']:
             raise ValueError('Set a delivery topic first.')
         formatting = validated_format(config.get('messageFormat',DEFAULT['messageFormat']))
@@ -424,7 +460,11 @@ class Backend:
         with self.lock:
             rows = self.db.execute('SELECT * FROM outbox WHERE sent=0 ORDER BY id LIMIT 50').fetchall()
         for row in rows:
-            current, _ = self.config()
+            with self.lock:
+                # A tracking change can cancel rows already fetched by this worker.
+                if not self.db.execute('SELECT 1 FROM outbox WHERE id=? AND sent=0', (row['id'],)).fetchone():
+                    continue
+                current, _ = self.config()
             if not current['enabled']:
                 return
             entries = {address_key(a['network'],a['address']): a for a in current['addresses'] if a['enabled']}
@@ -535,13 +575,19 @@ class Handler(BaseHTTPRequestHandler):
                 if not 0 < length <= 3000000:
                     return self.reply(413, {'error': 'Configuration is too large.'})
                 value = json.loads(self.rfile.read(length))
-                return self.reply(200, self.server.backend.save(value))
+                return self.reply(200, self.server.backend.save(value, protect_delivery=True))
             if self.command == 'POST' and self.path == '/v1/test':
-                return self.reply(200, self.server.backend.test())
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 <= length <= 2048:
+                    return self.reply(413, {'error': 'Test request is too large.'})
+                value = json.loads(self.rfile.read(length)) if length else {}
+                return self.reply(200, self.server.backend.test(value.get('expectedDelivery')))
             if self.command == 'POST' and self.path == '/v1/check':
                 self.server.backend.next_check = 0
                 return self.reply(200, self.server.backend.status())
             return self.reply(404, {'error': 'Unsupported backend endpoint.'})
+        except DeliveryConflict as error:
+            return self.reply(409, {'error': str(error)})
         except (ValueError, TypeError, KeyError):
             return self.reply(400, {'error': 'Check the configuration and try again.'})
         except Exception:

@@ -243,6 +243,7 @@ struct WalletPreferences: Codable, Equatable {
     // Optional for records written before preview privacy became wallet-specific.
     var hideAppSwitcherPreview: Bool? = true
     var showsProgrammableUTXOBadge: Bool? = true
+    var openToFreshAddress: Bool? = true
 }
 
 struct SavedWalletPreferences: Codable, Identifiable, Equatable {
@@ -280,6 +281,7 @@ final class AppPreferences: ObservableObject {
     @Published var priceProvider: PriceProviderChoice { didSet { saveWallet() } }
     @Published var showsCurrencyConverterInWallet: Bool { didSet { saveWallet() } }
 
+    @Published var openToFreshAddress = true { didSet { saveWallet() } }
     @Published var showsProgrammableUTXOBadge = true { didSet { saveWallet() } }
     @Published var hideAppSwitcherPreview = true { didSet { saveWallet() } }
     @Published var persistenceAlert: String?
@@ -434,7 +436,8 @@ final class AppPreferences: ObservableObject {
             addressStatusDisplayMode: addressStatusDisplayMode, secondaryCurrency: secondaryCurrency,
             priceProvider: priceProvider, showsCurrencyConverterInWallet: showsCurrencyConverterInWallet,
             hideAppSwitcherPreview: hideAppSwitcherPreview,
-            showsProgrammableUTXOBadge: showsProgrammableUTXOBadge
+            showsProgrammableUTXOBadge: showsProgrammableUTXOBadge,
+            openToFreshAddress: openToFreshAddress
         )
     }
 
@@ -447,6 +450,7 @@ final class AppPreferences: ObservableObject {
         showsGraphColors = value.showsGraphColors
         utxoCardDefault = value.utxoCardDefault
         addressStatusDisplayMode = value.addressStatusDisplayMode
+        openToFreshAddress = value.openToFreshAddress ?? true
         secondaryCurrency = value.secondaryCurrency
         priceProvider = value.priceProvider
         showsCurrencyConverterInWallet = value.showsCurrencyConverterInWallet

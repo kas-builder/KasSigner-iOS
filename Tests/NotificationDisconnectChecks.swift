@@ -191,6 +191,33 @@ final class PairingFailureFileManager: FileManager, @unchecked Sendable {
         precondition(client.error == nil && client.synchronizedConfiguration == settings.configuration)
         settings.update { $0.intervalSeconds = 300 }
         await client.perform("sync", settings: settings)
+        // Explicit route edits require a backend that advertises conflict protection.
+        let beforeLegacySave = BackendStatusProtocol.requests
+        await client.perform("saveDelivery", settings: settings)
+        precondition(BackendStatusProtocol.requests == beforeLegacySave + 1 && client.error != nil)
+        BackendStatusProtocol.setStatusBody("""
+        {"service":"kassigner-notifications","version":1,"features":["message-format","compact-messages","wallet-names","delivery-conflict-protection"],"delivery":{"server":"https://ntfy.sh","topic":"fixture-topic"},"revision":2,"enabled":false,"lastCheck":0,"nextCheck":0,"pending":0,"logs":[]}
+        """)
+        let beforeExplicitSave = BackendStatusProtocol.requests
+        await client.perform("saveDelivery", settings: settings)
+        precondition(BackendStatusProtocol.requests == beforeExplicitSave + 2)
+        precondition(client.error == nil && BackendStatusProtocol.lastMethod == "PUT")
+        BackendStatusProtocol.setStatusBody("""
+        {"service":"kassigner-notifications","version":1,"features":["message-format","compact-messages","wallet-names","delivery-conflict-protection"],"delivery":{"server":"https://ntfy.sh","topic":"changed-by-another-device"},"revision":3,"enabled":false,"lastCheck":0,"nextCheck":0,"pending":0,"logs":[]}
+        """)
+        await client.perform("status", settings: settings)
+        precondition(client.error != nil) // A successful GET must not hide a route mismatch.
+        BackendStatusProtocol.setStatusBody(nil)
+        let beforeTest = BackendStatusProtocol.requests
+        await client.perform("test", settings: settings)
+        precondition(BackendStatusProtocol.requests == beforeTest + 2)
+        precondition(client.error == nil && BackendStatusProtocol.lastMethod == "POST")
+        let beforeFailedTest = BackendStatusProtocol.requests
+        BackendStatusProtocol.failNextRequest()
+        await client.perform("test", settings: settings)
+        precondition(BackendStatusProtocol.requests == beforeFailedTest + 1)
+        precondition(client.error != nil && BackendStatusProtocol.lastMethod == "PUT")
+        await client.perform("sync", settings: settings, force: true)
         let request = Task { await client.perform("status", settings: settings) }
         while !client.busy { await Task.yield() }
         await client.perform("sync", settings: settings) // Queue a sync behind the active status check.

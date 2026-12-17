@@ -4310,6 +4310,7 @@ func changeAddressFreshnessWarning(
 
 /// Single-output covenant funding picker; freshness warnings use normal sending's policy.
 struct CovenantChangeAddressPickerView: View {
+    @EnvironmentObject private var notificationSettings: NotificationSettings
     let profile: WalletProfile
     @Binding var selectedIndex: Int?
     @Environment(\.dismiss) private var dismiss
@@ -4327,6 +4328,7 @@ struct CovenantChangeAddressPickerView: View {
                     ForEach(profile.changeAddresses.indices, id: \.self) { index in
                         ChangeAddressSelectionRow(index: index, address: profile.changeAddresses[index],
                             isSelected: index == (pendingSelection?.addressIndex ?? selectedIndex ?? profile.nextChangeIndex),
+                            isTracked: notificationSettings.isTracking(address: profile.changeAddresses[index], network: profile.network),
                             isLocallyUsed: walletStore.isChangeAddressLocallyUsed(profile.changeAddresses[index], profileID: profile.id),
                             allowsUnverifiedSelection: true) {
                                 checkSelection(index)
@@ -4405,6 +4407,7 @@ struct CovenantChangeAddressPickerView: View {
 }
 
 private struct ChangeAddressPickerView: View {
+    @EnvironmentObject private var notificationSettings: NotificationSettings
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var engine: KasSignerEngine
     @EnvironmentObject private var walletStore: WalletStore
@@ -4580,6 +4583,7 @@ private struct ChangeAddressPickerView: View {
                 index: index,
                 address: address,
                 isSelected: draftOutputs.contains { $0.addressIndex == index },
+                isTracked: notificationSettings.isTracking(address: address, network: profile.network),
                 isLocallyUsed: walletStore.isChangeAddressLocallyUsed(address, profileID: profileID),
                 allowsUnverifiedSelection: true
             ) {
@@ -5127,6 +5131,7 @@ struct ChangeAddressSelectionRow: View {
     let index: Int
     let address: String
     let isSelected: Bool
+    let isTracked: Bool
     let isLocallyUsed: Bool
     let allowsUnverifiedSelection: Bool
     let select: () -> Void
@@ -5146,7 +5151,15 @@ struct ChangeAddressSelectionRow: View {
                         .truncationMode(.middle)
                 }
                 Spacer()
-                statusView
+                HStack(spacing: 6) {
+                    if isTracked {
+                        Image(systemName: "checkmark")
+                            .font(.body.weight(.light))
+                            .foregroundStyle(accentColor)
+                            .accessibilityLabel("Address tracking enabled")
+                    }
+                    statusView
+                }
             }
             .padding(.horizontal, 13)
             .padding(.vertical, 12)

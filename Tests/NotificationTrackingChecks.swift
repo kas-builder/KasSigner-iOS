@@ -25,9 +25,9 @@ enum KaspaNetwork: String { case mainnet; case testnet10 = "testnet-10" }
         precondition(settings.configuration.addresses.count == 1)
         settings.setTracking(true, address: "change-1", profile: profile, label: "Change 1")
         precondition(settings.configuration.addresses.count == 2)
-        settings.setAllTracking(false)
+        settings.setAllTracking(false, network: .testnet10)
         precondition(settings.configuration.addresses.allSatisfy { !$0.enabled })
-        settings.setAllTracking(true)
+        settings.setAllTracking(true, network: .testnet10)
         precondition(settings.configuration.addresses.count == 2)
         precondition(settings.configuration.addresses.allSatisfy { $0.enabled })
         precondition(!settings.isTracking(address: "receive-2", network: "testnet-10"))
@@ -80,6 +80,48 @@ enum KaspaNetwork: String { case mainnet; case testnet10 = "testnet-10" }
         precondition(named.configuration.notificationName(for:named.configuration.addresses.last!) == "My Wallet")
         let reopened = NotificationSettings(storage:namesStorage)
         precondition(reopened.configuration == named.configuration)
+        let beforeRemoval = reopened.configuration
+        reopened.removeAllAddresses(network: .testnet10)
+        precondition(reopened.configuration.addresses.isEmpty)
+        precondition(!reopened.isTracking(address: "receive-3", network: profile.network))
+        precondition(reopened.configuration.accounts.first?.notificationName == "My Wallet")
+        var expectedRemoval = beforeRemoval
+        expectedRemoval.addresses = []
+        expectedRemoval.accounts.removeAll { NotificationMessageFormat.singleLine($0.notificationName ?? "").isEmpty }
+        precondition(reopened.configuration == expectedRemoval)
+        precondition(NotificationSettings(storage: namesStorage).configuration == expectedRemoval)
+        reopened.removeAllAddresses(network: .testnet10)
+        precondition(reopened.configuration == expectedRemoval)
+        // Both networks can share an address string in fixtures without sharing tracking state.
+        let scoped = NotificationSettings(storage: ProtectedWalletStorage(directoryURL:
+            directory.appending(path: "network-scope")))
+        let mainProfile = WalletProfile(name: "Main", kpub: profile.kpub, network: "mainnet")
+        scoped.setTracking(true, address: "shared-fixture", profile: profile, label: "Test")
+        scoped.setTracking(true, address: "shared-fixture", profile: mainProfile, label: "Main")
+        precondition(scoped.addExternalAddress(address: "external-main", network: "mainnet", name: "External Main"))
+        precondition(scoped.addExternalAddress(address: "external-test", network: "testnet-10", name: "External Test"))
+        let mainEntries = scoped.configuration.addresses.filter { $0.network == "mainnet" }
+        let mainAccounts = scoped.configuration.accounts.filter { $0.network == "mainnet" }
+        scoped.setAllTracking(false, network: .testnet10)
+        precondition(scoped.configuration.addresses.filter { $0.network == "mainnet" } == mainEntries)
+        precondition(scoped.configuration.addresses.filter { $0.network == "testnet-10" }.allSatisfy { !$0.enabled })
+        scoped.setAllTracking(true, network: .testnet10)
+        precondition(scoped.configuration.addresses.filter { $0.network == "mainnet" } == mainEntries)
+        precondition(scoped.configuration.addresses.allSatisfy { $0.enabled })
+        scoped.removeAllAddresses(network: .testnet10)
+        precondition(scoped.configuration.addresses == mainEntries)
+        precondition(scoped.configuration.accounts == mainAccounts)
+        let savedScope = NotificationSettings(storage: ProtectedWalletStorage(directoryURL:
+            directory.appending(path: "network-scope")))
+        precondition(savedScope.configuration == scoped.configuration)
+        scoped.setTracking(true, address: "test-again", profile: profile, label: "Test Again")
+        let testEntries = scoped.configuration.addresses.filter { $0.network == "testnet-10" }
+        let testAccounts = scoped.configuration.accounts.filter { $0.network == "testnet-10" }
+        scoped.setAllTracking(false, network: .mainnet)
+        scoped.setAllTracking(true, network: .mainnet)
+        scoped.removeAllAddresses(network: .mainnet)
+        precondition(scoped.configuration.addresses == testEntries)
+        precondition(scoped.configuration.accounts == testAccounts)
         let legacy = try JSONDecoder().decode(NotificationAccount.self,from:Data("{\"id\":\"fixture\",\"name\":\"Wallet\",\"network\":\"mainnet\"}".utf8))
         precondition(legacy.notificationName == nil)
         print("Passed per-address selection, pause/resume, deduplication, network separation, removal, persistence, and legacy reset checks")

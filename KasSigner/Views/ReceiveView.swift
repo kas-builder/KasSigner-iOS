@@ -373,13 +373,12 @@ struct ReceiveView: View {
             selectInitialAddress()
         }
         .onDisappear {
-            if addressChain != .receive || addressWasManuallySelected {
-                persistSelectedAddressIndex()
-            }
+            persistSelectedAddressIndex()
         }
         .sheet(isPresented: $showingAddressPicker) {
             AddressNavigationPickerView(
                 profileID: profile.id,
+                network: activeProfile.network,
                 showsAddressStatus: preferences.addressStatusDisplayMode.isEnabled,
                 chain: addressChain,
                 addresses: currentAddresses,
@@ -446,7 +445,7 @@ struct ReceiveView: View {
     }
 
     private var oldestFreshAddressTaskID: String {
-        "\(profile.id.uuidString):\(addressChain.rawValue):\(currentAddresses.count)"
+        "\(profile.id.uuidString):\(addressChain.rawValue):\(currentAddresses.count):\(preferences.openToFreshAddress)"
     }
 
     @ViewBuilder
@@ -609,7 +608,8 @@ struct ReceiveView: View {
     @MainActor
     private func selectOldestFreshAddress(forceRefresh: Bool = false) async {
         let addresses = activeProfile.receiveAddresses
-        guard addressChain == .receive, !addressWasManuallySelected, !addresses.isEmpty else { return }
+        guard preferences.openToFreshAddress, addressChain == .receive,
+              !addressWasManuallySelected, !addresses.isEmpty else { return }
 
         let selectionID = UUID()
         freshAddressSelectionID = selectionID
@@ -631,7 +631,7 @@ struct ReceiveView: View {
                 }
             )
             try Task.checkCancellation()
-            guard addressChain == .receive, !addressWasManuallySelected,
+            guard preferences.openToFreshAddress, addressChain == .receive, !addressWasManuallySelected,
                   freshAddressSelectionID == selectionID else { return }
             guard let earliestFreshIndex else {
                 addressUsageStatus = .used
@@ -648,12 +648,13 @@ struct ReceiveView: View {
                 }
             }
             selectedAddressIndex = earliestFreshIndex
+            persistSelectedAddressIndex()
             addressUsageStatus = .fresh
         } catch is CancellationError {
             return
         } catch {
             // An unavailable indexer cannot establish freshness. Keep the last choice.
-            guard addressChain == .receive, !addressWasManuallySelected,
+            guard preferences.openToFreshAddress, addressChain == .receive, !addressWasManuallySelected,
                   freshAddressSelectionID == selectionID else { return }
             addressUsageStatus = .unavailable
         }
@@ -690,7 +691,7 @@ struct ReceiveView: View {
             try Task.checkCancellation()
             guard address == currentAddress else { return }
             addressUsageStatus = status
-            if addressChain == .receive,
+            if preferences.openToFreshAddress, addressChain == .receive,
                !addressWasManuallySelected,
                freshAddressSelectionID == nil,
                status == .used {
@@ -713,7 +714,9 @@ struct ReceiveView: View {
 
         let preferredIndex: Int
         if addressChain == .receive {
-            if let cachedIndex = activeProfile.earliestFreshReceiveIndex,
+            if !preferences.openToFreshAddress {
+                preferredIndex = walletStore.lastViewedReceiveIndex(for: profile.id, addressCount: addresses.count)
+            } else if let cachedIndex = activeProfile.earliestFreshReceiveIndex,
                addresses.indices.contains(cachedIndex),
                !walletStore.isReceiveAddressLocallyUsed(addresses[cachedIndex], profileID: profile.id) {
                 preferredIndex = cachedIndex
@@ -737,10 +740,12 @@ struct ReceiveView: View {
 }
 
 private struct AddressNavigationPickerView: View {
+    @EnvironmentObject private var notificationSettings: NotificationSettings
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var walletStore: WalletStore
 
     let profileID: UUID
+    let network: String
     let showsAddressStatus: Bool
     let chain: AddressChain
     let addresses: [String]
@@ -759,6 +764,7 @@ private struct AddressNavigationPickerView: View {
                         index: index,
                         address: address,
                         isSelected: index == selectedIndex,
+                        isTracked: notificationSettings.isTracking(address: address, network: network),
                         showsAddressStatus: showsAddressStatus,
                         status: status(for: address)
                     ) {
@@ -815,6 +821,7 @@ private struct AddressNavigationSelectionRow: View {
     let index: Int
     let address: String
     let isSelected: Bool
+    let isTracked: Bool
     let showsAddressStatus: Bool
     let status: AddressUsageStatus
     let select: () -> Void
@@ -834,8 +841,16 @@ private struct AddressNavigationSelectionRow: View {
                         .truncationMode(.middle)
                 }
                 Spacer()
-                if showsAddressStatus {
-                    statusView
+                HStack(spacing: 6) {
+                    if isTracked {
+                        Image(systemName: "checkmark")
+                            .font(.body.weight(.light))
+                            .foregroundStyle(accentColor)
+                            .accessibilityLabel("Address tracking enabled")
+                    }
+                    if showsAddressStatus {
+                        statusView
+                    }
                 }
             }
             .padding(.horizontal, 13)
