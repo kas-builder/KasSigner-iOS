@@ -217,7 +217,7 @@ struct SettingsView: View {
                             .contentShape(Rectangle())
                         }
                     } else {
-                        LabeledContent("Node", value: "Automatic Testnet 10")
+                        LabeledContent("Node", value: "Automatic")
                     }
 
                     if preferences.activeNodeMode == .custom {
@@ -229,7 +229,7 @@ struct SettingsView: View {
 
                     statusRow
                 } header: {
-                    Text("Network & Node")
+                    Text("Network")
                 } footer: {
                     if preferences.activeNodeMode == .automatic {
                     } else {
@@ -243,10 +243,6 @@ struct SettingsView: View {
                         Button("Show Recovery Words") {
                             Task { await revealTestnetWords(for: profile) }
                         }
-                    } header: {
-                        Text("Testnet 10 Wallet")
-                    } footer: {
-                        Text("This account signs Testnet 10 transactions on this iPhone. Keep its recovery words private.")
                     }
                 }
 
@@ -260,14 +256,12 @@ struct SettingsView: View {
                             if isDeriving {
                                 ProgressView()
                             } else {
-                                Text("Derive 20 More of Each")
+                                Text("Derive 20 More")
                             }
                         }
                         .disabled(isDeriving)
                     } header: {
                         Text("Address Derivation")
-                    } footer: {
-                        Text("Extends the watch-only receive and change address pools from the imported kpub.")
                     }
                 }
 
