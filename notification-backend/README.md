@@ -75,8 +75,9 @@ The Addresses menu also provides **Add External Address** (paste a Kaspa address
 name) and **Wallet Names**. External addresses have no wallet association. Duplicate
 addresses are rejected, including an external address already selected from a wallet.
 Wallet names never enroll addresses.
-Turning tracking off retains a paused entry; removing it clears the entry and the
-QR screen switch returns to off. There is no account picker or automatic derivation
+Turning an individual tracking switch off removes that entry entirely and turns
+off its QR screen switch. Pause All is the only pause action; bulk tracking actions
+apply only to the selected network. There is no account picker or automatic derivation
 tracking. Previously populated experimental account lists are cleared once while
 preserving backend/delivery/monitoring preferences.
 

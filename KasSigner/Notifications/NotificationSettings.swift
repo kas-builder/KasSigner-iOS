@@ -143,6 +143,14 @@ final class NotificationSettings: ObservableObject {
 
     func setTracking(_ enabled: Bool, address: String, profile: WalletProfile, label: String) {
         guard !address.isEmpty else { return }
+        if !enabled {
+            if let entry = configuration.addresses.first(where: {
+                $0.address == address && $0.network == profile.network
+            }) {
+                removeAddress(id: entry.id)
+            }
+            return
+        }
         update { config in
             if let index = config.addresses.firstIndex(where: {
                 $0.address == address && $0.network == profile.network
@@ -156,6 +164,18 @@ final class NotificationSettings: ObservableObject {
                !config.accounts.contains(where: { $0.id == profile.stableIdentity }) {
                 config.accounts.append(NotificationAccount(id: profile.stableIdentity,
                     name: profile.name, network: profile.network))
+            }
+        }
+    }
+
+    func setTracking(_ enabled: Bool, addressID: UUID) {
+        if !enabled {
+            removeAddress(id: addressID)
+            return
+        }
+        update { config in
+            if let index = config.addresses.firstIndex(where: { $0.id == addressID }) {
+                config.addresses[index].enabled = true
             }
         }
     }

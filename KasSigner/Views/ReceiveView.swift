@@ -2,6 +2,24 @@ import CoreImage.CIFilterBuiltins
 import SwiftUI
 import UIKit
 
+enum AddressQRCodeRendering {
+    static func image(for payload: String) -> CIImage? {
+        guard !payload.isEmpty else { return nil }
+        let generator = CIFilter.qrCodeGenerator()
+        generator.message = Data(payload.utf8)
+        generator.correctionLevel = "M"
+        return generator.outputImage
+    }
+}
+
+enum AddressQRSwipe {
+    static func destination(from index: Int, count: Int, horizontal: CGFloat, vertical: CGFloat) -> Int? {
+        guard count > 0, abs(horizontal) >= 40, abs(horizontal) > abs(vertical) * 1.3 else { return nil }
+        let target = index + (horizontal < 0 ? 1 : -1)
+        return (0..<count).contains(target) ? target : nil
+    }
+}
+
 enum AddressUsageStatus: Equatable, Sendable {
     case checking
     case fresh
@@ -142,7 +160,6 @@ struct ReceiveView: View {
     @State private var freshAddressSelectionID: UUID?
 
     private let context = CIContext()
-    private let filter = CIFilter.qrCodeGenerator()
 
     var body: some View {
         ScrollView {
@@ -175,11 +192,7 @@ struct ReceiveView: View {
 
                     HStack(spacing: 8) {
                         Button {
-                            addressWasManuallySelected = true
-                            withAnimation(.easeInOut(duration: 0.22)) {
-                                selectedAddressIndex = max(0, selectedAddressIndex - 1)
-                            }
-                            persistSelectedAddressIndex()
+                            selectAddress(at: selectedAddressIndex - 1)
                         } label: {
                             Image(systemName: "chevron.left")
                                 .font(.title2.weight(.semibold))
@@ -191,10 +204,7 @@ struct ReceiveView: View {
                         .accessibilityLabel("Previous address")
 
                         if let image = qrImage {
-                            Button {
-                                copyCurrentAddress()
-                            } label: {
-                                Image(uiImage: image)
+                            Image(uiImage: image)
                                 .interpolation(.none)
                                 .resizable()
                                 .scaledToFit()
@@ -211,9 +221,7 @@ struct ReceiveView: View {
                                         .overlay {
                                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                                 .stroke(
-                                                    colorScheme == .dark
-                                                        ? Color(red: 0.33, green: 0.93, blue: 0.86)
-                                                        : Color(red: 0.18, green: 0.68, blue: 0.62),
+                                                    Color(red: 0.20, green: 0.62, blue: 0.57),
                                                     lineWidth: 2.5
                                                 )
                                         }
@@ -228,21 +236,24 @@ struct ReceiveView: View {
                                 .frame(maxWidth: 304)
                                 .id(currentAddress)
                                 .transition(.opacity)
-                                .accessibilityLabel("Receive address QR code")
-                            }
-                            .buttonStyle(SubtlePressButtonStyle())
-                            .accessibilityHint("Copies the full receive address")
+                                .contentShape(Rectangle())
+                                .simultaneousGesture(
+                                    DragGesture(minimumDistance: 20)
+                                        .onEnded { value in
+                                            if let target = AddressQRSwipe.destination(
+                                                from: selectedAddressIndex, count: currentAddresses.count,
+                                                horizontal: value.translation.width, vertical: value.translation.height
+                                            ) {
+                                                selectAddress(at: target)
+                                            }
+                                        }
+                                )
+                                .accessibilityLabel("\(addressChain.rawValue) address QR code")
+                                .accessibilityHint("Swipe left or right to change address")
                         }
 
                         Button {
-                            addressWasManuallySelected = true
-                            withAnimation(.easeInOut(duration: 0.22)) {
-                                selectedAddressIndex = min(
-                                    currentAddresses.count - 1,
-                                    selectedAddressIndex + 1
-                                )
-                            }
-                            persistSelectedAddressIndex()
+                            selectAddress(at: selectedAddressIndex + 1)
                         } label: {
                             Image(systemName: "chevron.right")
                                 .font(.title2.weight(.semibold))
@@ -321,6 +332,7 @@ struct ReceiveView: View {
             }
             .padding()
         }
+        .scrollDisabled(true)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -389,6 +401,7 @@ struct ReceiveView: View {
                 persistSelectedAddressIndex()
             }
             .environmentObject(walletStore)
+            .scrollDisabled(false)
         }
         .alert(
             addressErrorTitle,
@@ -535,12 +548,19 @@ struct ReceiveView: View {
 
     private var qrImage: UIImage? {
         guard !currentAddress.isEmpty else { return nil }
-        filter.setValue(Data(currentAddress.utf8), forKey: "inputMessage")
-        filter.correctionLevel = "M"
-        guard let outputImage = filter.outputImage else { return nil }
+        guard let outputImage = AddressQRCodeRendering.image(for: currentAddress) else { return nil }
         let transformed = outputImage.transformed(by: CGAffineTransform(scaleX: 12, y: 12))
         guard let cgImage = context.createCGImage(transformed, from: transformed.extent) else { return nil }
         return UIImage(cgImage: cgImage)
+    }
+
+    private func selectAddress(at index: Int) {
+        guard currentAddresses.indices.contains(index) else { return }
+        addressWasManuallySelected = true
+        withAnimation(.easeInOut(duration: 0.22)) {
+            selectedAddressIndex = index
+        }
+        persistSelectedAddressIndex()
     }
 
     private func generateNextAddress() async {

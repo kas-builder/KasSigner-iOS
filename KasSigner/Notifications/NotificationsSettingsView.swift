@@ -686,11 +686,8 @@ private struct NotificationAddressEditor: View {
                     Toggle("Track Address", isOn: Binding(
                         get: { self.entry?.enabled ?? false },
                         set: { value in
-                            settings.update { config in
-                                if let index = config.addresses.firstIndex(where: { $0.id == addressID }) {
-                                    config.addresses[index].enabled = value
-                                }
-                            }
+                            settings.setTracking(value, addressID: addressID)
+                            if !value, settings.storageError == nil, self.entry == nil { dismiss() }
                         }
                     ))
                     LabeledContent("Readiness", value: backend.readiness(for: entry, configuration: settings.configuration).title)
