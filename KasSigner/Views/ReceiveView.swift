@@ -20,6 +20,75 @@ enum AddressQRSwipe {
     }
 }
 
+enum AddressDetailsData {
+    struct Decoded {
+        let type: String
+        let script: [UInt8]
+    }
+
+    struct Summary {
+        let type: String?
+        let balanceSompi: UInt64?
+        let utxoCount: Int?
+    }
+
+    static func decode(_ address: String) -> Decoded? {
+        guard address.count <= 120, address == address.lowercased() else { return nil }
+        let parts = address.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2, ["kaspa", "kaspatest"].contains(String(parts[0])) else { return nil }
+        let alphabet = Array("qpzry9x8gf2tvdw0s3jn54khce6mua7l")
+        var values: [UInt8] = []
+        for char in parts[1] {
+            guard let value = alphabet.firstIndex(of: char) else { return nil }
+            values.append(UInt8(value))
+        }
+        guard values.count >= 9 else { return nil }
+        let generators: [UInt64] = [0x98f2bc8e61, 0x79b76d99e2, 0xf33e5fb3c4, 0xae2eabe2a8, 0x1e4f43e470]
+        var checksum: UInt64 = 1
+        for value in parts[0].utf8.map({ $0 & 31 }) + [0] + values {
+            let top = checksum >> 35
+            checksum = ((checksum & 0x07ffffffff) << 5) ^ UInt64(value)
+            for bit in 0..<5 where top & (1 << bit) != 0 { checksum ^= generators[bit] }
+        }
+        guard checksum == 1 else { return nil }
+        var accumulator = 0, bits = 0
+        var bytes: [UInt8] = []
+        for value in values.dropLast(8) {
+            accumulator = ((accumulator << 5) | Int(value)) & 0xffff
+            bits += 5
+            if bits >= 8 {
+                bits -= 8
+                bytes.append(UInt8((accumulator >> bits) & 255))
+            }
+        }
+        guard bits < 5, ((accumulator << (8 - bits)) & 255) == 0, let version = bytes.first else { return nil }
+        let payload = Array(bytes.dropFirst())
+        switch (version, payload.count) {
+        case (0, 32): return Decoded(type: "P2PK · Schnorr", script: [0x20] + payload + [0xac])
+        case (1, 33): return Decoded(type: "P2PK · ECDSA", script: [0x21] + payload + [0xab])
+        case (8, 32): return Decoded(type: "P2SH", script: [0xaa, 0x20] + payload + [0x87])
+        default: return nil
+        }
+    }
+
+    static func summary(address: String, utxos: [WalletUTXO]?) -> Summary {
+        guard let decoded = decode(address) else { return Summary(type: nil, balanceSompi: nil, utxoCount: nil) }
+        guard let utxos else { return Summary(type: decoded.type, balanceSompi: nil, utxoCount: nil) }
+        var count = 0
+        var balance: UInt64 = 0
+        var overflow = false
+        for utxo in utxos where utxo.scriptPublicKey == decoded.script {
+            count += 1
+            let addition = balance.addingReportingOverflow(utxo.amount)
+            balance = addition.partialValue
+            overflow = overflow || addition.overflow
+        }
+        return Summary(type: decoded.type, balanceSompi: overflow ? nil : balance, utxoCount: count)
+    }
+
+
+}
+
 enum AddressUsageStatus: Equatable, Sendable {
     case checking
     case fresh
@@ -270,39 +339,27 @@ struct ReceiveView: View {
                     }
                 }
 
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(spacing: 12) {
                     Button {
                         copyCurrentAddress()
                     } label: {
                         Text(currentAddress)
-                            .font(.body.monospaced())
+                            .font(.subheadline.monospaced())
                             .foregroundStyle(.primary)
                             .multilineTextAlignment(.center)
                             .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(SubtlePressButtonStyle())
-                    .accessibilityHint("Copies the full receive address")
-                    .modifier(AppAddressBubble())
+                    .accessibilityHint("Copies the full \(addressChain.rawValue.lowercased()) address")
+                    .background(Color(.secondarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                    Toggle("Track Address Activity", isOn: Binding(
-                        get: {
-                            notificationSettings.isTracking(address: currentAddress, network: activeProfile.network)
-                        },
-                        set: { enabled in
-                            notificationSettings.setTracking(enabled, address: currentAddress,
-                                profile: activeProfile,
-                                label: "\(addressChain.rawValue) \(selectedAddressIndex + 1)")
-                            if let error = notificationSettings.storageError {
-                                addressErrorTitle = "Unable to Save Tracking"
-                                addressErrorMessage = error
-                            }
-                        }
-                    ))
-                    .tint(Color(red: 0.20, green: 0.62, blue: 0.57))
-                    .padding(.horizontal, 16)
-                    .disabled(currentAddress.isEmpty)
+                    ReceiveAddressDetailsCard(profileID: profile.id, address: currentAddress,
+                                              network: activeProfile.network)
                 }
 
                 if needsMoreDerivedAddresses {
@@ -354,16 +411,33 @@ struct ReceiveView: View {
             }
 
             ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showingAddressPicker = true
+                Menu {
+                    Button("All Addresses") { showingAddressPicker = true }
+                    Button {
+                        notificationSettings.setTracking(!isCurrentAddressTracked, address: currentAddress,
+                            profile: activeProfile,
+                            label: "\(addressChain.rawValue) \(selectedAddressIndex + 1)")
+                        if let error = notificationSettings.storageError {
+                            addressErrorTitle = "Unable to Save Tracking"
+                            addressErrorMessage = error
+                        }
+                    } label: {
+                        Label {
+                            Text("Track This Address")
+                        } icon: {
+                            trackingMenuIcon
+                        }
+                    }
+                    .accessibilityValue(isCurrentAddressTracked ? "On" : "Off")
+                    .menuActionDismissBehavior(.disabled)
+                    .disabled(currentAddress.isEmpty)
                 } label: {
-                    Image(systemName: "list.bullet")
+                    Image(systemName: "ellipsis.circle")
                 }
                 .tint(Color(red: 0.20, green: 0.62, blue: 0.57))
-                .accessibilityLabel(
-                    "Browse \(addressChain.rawValue.lowercased()) addresses"
-                )
+                .accessibilityLabel("Address Options")
             }
+
         }
         .task {
             engine.startIfNeeded()
@@ -442,6 +516,17 @@ struct ReceiveView: View {
         )
 
         return currentAddresses[safeIndex]
+    }
+
+    private var isCurrentAddressTracked: Bool {
+        notificationSettings.isTracking(address: currentAddress, network: activeProfile.network)
+    }
+
+    private var trackingMenuIcon: Image {
+        if isCurrentAddressTracked { return Image(systemName: "checkmark") }
+        // Keep the native menu's trailing image column present in both states.
+        let placeholder = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16)).image { _ in }
+        return Image(uiImage: placeholder)
     }
 
     private var needsMoreDerivedAddresses: Bool {
@@ -757,6 +842,41 @@ struct ReceiveView: View {
         selectedAddressIndex = min(max(0, preferredIndex), addresses.count - 1)
     }
 
+}
+
+private struct ReceiveAddressDetailsCard: View {
+    let profileID: UUID
+    let address: String
+    let network: String
+    @EnvironmentObject private var syncService: WalletSyncService
+    @EnvironmentObject private var preferences: AppPreferences
+
+    var body: some View {
+        let utxos = syncService.snapshotProfileID == profileID ? syncService.snapshot?.utxos : nil
+        let details = AddressDetailsData.summary(address: address, utxos: utxos)
+        VStack(spacing: 0) {
+            LabeledContent("Address Type", value: details.type ?? "—")
+                .padding(.vertical, 8)
+            Divider()
+            LabeledContent("Address Balance", value: balanceText(details.balanceSompi))
+                .padding(.vertical, 8)
+            Divider()
+            LabeledContent("UTXOs", value: details.utxoCount.map { String($0) } ?? "—")
+                .padding(.vertical, 8)
+        }
+        .font(.subheadline)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 4)
+        .background(Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func balanceText(_ sompi: UInt64?) -> String {
+        guard let sompi else { return "—" }
+        return KasBalanceFormatter.string(from: Double(sompi) / 100_000_000,
+            decimalPlaces: preferences.kasBalanceDecimalPlaces)
+            + " " + (KaspaNetwork(rawValue: network)?.currencySymbol ?? "KAS")
+    }
 }
 
 private struct AddressNavigationPickerView: View {
