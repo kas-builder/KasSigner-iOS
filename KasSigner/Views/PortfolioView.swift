@@ -1807,18 +1807,18 @@ struct KaspaPriceDetail: View {
     }
 
     private func formatKASConverterValue(_ value: Double) -> String {
-        value.formatted(.number.grouping(.automatic).precision(.fractionLength(0...8)))
+        value.formatted(.number.locale(Locale(identifier: "en_US_POSIX")).grouping(.automatic).precision(.fractionLength(0...8)))
     }
 
     private func formatUSDConverterValue(_ value: Double) -> String {
         value.formatted(
-            .number.grouping(.automatic)
+            .number.locale(Locale(identifier: "en_US_POSIX")).grouping(.automatic)
                 .precision(.fractionLength(5))
         )
     }
 
     private func formatManualNumber(_ value: Double) -> String {
-        value.formatted(.number.grouping(.automatic).precision(.fractionLength(0...8)))
+        value.formatted(.number.locale(Locale(identifier: "en_US_POSIX")).grouping(.automatic).precision(.fractionLength(0...8)))
     }
 
     private func formatTypedConverterValue(_ value: String) -> String {

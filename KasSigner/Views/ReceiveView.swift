@@ -2,6 +2,93 @@ import CoreImage.CIFilterBuiltins
 import SwiftUI
 import UIKit
 
+enum AddressQRCodeRendering {
+    static func image(for payload: String) -> CIImage? {
+        guard !payload.isEmpty else { return nil }
+        let generator = CIFilter.qrCodeGenerator()
+        generator.message = Data(payload.utf8)
+        generator.correctionLevel = "M"
+        return generator.outputImage
+    }
+}
+
+enum AddressQRSwipe {
+    static func destination(from index: Int, count: Int, horizontal: CGFloat, vertical: CGFloat) -> Int? {
+        guard count > 0, abs(horizontal) >= 40, abs(horizontal) > abs(vertical) * 1.3 else { return nil }
+        let target = index + (horizontal < 0 ? 1 : -1)
+        return (0..<count).contains(target) ? target : nil
+    }
+}
+
+enum AddressDetailsData {
+    struct Decoded {
+        let type: String
+        let script: [UInt8]
+    }
+
+    struct Summary {
+        let type: String?
+        let balanceSompi: UInt64?
+        let utxoCount: Int?
+    }
+
+    static func decode(_ address: String) -> Decoded? {
+        guard address.count <= 120, address == address.lowercased() else { return nil }
+        let parts = address.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2, ["kaspa", "kaspatest"].contains(String(parts[0])) else { return nil }
+        let alphabet = Array("qpzry9x8gf2tvdw0s3jn54khce6mua7l")
+        var values: [UInt8] = []
+        for char in parts[1] {
+            guard let value = alphabet.firstIndex(of: char) else { return nil }
+            values.append(UInt8(value))
+        }
+        guard values.count >= 9 else { return nil }
+        let generators: [UInt64] = [0x98f2bc8e61, 0x79b76d99e2, 0xf33e5fb3c4, 0xae2eabe2a8, 0x1e4f43e470]
+        var checksum: UInt64 = 1
+        for value in parts[0].utf8.map({ $0 & 31 }) + [0] + values {
+            let top = checksum >> 35
+            checksum = ((checksum & 0x07ffffffff) << 5) ^ UInt64(value)
+            for bit in 0..<5 where top & (1 << bit) != 0 { checksum ^= generators[bit] }
+        }
+        guard checksum == 1 else { return nil }
+        var accumulator = 0, bits = 0
+        var bytes: [UInt8] = []
+        for value in values.dropLast(8) {
+            accumulator = ((accumulator << 5) | Int(value)) & 0xffff
+            bits += 5
+            if bits >= 8 {
+                bits -= 8
+                bytes.append(UInt8((accumulator >> bits) & 255))
+            }
+        }
+        guard bits < 5, ((accumulator << (8 - bits)) & 255) == 0, let version = bytes.first else { return nil }
+        let payload = Array(bytes.dropFirst())
+        switch (version, payload.count) {
+        case (0, 32): return Decoded(type: "P2PK · Schnorr", script: [0x20] + payload + [0xac])
+        case (1, 33): return Decoded(type: "P2PK · ECDSA", script: [0x21] + payload + [0xab])
+        case (8, 32): return Decoded(type: "P2SH", script: [0xaa, 0x20] + payload + [0x87])
+        default: return nil
+        }
+    }
+
+    static func summary(address: String, utxos: [WalletUTXO]?) -> Summary {
+        guard let decoded = decode(address) else { return Summary(type: nil, balanceSompi: nil, utxoCount: nil) }
+        guard let utxos else { return Summary(type: decoded.type, balanceSompi: nil, utxoCount: nil) }
+        var count = 0
+        var balance: UInt64 = 0
+        var overflow = false
+        for utxo in utxos where utxo.scriptPublicKey == decoded.script {
+            count += 1
+            let addition = balance.addingReportingOverflow(utxo.amount)
+            balance = addition.partialValue
+            overflow = overflow || addition.overflow
+        }
+        return Summary(type: decoded.type, balanceSompi: overflow ? nil : balance, utxoCount: count)
+    }
+
+
+}
+
 enum AddressUsageStatus: Equatable, Sendable {
     case checking
     case fresh
@@ -29,6 +116,10 @@ actor AddressUsageChecker {
 
     private let freshCacheLifetime: TimeInterval = 30
     private var cachedStatuses: [String: CacheEntry] = [:]
+    private var inFlight: [String: Task<AddressUsageStatus, Error>] = [:]
+    private let session: URLSession
+
+    init(session: URLSession = .shared) { self.session = session }
 
     func status(
         for address: String,
@@ -41,38 +132,70 @@ actor AddressUsageChecker {
             }
         }
 
-        let apiBase: String
-        if address.hasPrefix("kaspa:") {
-            apiBase = "https://api.kaspa.org"
-        } else if address.hasPrefix("kaspatest:") {
-            apiBase = "https://api-tn10.kaspa.org"
-        } else {
-            throw AddressUsageError.invalidAddress
+        if let pending = inFlight[address] {
+            return try await pending.value
         }
 
-        let url = URL(string: apiBase)!
-            .appending(path: "addresses")
-            .appending(path: address)
-            .appending(path: "transactions-count")
+        let session = session
+        let pending = Task<AddressUsageStatus, Error> {
+            let apiBase: String
+            if address.hasPrefix("kaspa:") {
+                apiBase = "https://api.kaspa.org"
+            } else if address.hasPrefix("kaspatest:") {
+                apiBase = "https://api-tn10.kaspa.org"
+            } else {
+                throw AddressUsageError.invalidAddress
+            }
 
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 10
-        request.cachePolicy = .reloadIgnoringLocalCacheData
+            let url = URL(string: apiBase)!
+                .appending(path: "addresses")
+                .appending(path: address)
+                .appending(path: "transactions-count")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse,
-              (200...299).contains(httpResponse.statusCode) else {
-            throw AddressUsageError.invalidResponse
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 10
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+
+            let (data, response) = try await session.data(for: request)
+            guard let httpResponse = response as? HTTPURLResponse,
+                  (200...299).contains(httpResponse.statusCode) else {
+                throw AddressUsageError.invalidResponse
+            }
+
+            let result = try JSONDecoder().decode(AddressTransactionCountResponse.self, from: data)
+            guard result.total >= 0 else {
+                throw AddressUsageError.invalidTransactionCount
+            }
+
+            let status: AddressUsageStatus = result.total == 0 ? .fresh : .used
+            return status
         }
-
-        let result = try JSONDecoder().decode(AddressTransactionCountResponse.self, from: data)
-        guard result.total >= 0 else {
-            throw AddressUsageError.invalidTransactionCount
-        }
-
-        let status: AddressUsageStatus = result.total == 0 ? .fresh : .used
+        inFlight[address] = pending
+        defer { inFlight.removeValue(forKey: address) }
+        let status = try await pending.value
         cachedStatuses[address] = CacheEntry(status: status, checkedAt: Date())
         return status
+    }
+}
+
+/// Select the first historical gap, never the highest derived or last viewed index.
+@MainActor
+enum FreshReceiveAddressSelection {
+    static func index(in addresses: [String], cachedIndex: Int?,
+                      isLocallyUsed: (String) -> Bool,
+                      verifyCached: (String) async throws -> Bool,
+                      fetchActive: ([String]) async throws -> Set<String>) async throws -> Int? {
+        try Task.checkCancellation()
+        guard !addresses.isEmpty else { return nil }
+        if let cachedIndex, addresses.indices.contains(cachedIndex),
+           !isLocallyUsed(addresses[cachedIndex]),
+           try await verifyCached(addresses[cachedIndex]) {
+            try Task.checkCancellation()
+            return cachedIndex
+        }
+        let active = Set(try await fetchActive(addresses).map { $0.lowercased() })
+        try Task.checkCancellation()
+        return addresses.firstIndex { !active.contains($0.lowercased()) && !isLocallyUsed($0) }
     }
 }
 
@@ -85,12 +208,12 @@ private enum AddressChain: String, CaseIterable, Identifiable {
 
 struct ReceiveView: View {
     @Environment(\.colorScheme) private var colorScheme
-    @ScaledMetric(relativeTo: .body) private var addressFontSize: CGFloat = 15.5
     @EnvironmentObject private var syncService: WalletSyncService
     @EnvironmentObject private var walletStore: WalletStore
     @EnvironmentObject private var engine: KasSignerEngine
     @EnvironmentObject private var preferences: AppPreferences
     @EnvironmentObject private var copyFeedbackCenter: CopyFeedbackCenter
+    @EnvironmentObject private var notificationSettings: NotificationSettings
 
     let profile: WalletProfile
 
@@ -103,10 +226,9 @@ struct ReceiveView: View {
     @State private var addressChain: AddressChain = .receive
     @State private var showingChangeAddressWarning = false
     @State private var showingAddressPicker = false
-    private var opensToFreshAddress: Bool { preferences.opensToFreshAddress }
+    @State private var freshAddressSelectionID: UUID?
 
     private let context = CIContext()
-    private let filter = CIFilter.qrCodeGenerator()
 
     var body: some View {
         ScrollView {
@@ -139,11 +261,7 @@ struct ReceiveView: View {
 
                     HStack(spacing: 8) {
                         Button {
-                            addressWasManuallySelected = true
-                            withAnimation(.easeInOut(duration: 0.22)) {
-                                selectedAddressIndex = max(0, selectedAddressIndex - 1)
-                            }
-                            persistSelectedAddressIndex()
+                            selectAddress(at: selectedAddressIndex - 1)
                         } label: {
                             Image(systemName: "chevron.left")
                                 .font(.title2.weight(.semibold))
@@ -155,10 +273,7 @@ struct ReceiveView: View {
                         .accessibilityLabel("Previous address")
 
                         if let image = qrImage {
-                            Button {
-                                copyCurrentAddress()
-                            } label: {
-                                Image(uiImage: image)
+                            Image(uiImage: image)
                                 .interpolation(.none)
                                 .resizable()
                                 .scaledToFit()
@@ -175,9 +290,7 @@ struct ReceiveView: View {
                                         .overlay {
                                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                                 .stroke(
-                                                    colorScheme == .dark
-                                                        ? Color(red: 0.33, green: 0.93, blue: 0.86)
-                                                        : Color(red: 0.18, green: 0.68, blue: 0.62),
+                                                    Color(red: 0.20, green: 0.62, blue: 0.57),
                                                     lineWidth: 2.5
                                                 )
                                         }
@@ -192,21 +305,24 @@ struct ReceiveView: View {
                                 .frame(maxWidth: 304)
                                 .id(currentAddress)
                                 .transition(.opacity)
-                                .accessibilityLabel("Receive address QR code")
-                            }
-                            .buttonStyle(SubtlePressButtonStyle())
-                            .accessibilityHint("Copies the full receive address")
+                                .contentShape(Rectangle())
+                                .simultaneousGesture(
+                                    DragGesture(minimumDistance: 20)
+                                        .onEnded { value in
+                                            if let target = AddressQRSwipe.destination(
+                                                from: selectedAddressIndex, count: currentAddresses.count,
+                                                horizontal: value.translation.width, vertical: value.translation.height
+                                            ) {
+                                                selectAddress(at: target)
+                                            }
+                                        }
+                                )
+                                .accessibilityLabel("\(addressChain.rawValue) address QR code")
+                                .accessibilityHint("Swipe left or right to change address")
                         }
 
                         Button {
-                            addressWasManuallySelected = true
-                            withAnimation(.easeInOut(duration: 0.22)) {
-                                selectedAddressIndex = min(
-                                    currentAddresses.count - 1,
-                                    selectedAddressIndex + 1
-                                )
-                            }
-                            persistSelectedAddressIndex()
+                            selectAddress(at: selectedAddressIndex + 1)
                         } label: {
                             Image(systemName: "chevron.right")
                                 .font(.title2.weight(.semibold))
@@ -223,32 +339,27 @@ struct ReceiveView: View {
                     }
                 }
 
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(spacing: 12) {
                     Button {
                         copyCurrentAddress()
                     } label: {
-                        Text(twoLineAddress)
-                            .font(.system(size: addressFontSize, weight: .regular, design: .monospaced))
+                        Text(currentAddress)
+                            .font(.subheadline.monospaced())
                             .foregroundStyle(.primary)
                             .multilineTextAlignment(.center)
                             .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(SubtlePressButtonStyle())
-                    .accessibilityHint("Copies the full receive address")
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .background(
-                        .thinMaterial,
-                        in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    )
+                    .accessibilityHint("Copies the full \(addressChain.rawValue.lowercased()) address")
+                    .background(Color(.secondarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                    if addressChain == .receive {
-                        Toggle("Open to Fresh Address", isOn: $preferences.opensToFreshAddress)
-                            .tint(Color(red: 0.20, green: 0.62, blue: 0.57))
-                            .padding(.horizontal, 16)
-                    }
+                    ReceiveAddressDetailsCard(profileID: profile.id, address: currentAddress,
+                                              network: activeProfile.network)
                 }
 
                 if needsMoreDerivedAddresses {
@@ -278,6 +389,7 @@ struct ReceiveView: View {
             }
             .padding()
         }
+        .scrollDisabled(true)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -299,16 +411,33 @@ struct ReceiveView: View {
             }
 
             ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showingAddressPicker = true
+                Menu {
+                    Button("All Addresses") { showingAddressPicker = true }
+                    Button {
+                        notificationSettings.setTracking(!isCurrentAddressTracked, address: currentAddress,
+                            profile: activeProfile,
+                            label: "\(addressChain.rawValue) \(selectedAddressIndex + 1)")
+                        if let error = notificationSettings.storageError {
+                            addressErrorTitle = "Unable to Save Tracking"
+                            addressErrorMessage = error
+                        }
+                    } label: {
+                        Label {
+                            Text("Track This Address")
+                        } icon: {
+                            trackingMenuIcon
+                        }
+                    }
+                    .accessibilityValue(isCurrentAddressTracked ? "On" : "Off")
+                    .menuActionDismissBehavior(.disabled)
+                    .disabled(currentAddress.isEmpty)
                 } label: {
-                    Image(systemName: "list.bullet")
+                    Image(systemName: "ellipsis.circle")
                 }
                 .tint(Color(red: 0.20, green: 0.62, blue: 0.57))
-                .accessibilityLabel(
-                    "Browse \(addressChain.rawValue.lowercased()) addresses"
-                )
+                .accessibilityLabel("Address Options")
             }
+
         }
         .task {
             engine.startIfNeeded()
@@ -318,7 +447,7 @@ struct ReceiveView: View {
             await checkAddressUsage(currentAddress)
         }
         .task(id: oldestFreshAddressTaskID) {
-            guard addressChain == .receive, opensToFreshAddress else { return }
+            guard addressChain == .receive else { return }
             await selectOldestFreshAddress()
         }
         .onAppear {
@@ -329,21 +458,13 @@ struct ReceiveView: View {
             addressWasManuallySelected = false
             selectInitialAddress()
         }
-        .onChange(of: opensToFreshAddress) { _, _ in
-            guard addressChain == .receive else { return }
-            addressWasManuallySelected = false
-            selectInitialAddress()
-        }
         .onDisappear {
-            if addressChain != .receive
-                || !opensToFreshAddress
-                || addressWasManuallySelected {
-                persistSelectedAddressIndex()
-            }
+            persistSelectedAddressIndex()
         }
         .sheet(isPresented: $showingAddressPicker) {
             AddressNavigationPickerView(
                 profileID: profile.id,
+                network: activeProfile.network,
                 showsAddressStatus: preferences.addressStatusDisplayMode.isEnabled,
                 chain: addressChain,
                 addresses: currentAddresses,
@@ -354,6 +475,7 @@ struct ReceiveView: View {
                 persistSelectedAddressIndex()
             }
             .environmentObject(walletStore)
+            .scrollDisabled(false)
         }
         .alert(
             addressErrorTitle,
@@ -396,6 +518,17 @@ struct ReceiveView: View {
         return currentAddresses[safeIndex]
     }
 
+    private var isCurrentAddressTracked: Bool {
+        notificationSettings.isTracking(address: currentAddress, network: activeProfile.network)
+    }
+
+    private var trackingMenuIcon: Image {
+        if isCurrentAddressTracked { return Image(systemName: "checkmark") }
+        // Keep the native menu's trailing image column present in both states.
+        let placeholder = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16)).image { _ in }
+        return Image(uiImage: placeholder)
+    }
+
     private var needsMoreDerivedAddresses: Bool {
         guard !currentAddresses.isEmpty else { return true }
         if addressChain == .receive {
@@ -405,21 +538,12 @@ struct ReceiveView: View {
         return selectedAddressIndex + 1 >= currentAddresses.count
     }
 
-    private var twoLineAddress: String {
-        guard !currentAddress.isEmpty else { return "" }
-        let midpoint = currentAddress.index(
-            currentAddress.startIndex,
-            offsetBy: currentAddress.count / 2
-        )
-        return String(currentAddress[..<midpoint]) + "\n" + String(currentAddress[midpoint...])
-    }
-
     private var addressUsageTaskID: String {
         "\(preferences.addressStatusDisplayMode.rawValue):\(currentAddress)"
     }
 
     private var oldestFreshAddressTaskID: String {
-        "\(profile.id.uuidString):\(addressChain.rawValue):\(currentAddresses.count):\(opensToFreshAddress)"
+        "\(profile.id.uuidString):\(addressChain.rawValue):\(currentAddresses.count):\(preferences.openToFreshAddress)"
     }
 
     @ViewBuilder
@@ -509,12 +633,19 @@ struct ReceiveView: View {
 
     private var qrImage: UIImage? {
         guard !currentAddress.isEmpty else { return nil }
-        filter.setValue(Data(currentAddress.utf8), forKey: "inputMessage")
-        filter.correctionLevel = "M"
-        guard let outputImage = filter.outputImage else { return nil }
+        guard let outputImage = AddressQRCodeRendering.image(for: currentAddress) else { return nil }
         let transformed = outputImage.transformed(by: CGAffineTransform(scaleX: 12, y: 12))
         guard let cgImage = context.createCGImage(transformed, from: transformed.extent) else { return nil }
         return UIImage(cgImage: cgImage)
+    }
+
+    private func selectAddress(at index: Int) {
+        guard currentAddresses.indices.contains(index) else { return }
+        addressWasManuallySelected = true
+        withAnimation(.easeInOut(duration: 0.22)) {
+            selectedAddressIndex = index
+        }
+        persistSelectedAddressIndex()
     }
 
     private func generateNextAddress() async {
@@ -582,55 +713,55 @@ struct ReceiveView: View {
     @MainActor
     private func selectOldestFreshAddress(forceRefresh: Bool = false) async {
         let addresses = activeProfile.receiveAddresses
-        guard !addresses.isEmpty else { return }
+        guard preferences.openToFreshAddress, addressChain == .receive,
+              !addressWasManuallySelected, !addresses.isEmpty else { return }
 
-        if !forceRefresh,
-           let cachedIndex = activeProfile.earliestFreshReceiveIndex,
-           addresses.indices.contains(cachedIndex),
-           !walletStore.isReceiveAddressLocallyUsed(
-               addresses[cachedIndex],
-               profileID: profile.id
-           ) {
-            selectedAddressIndex = cachedIndex
-            addressUsageStatus = .fresh
-            return
+        let selectionID = UUID()
+        freshAddressSelectionID = selectionID
+        defer {
+            if freshAddressSelectionID == selectionID { freshAddressSelectionID = nil }
         }
-
         do {
-            let historicallyActive: Set<String>
-            if preferences.network == .testnet10 {
-                historicallyActive = try await Testnet10AddressActivityClient()
-                    .activeAddresses(in: addresses)
-            } else {
-                historicallyActive = try await TransactionHistoryClient()
-                    .activeAddresses(in: addresses)
-            }
+            let network = activeProfile.network
+            let earliestFreshIndex = try await FreshReceiveAddressSelection.index(
+                in: addresses,
+                cachedIndex: forceRefresh ? nil : activeProfile.earliestFreshReceiveIndex,
+                isLocallyUsed: { walletStore.isReceiveAddressLocallyUsed($0, profileID: profile.id) },
+                verifyCached: { try await AddressUsageChecker.shared.status(for: $0) == .fresh },
+                fetchActive: { addresses in
+                    if network == KaspaNetwork.testnet10.rawValue {
+                        return try await Testnet10AddressActivityClient().activeAddresses(in: addresses)
+                    }
+                    return try await TransactionHistoryClient().activeAddresses(in: addresses)
+                }
+            )
             try Task.checkCancellation()
-            guard !addressWasManuallySelected else { return }
-
-            guard let earliestFreshIndex = addresses.firstIndex(where: { address in
-                !historicallyActive.contains(address.lowercased())
-                    && !walletStore.isReceiveAddressLocallyUsed(
-                        address,
-                        profileID: profile.id
-                    )
-            }) else { return }
-
-            var updatedProfile = activeProfile
-            updatedProfile.earliestFreshReceiveIndex = earliestFreshIndex
-            guard walletStore.update(updatedProfile) else {
-                addressErrorTitle = "Unable to Save Address"
-                addressErrorMessage = "KasSigner couldn't save the fresh receive-address choice. Your current address was kept. Please try again."
+            guard preferences.openToFreshAddress, addressChain == .receive, !addressWasManuallySelected,
+                  freshAddressSelectionID == selectionID else { return }
+            guard let earliestFreshIndex else {
+                addressUsageStatus = .used
                 return
             }
+
+            if activeProfile.earliestFreshReceiveIndex != earliestFreshIndex {
+                var updatedProfile = activeProfile
+                updatedProfile.earliestFreshReceiveIndex = earliestFreshIndex
+                guard walletStore.update(updatedProfile) else {
+                    addressErrorTitle = "Unable to Save Address"
+                    addressErrorMessage = "KasSigner couldn't save the fresh receive-address choice. Your current address was kept. Please try again."
+                    return
+                }
+            }
             selectedAddressIndex = earliestFreshIndex
+            persistSelectedAddressIndex()
             addressUsageStatus = .fresh
         } catch is CancellationError {
             return
         } catch {
-            // Keep the current address when complete historical activity
-            // cannot be verified; never guess that a later address is fresh.
-            return
+            // An unavailable indexer cannot establish freshness. Keep the last choice.
+            guard preferences.openToFreshAddress, addressChain == .receive, !addressWasManuallySelected,
+                  freshAddressSelectionID == selectionID else { return }
+            addressUsageStatus = .unavailable
         }
     }
 
@@ -665,10 +796,10 @@ struct ReceiveView: View {
             try Task.checkCancellation()
             guard address == currentAddress else { return }
             addressUsageStatus = status
-            if addressChain == .receive,
-               opensToFreshAddress,
-               status == .used,
-               activeProfile.earliestFreshReceiveIndex == selectedAddressIndex {
+            if preferences.openToFreshAddress, addressChain == .receive,
+               !addressWasManuallySelected,
+               freshAddressSelectionID == nil,
+               status == .used {
                 await selectOldestFreshAddress(forceRefresh: true)
             }
         } catch is CancellationError {
@@ -688,25 +819,16 @@ struct ReceiveView: View {
 
         let preferredIndex: Int
         if addressChain == .receive {
-            if opensToFreshAddress {
-                if let cachedIndex = activeProfile.earliestFreshReceiveIndex,
-                   addresses.indices.contains(cachedIndex),
-                   !walletStore.isReceiveAddressLocallyUsed(
-                       addresses[cachedIndex],
-                       profileID: profile.id
-                   ) {
-                    preferredIndex = cachedIndex
-                } else {
-                    preferredIndex = walletStore.lastViewedReceiveIndex(
-                        for: profile.id,
-                        addressCount: addresses.count
-                    )
-                }
+            if !preferences.openToFreshAddress {
+                preferredIndex = walletStore.lastViewedReceiveIndex(for: profile.id, addressCount: addresses.count)
+            } else if let cachedIndex = activeProfile.earliestFreshReceiveIndex,
+               addresses.indices.contains(cachedIndex),
+               !walletStore.isReceiveAddressLocallyUsed(addresses[cachedIndex], profileID: profile.id) {
+                preferredIndex = cachedIndex
             } else {
-                preferredIndex = walletStore.lastViewedReceiveIndex(
-                    for: profile.id,
-                    addressCount: addresses.count
-                )
+                preferredIndex = addresses.firstIndex {
+                    !walletStore.isReceiveAddressLocallyUsed($0, profileID: profile.id)
+                } ?? 0
             }
         } else {
             preferredIndex = max(
@@ -722,11 +844,48 @@ struct ReceiveView: View {
 
 }
 
+private struct ReceiveAddressDetailsCard: View {
+    let profileID: UUID
+    let address: String
+    let network: String
+    @EnvironmentObject private var syncService: WalletSyncService
+    @EnvironmentObject private var preferences: AppPreferences
+
+    var body: some View {
+        let utxos = syncService.snapshotProfileID == profileID ? syncService.snapshot?.utxos : nil
+        let details = AddressDetailsData.summary(address: address, utxos: utxos)
+        VStack(spacing: 0) {
+            LabeledContent("Address Type", value: details.type ?? "—")
+                .padding(.vertical, 8)
+            Divider()
+            LabeledContent("Address Balance", value: balanceText(details.balanceSompi))
+                .padding(.vertical, 8)
+            Divider()
+            LabeledContent("UTXOs", value: details.utxoCount.map { String($0) } ?? "—")
+                .padding(.vertical, 8)
+        }
+        .font(.subheadline)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 4)
+        .background(Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func balanceText(_ sompi: UInt64?) -> String {
+        guard let sompi else { return "—" }
+        return KasBalanceFormatter.string(from: Double(sompi) / 100_000_000,
+            decimalPlaces: preferences.kasBalanceDecimalPlaces)
+            + " " + (KaspaNetwork(rawValue: network)?.currencySymbol ?? "KAS")
+    }
+}
+
 private struct AddressNavigationPickerView: View {
+    @EnvironmentObject private var notificationSettings: NotificationSettings
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var walletStore: WalletStore
 
     let profileID: UUID
+    let network: String
     let showsAddressStatus: Bool
     let chain: AddressChain
     let addresses: [String]
@@ -745,6 +904,7 @@ private struct AddressNavigationPickerView: View {
                         index: index,
                         address: address,
                         isSelected: index == selectedIndex,
+                        isTracked: notificationSettings.isTracking(address: address, network: network),
                         showsAddressStatus: showsAddressStatus,
                         status: status(for: address)
                     ) {
@@ -801,6 +961,7 @@ private struct AddressNavigationSelectionRow: View {
     let index: Int
     let address: String
     let isSelected: Bool
+    let isTracked: Bool
     let showsAddressStatus: Bool
     let status: AddressUsageStatus
     let select: () -> Void
@@ -820,8 +981,16 @@ private struct AddressNavigationSelectionRow: View {
                         .truncationMode(.middle)
                 }
                 Spacer()
-                if showsAddressStatus {
-                    statusView
+                HStack(spacing: 6) {
+                    if isTracked {
+                        Image(systemName: "checkmark")
+                            .font(.body.weight(.light))
+                            .foregroundStyle(accentColor)
+                            .accessibilityLabel("Address tracking enabled")
+                    }
+                    if showsAddressStatus {
+                        statusView
+                    }
                 }
             }
             .padding(.horizontal, 13)

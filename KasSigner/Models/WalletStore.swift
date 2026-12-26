@@ -6,11 +6,14 @@ final class ProtectedWalletStorage {
 
     private let fileManager: FileManager
     let directoryURL: URL
+    private let readData: (URL) throws -> Data
 
     init(
         fileManager: FileManager = .default,
-        directoryURL: URL? = nil
+        directoryURL: URL? = nil,
+        readData: @escaping (URL) throws -> Data = { try Data(contentsOf: $0) }
     ) {
+        self.readData = readData
         self.fileManager = fileManager
         self.directoryURL = directoryURL ?? fileManager.urls(
             for: .applicationSupportDirectory,
@@ -35,31 +38,59 @@ final class ProtectedWalletStorage {
         fileName: String
     ) throws -> Value? {
         let url = fileURL(fileName)
-        guard fileManager.fileExists(atPath: url.path) else { return nil }
-        return try JSONDecoder().decode(type, from: Data(contentsOf: url))
+        let data: Data
+        do {
+            data = try readData(url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            // A protected file can appear unavailable while its directory is
+            // locked. Prove absence before permitting legacy migration/new writes.
+            do {
+                let names = try fileManager.contentsOfDirectory(atPath: directoryURL.path)
+                guard !names.contains(fileName) else { throw ReadFailure(code: error.code.rawValue) }
+                return nil
+            } catch let failure as ReadFailure { throw failure }
+            catch let missing as CocoaError where missing.code == .fileReadNoSuchFile { return nil }
+            catch { throw ReadFailure(code: (error as NSError).code) }
+        } catch {
+            throw ReadFailure(code: (error as NSError).code)
+        }
+        return try JSONDecoder().decode(type, from: data)
+    }
+
+    struct ReadFailure: LocalizedError {
+        let code: Int
+        var errorDescription: String? { "Protected storage is temporarily unreadable (code \(code)). Unlock the device and retry." }
+    }
+
+    struct SaveFailure: LocalizedError {
+        let stage: String
+        let code: Int
+        var errorDescription: String? {
+            "Protected storage failed while \(stage) (code \(code)). Unlock the device and retry."
+        }
+    }
+
+    /// Keep the underlying stage/code without exposing file contents or paths.
+    func saveVerified<Value: Encodable>(_ value: Value, fileName: String) throws {
+        var stage = "preparing the protected directory"
+        do {
+            try prepareDirectory()
+            stage = "encoding the saved data"
+            let data = try JSONEncoder().encode(value)
+            let url = fileURL(fileName)
+            stage = "writing the protected file"
+            try data.write(to: url, options: [.atomic, .completeFileProtection])
+            stage = "applying file protection and backup settings"
+            try protectAndExcludeFromBackup(url)
+            stage = "verifying the saved file"
+            guard try Data(contentsOf: url) == data else { throw CocoaError(.fileReadCorruptFile) }
+        } catch { throw SaveFailure(stage: stage, code: (error as NSError).code) }
     }
 
     @discardableResult
-    func save<Value: Encodable>(
-        _ value: Value,
-        fileName: String
-    ) -> Bool {
-        do {
-            try prepareDirectory()
-            let data = try JSONEncoder().encode(value)
-            let url = fileURL(fileName)
-            try data.write(
-                to: url,
-                options: [.atomic, .completeFileProtection]
-            )
-            try protectAndExcludeFromBackup(url)
-
-            // Legacy data is removed only after an exact read-after-write check.
-            guard try Data(contentsOf: url) == data else { return false }
-            return true
-        } catch {
-            return false
-        }
+    func save<Value: Encodable>(_ value: Value, fileName: String) -> Bool {
+        do { try saveVerified(value, fileName: fileName); return true }
+        catch { return false }
     }
 
     func remove(fileName: String) {
@@ -701,6 +732,24 @@ private final class WalletTransactionCache {
     }
 }
 
+/// Move visible accounts only within their existing slots in the saved list.
+enum WalletAccountOrdering {
+    static func reordered(_ profiles: [WalletProfile], visibleIDs: Set<UUID>,
+                          from source: IndexSet, to destination: Int) -> [WalletProfile]? {
+        let slots = profiles.indices.filter { visibleIDs.contains(profiles[$0].id) }
+        guard (0...slots.count).contains(destination),
+              source.allSatisfy({ slots.indices.contains($0) }) else { return nil }
+        let visible = slots.map { profiles[$0] }
+        let moving = source.map { visible[$0] }
+        var remaining = visible.enumerated().filter { !source.contains($0.offset) }.map(\.element)
+        let insertion = destination - source.filter { $0 < destination }.count
+        remaining.insert(contentsOf: moving, at: insertion)
+        var result = profiles
+        for (slot, profile) in zip(slots, remaining) { result[slot] = profile }
+        return result
+    }
+}
+
 @MainActor
 final class WalletStore: ObservableObject {
     @Published private(set) var activeNetwork: KaspaNetwork = .mainnet
@@ -710,6 +759,8 @@ final class WalletStore: ObservableObject {
     @Published private(set) var sendSessions: [SendSession] = []
     @Published private(set) var transactionPersistenceErrors: [UUID: String] = [:]
     @Published private(set) var transactionRevision: UInt64 = 0
+    @Published var walletStorageAlert: String?
+    private var walletStateLoadFailed = false
     @Published var selectedProfileID: UUID? {
         didSet {
             guard !isLoading else { return }
@@ -786,6 +837,7 @@ final class WalletStore: ObservableObject {
     /// once, preserving public identity, labels, preferences, and existing cache.
     @discardableResult
     func prepareTestnetHistoryUpgrade() -> Bool {
+        guard !walletStateLoadFailed else { return false }
         let key = "kassigner.testnetHistoryUpgrade.v1"
         guard !defaults.bool(forKey: key) else { return true }
         let previous = profiles
@@ -818,6 +870,7 @@ final class WalletStore: ObservableObject {
     }
 
     func beginPendingImport(_ profile: WalletProfile) {
+        guard !walletStateLoadFailed else { return }
         selectionBeforePendingImport = selectedProfileID
         pendingImportedProfile = profile
         selectedProfileID = profile.id
@@ -851,6 +904,7 @@ final class WalletStore: ObservableObject {
 
     @discardableResult
     func add(_ profile: WalletProfile) -> Bool {
+        guard !walletStateLoadFailed else { return false }
         let previousSelectedID = selectedProfileID
         let previousState = persistentState
         profiles.append(profile)
@@ -883,9 +937,21 @@ final class WalletStore: ObservableObject {
         return true
     }
 
-    func moveProfiles(from source: IndexSet, to destination: Int) {
-        profiles.move(fromOffsets: source, toOffset: destination)
-        save()
+    @discardableResult
+    func moveProfiles(from source: IndexSet, to destination: Int, network: KaspaNetwork) -> Bool {
+        guard network == activeNetwork,
+              let reordered = WalletAccountOrdering.reordered(profiles,
+                  visibleIDs: Set(activeProfiles.map(\.id)), from: source, to: destination) else { return false }
+        guard reordered != profiles else { return true }
+        let previousProfiles = profiles
+        let previousState = persistentState
+        profiles = reordered
+        guard save() else {
+            profiles = previousProfiles
+            persistentState = previousState
+            return false
+        }
+        return true
     }
 
     @discardableResult
@@ -1332,6 +1398,7 @@ final class WalletStore: ObservableObject {
         profileID: UUID,
         cleanup: (UUID) -> Void = { _ in }
     ) -> WalletDeletionResult {
+        guard !walletStateLoadFailed else { return .profilePersistenceFailed }
         guard let profile = profiles.first(where: { $0.id == profileID }) else {
             return .deleted
         }
@@ -1378,6 +1445,7 @@ final class WalletStore: ObservableObject {
     func resumePendingAccountDeletions(
         cleanup: (UUID) -> Void = { _ in }
     ) -> Bool {
+        guard !walletStateLoadFailed else { return false }
         let intents: [WalletDeletionIntent]
         do {
             intents = try loadDeletionIntents()
@@ -1475,19 +1543,24 @@ final class WalletStore: ObservableObject {
     }
 
     private func load() {
-        if let protectedState = protectedStorage.load(
-            WalletPersistentState.self,
-            fileName: "wallet-state.json"
-        ) {
-            persistentState = protectedState
-        } else {
-            persistentState = legacyPersistentState()
-            if protectedStorage.save(
-                persistentState,
+        do {
+            if let protectedState = try protectedStorage.loadIfPresent(
+                WalletPersistentState.self,
                 fileName: "wallet-state.json"
             ) {
-                removeLegacyWalletState()
+                persistentState = protectedState
+            } else {
+                persistentState = legacyPersistentState()
+                if protectedStorage.save(persistentState, fileName: "wallet-state.json") {
+                    removeLegacyWalletState()
+                }
             }
+        } catch {
+            // A failed read is not a first launch. Preserve the original file,
+            // legacy state and deletion journal until it can be read safely.
+            walletStateLoadFailed = true
+            walletStorageAlert = "Account data could not be read. The saved file was left unchanged. Unlock the device and reopen the app. If this continues, do not delete or reinstall the app."
+            return
         }
 
         let incompleteProfiles = persistentState.profiles.filter { $0.requiresInitialDiscovery && $0.network == "mainnet" }
@@ -1557,6 +1630,7 @@ final class WalletStore: ObservableObject {
 
     @discardableResult
     private func save() -> Bool {
+        guard !walletStateLoadFailed else { return false }
         persistentState.profiles = profiles
         persistentState.selectedProfileID = selectedProfileID
         let didSaveWalletState = persistProtectedState()
@@ -1616,6 +1690,7 @@ final class WalletStore: ObservableObject {
 
     @discardableResult
     private func persistProtectedState() -> Bool {
+        guard !walletStateLoadFailed else { return false }
         persistentState.profiles = profiles
         persistentState.selectedProfileID = selectedProfileID
         return protectedStorage.save(

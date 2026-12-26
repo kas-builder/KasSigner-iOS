@@ -1,0 +1,21 @@
+// Public fixtures only. No card access or network calls.
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import * as r from '../KasSigner/Resources/Web/pkg/kassee_tx.js';
+r.initSync({module:fs.readFileSync(new URL('../KasSigner/Resources/Web/pkg/kassee_tx_bg.wasm',import.meta.url))});
+const fixture=JSON.parse(fs.readFileSync(new URL('Fixtures/TangemNormalSend.json',import.meta.url)));
+const wallet=fixture.plan.wallet;
+const empty={...wallet,receive_addresses:[],change_addresses:[]};
+const first=JSON.parse(r.tangem_extend_addresses(JSON.stringify(empty),4,4));
+assert.deepEqual(first,wallet);
+const start=performance.now();
+const expanded=JSON.parse(r.tangem_extend_addresses(JSON.stringify(first),508,508));
+assert.deepEqual(expanded.receive_addresses.slice(0,4),first.receive_addresses);
+assert.deepEqual(expanded.change_addresses.slice(0,4),first.change_addresses);
+assert.equal(expanded.receive_addresses.length,512);
+assert.equal(expanded.change_addresses.length,512);
+assert.equal(new Set([...expanded.receive_addresses,...expanded.change_addresses]).size,1024);
+assert.ok([...expanded.receive_addresses,...expanded.change_addresses].every(a=>JSON.parse(r.validate_kaspa_address(a)).valid));
+assert.throws(()=>r.tangem_extend_addresses(JSON.stringify(first),10000,0));
+assert.throws(()=>r.tangem_extend_addresses(JSON.stringify({...empty,kpub:'kpub-invalid'}),1,1));
+console.log(`PASS: Tangem expansion preserves both branches and validates all 1,024 coverage addresses (${Math.round(performance.now()-start)} ms in this host runtime)`);

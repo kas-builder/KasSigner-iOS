@@ -155,7 +155,7 @@ fn split_decoy_remainder(
 }
 
 /// Mirrors rusty-kaspa wallet/core/src/tx/mass.rs `MassCalculator::is_dust`.
-fn is_dust(amount: u64) -> bool {
+pub(crate) fn is_dust(amount: u64) -> bool {
     match amount.checked_mul(1000) {
         Some(value_1000) => {
             value_1000 / STANDARD_OUTPUT_SIZE_PLUS_INPUT_SIZE_3X < MINIMUM_RELAY_TRANSACTION_FEE
@@ -328,7 +328,7 @@ pub fn plan_explicit_change_fee(
     script_lengths.extend(recipient_scripts.iter().map(Vec::len));
     script_lengths.extend(change_scripts.iter().map(Vec::len));
     let compute_mass = standard_compute_mass(selected.len(), &script_lengths)?;
-    let inputs: Vec<(u64, u64)> = selected.iter().map(|utxo| (utxo.amount, 1)).collect();
+    let inputs: Vec<(u64, u64)> = selected.iter().map(|utxo| (utxo.amount, if utxo.covenant_id.is_some() { 2 } else { 1 })).collect();
 
     for _ in 0..64 {
         let mut storage_outputs = Vec::with_capacity(recipients.len() + change_outputs.len());
@@ -456,7 +456,7 @@ fn standard_send_plan(
             .checked_add(utxo.amount)
             .ok_or_else(|| "Selected UTXO total overflow".to_string())
     })?;
-    let inputs: Vec<(u64, u64)> = selected.iter().map(|u| (u.amount, 1)).collect();
+    let inputs: Vec<(u64, u64)> = selected.iter().map(|u| (u.amount, if u.covenant_id.is_some() { 2 } else { 1 })).collect();
     let compute_no_change = standard_compute_mass(selected.len(), &[destination_script_len])?;
     let compute_with_change =
         standard_compute_mass(selected.len(), &[destination_script_len, change_script_len])?;
@@ -568,6 +568,32 @@ fn standard_send_plan(
             );
         }
         fee = absorbed_fee;
+    }
+    if exact_fee == 0 && change > 0 {
+        // The fee reduces change, which can increase storage mass. Price the
+        // actual final amounts, not the pre-fee change used for initial selection.
+        let remainder = selected_total - requested_amount;
+        let mut stable = false;
+        for _ in 0..64 {
+            mass = compute_with_change.max(storage_mass_estimate(&inputs,
+                &[(requested_amount, 1), (change, 1)]));
+            let required = policy_fee(compute_with_change, mass)?;
+            if fee >= required { stable = true; break; }
+            if required >= remainder || is_dust(remainder - required) {
+                mass = mass_no_change;
+                let required_without_change = policy_fee(compute_no_change, mass)?;
+                if remainder < required_without_change {
+                    return Err("Selected UTXOs cannot cover the amount and fee".into());
+                }
+                fee = remainder;
+                change = 0;
+                stable = true;
+                break;
+            }
+            fee = required;
+            change = remainder - fee;
+        }
+        if !stable { return Err("Transaction fee calculation did not converge".into()); }
     }
     if mass > MAX_STANDARD_MASS {
         return Err(format!(
@@ -1685,7 +1711,7 @@ pub async fn create_send_pskb_with_utxos(
         script_lengths.extend(recipient_scripts.iter().map(Vec::len));
         script_lengths.extend(explicit_change_scripts.iter().map(Vec::len));
         let compute_mass = standard_compute_mass(selected.len(), &script_lengths)?;
-        let inputs: Vec<(u64, u64)> = selected.iter().map(|utxo| (utxo.amount, 1)).collect();
+        let inputs: Vec<(u64, u64)> = selected.iter().map(|utxo| (utxo.amount, if utxo.covenant_id.is_some() { 2 } else { 1 })).collect();
         let mut storage_outputs = Vec::with_capacity(recipients.len() + change_outputs.len());
         storage_outputs.extend(
             recipients
@@ -1735,6 +1761,7 @@ pub async fn create_send_pskb_with_utxos(
         .zip(recipient_scripts)
         .map(|(recipient, script)| (recipient.amount_sompi, script))
         .collect();
+    if send_max { outputs[0].0 = plan.amount; }
     if change_outputs.is_empty() {
         if plan.change > 0 {
             outputs.push((
@@ -1946,12 +1973,18 @@ fn serialize_pskb_single_sig_inner(
     for utxo in inputs {
         let spk_hex = format!("0000{}", hex::encode(&utxo.script_public_key));
 
-        let utxo_entry = serde_json::json!({
+        let mut utxo_entry = serde_json::json!({
             "amount": utxo.amount,
             "scriptPublicKey": spk_hex,
             "blockDaaScore": utxo.block_daa_score,
             "isCoinbase": false
         });
+
+        if let Some(id) = &utxo.covenant_id {
+            let bytes = hex::decode(id).map_err(|_| "Invalid input covenant ID")?;
+            if bytes.len() != 32 { return Err("Invalid input covenant ID".into()); }
+            utxo_entry["covenantId"] = serde_json::json!(hex::encode(bytes));
+        }
 
         let outpoint = serde_json::json!({
             "transactionId": utxo.tx_id,
@@ -1984,8 +2017,8 @@ fn serialize_pskb_single_sig_inner(
                     .as_ref()
                     .is_ok_and(|candidate| candidate == script)
             }) {
-                if index > 511 {
-                    return Err("Change derivation index exceeds M5 v4 range".into());
+                if index >= 0x8000_0000 || (index > 511 && !wallet.kpub.starts_with("ktub")) {
+                    return Err("Change derivation index exceeds the signing format range".into());
                 }
                 proprietaries = serde_json::json!({
                     "kasSignerDerivation": { "chain": "change", "index": index }
@@ -3032,7 +3065,32 @@ pub use oracle_mb::*;
 
 #[cfg(test)]
 mod standard_send_tests {
+
+    #[test]
+    fn normal_send_prices_storage_after_deducting_the_fee() {
+        let selected = vec![utxo(100_000_000, 0)];
+        let plan = standard_send_plan(&selected, 80_000_000, 34, 34, 10.0, 0, false).unwrap();
+        let actual_mass = standard_compute_mass(1, &[34,34]).unwrap()
+            .max(storage_mass_estimate(&[(100_000_000,1)], &[(plan.amount,1),(plan.change,1)]));
+        let required = fee_for_mass(standard_relay_mass(1,&[34,34]).unwrap(), actual_mass, 10.0).unwrap();
+        assert!(plan.fee >= required, "Built fee {} is below actual-output requirement {}", plan.fee, required);
+    }
     use super::*;
+
+    #[test]
+    fn standard_pskb_retains_covenant_input_metadata_without_tagging_new_outputs() {
+        let mut tagged = utxo(100_000_000, 0);
+        tagged.covenant_id = Some("AB".repeat(32));
+        let wire = serialize_pskb_single_sig(&[tagged.clone()], &[(99_000_000, vec![0x20; 34])]).unwrap();
+        let bytes = hex::decode(wire).unwrap();
+        let root: serde_json::Value = serde_json::from_slice(&hex::decode(&bytes[4..]).unwrap()).unwrap();
+        assert_eq!(root[0]["inputs"][0]["utxoEntry"]["covenantId"], "ab".repeat(32));
+        assert!(root[0]["outputs"][0]["covenantBinding"].is_null());
+        assert_eq!(root[0]["global"]["txVersion"], 0);
+        tagged.covenant_id = Some("bad".into());
+        assert!(serialize_pskb_single_sig(&[tagged], &[(99_000_000, vec![0x20; 34])]).is_err());
+    }
+
 
     fn utxo(amount: u64, index: u32) -> UtxoEntry {
         UtxoEntry {

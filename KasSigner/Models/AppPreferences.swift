@@ -192,6 +192,44 @@ enum UTXOCardDefault: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum AppTab: String, CaseIterable, Identifiable {
+    case wallet
+    case activity
+    case portfolio
+    case utxos
+    case settings
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .wallet: "Wallet"
+        case .activity: "Transactions"
+        case .portfolio: "Portfolio"
+        case .utxos: "UTXOs"
+        case .settings: "Settings"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .wallet: "wallet.pass"
+        case .activity: "clock.arrow.circlepath"
+        case .portfolio: "briefcase.fill"
+        case .utxos: "square.stack.3d.up"
+        case .settings: "gearshape"
+        }
+    }
+
+    static func restoredOrder(from values: [String]?) -> [Self] {
+        var seen = Set<Self>()
+        let saved = (values ?? []).compactMap(Self.init(rawValue:)).filter {
+            seen.insert($0).inserted
+        }
+        return saved + allCases.filter { !seen.contains($0) }
+    }
+}
+
 struct WalletPreferences: Codable, Equatable {
     var appearanceTheme: AppearanceTheme = .dark
     var kasBalanceDecimalPlaces: KasBalanceDecimalPlaces = .three
@@ -202,9 +240,10 @@ struct WalletPreferences: Codable, Equatable {
     var secondaryCurrency: SecondaryCurrency = .usd
     var priceProvider: PriceProviderChoice = .automatic
     var showsCurrencyConverterInWallet = false
-    var opensToFreshAddress = true
     // Optional for records written before preview privacy became wallet-specific.
     var hideAppSwitcherPreview: Bool? = true
+    var showsProgrammableUTXOBadge: Bool? = true
+    var openToFreshAddress: Bool? = true
 }
 
 struct SavedWalletPreferences: Codable, Identifiable, Equatable {
@@ -221,6 +260,14 @@ private struct WalletPreferencesDocument: Codable {
 
 @MainActor
 final class AppPreferences: ObservableObject {
+    // Tab layout is app-wide, independent of the selected wallet or network.
+    @Published private(set) var tabOrder: [AppTab] {
+        didSet { defaults.set(tabOrder.map(\.rawValue), forKey: Key.tabOrder) }
+    }
+    func moveTabs(from offsets: IndexSet, to destination: Int) {
+        tabOrder.move(fromOffsets: offsets, toOffset: destination)
+    }
+
     @Published var network: KaspaNetwork { didSet { saveGlobal() } }
     @Published var appearanceTheme: AppearanceTheme { didSet { saveWallet() } }
     @Published var kasBalanceDecimalPlaces: KasBalanceDecimalPlaces { didSet { saveWallet() } }
@@ -234,7 +281,8 @@ final class AppPreferences: ObservableObject {
     @Published var priceProvider: PriceProviderChoice { didSet { saveWallet() } }
     @Published var showsCurrencyConverterInWallet: Bool { didSet { saveWallet() } }
 
-    @Published var opensToFreshAddress = true { didSet { saveWallet() } }
+    @Published var openToFreshAddress = true { didSet { saveWallet() } }
+    @Published var showsProgrammableUTXOBadge = true { didSet { saveWallet() } }
     @Published var hideAppSwitcherPreview = true { didSet { saveWallet() } }
     @Published var persistenceAlert: String?
     @Published private(set) var savedWallets: [SavedWalletPreferences] = []
@@ -248,6 +296,7 @@ final class AppPreferences: ObservableObject {
     private var legacyPreferences = WalletPreferences()
 
     private enum Key {
+        static let tabOrder = "kassigner.tabOrder.v1"
         static let network = "kassigner.network.v1"
         static let appearanceTheme = "kassigner.appearanceTheme.v1"
         static let kasBalanceDecimalPlaces = "kassigner.kasBalanceDecimalPlaces.v1"
@@ -266,6 +315,7 @@ final class AppPreferences: ObservableObject {
     init(defaults: UserDefaults = .standard, storage: ProtectedWalletStorage = .shared) {
         self.defaults = defaults
         self.storage = storage
+        tabOrder = AppTab.restoredOrder(from: defaults.stringArray(forKey: Key.tabOrder))
         network = KaspaNetwork(rawValue: defaults.string(forKey: Key.network) ?? "") ?? .mainnet
         appearanceTheme = AppearanceTheme(
             rawValue: defaults.string(forKey: Key.appearanceTheme) ?? ""
@@ -296,7 +346,6 @@ final class AppPreferences: ObservableObject {
         showsCurrencyConverterInWallet = defaults.object(
             forKey: Key.showsCurrencyConverterInWallet
         ) as? Bool ?? false
-        opensToFreshAddress = defaults.object(forKey: "kassigner.receive.openToFreshAddress.v1") as? Bool ?? true
         hideAppSwitcherPreview = defaults.object(forKey: "kassigner.security.hideAppSwitcherPreview") as? Bool ?? true
         legacyPreferences = currentWalletPreferences
         do {
@@ -386,8 +435,9 @@ final class AppPreferences: ObservableObject {
             explorer: explorer, showsGraphColors: showsGraphColors, utxoCardDefault: utxoCardDefault,
             addressStatusDisplayMode: addressStatusDisplayMode, secondaryCurrency: secondaryCurrency,
             priceProvider: priceProvider, showsCurrencyConverterInWallet: showsCurrencyConverterInWallet,
-            opensToFreshAddress: opensToFreshAddress,
-            hideAppSwitcherPreview: hideAppSwitcherPreview
+            hideAppSwitcherPreview: hideAppSwitcherPreview,
+            showsProgrammableUTXOBadge: showsProgrammableUTXOBadge,
+            openToFreshAddress: openToFreshAddress
         )
     }
 
@@ -400,10 +450,11 @@ final class AppPreferences: ObservableObject {
         showsGraphColors = value.showsGraphColors
         utxoCardDefault = value.utxoCardDefault
         addressStatusDisplayMode = value.addressStatusDisplayMode
+        openToFreshAddress = value.openToFreshAddress ?? true
         secondaryCurrency = value.secondaryCurrency
         priceProvider = value.priceProvider
         showsCurrencyConverterInWallet = value.showsCurrencyConverterInWallet
-        opensToFreshAddress = value.opensToFreshAddress
+        showsProgrammableUTXOBadge = value.showsProgrammableUTXOBadge ?? true
         hideAppSwitcherPreview = value.hideAppSwitcherPreview
             ?? legacyPreferences.hideAppSwitcherPreview ?? true
     }
@@ -443,5 +494,49 @@ final class AppPreferences: ObservableObject {
         defaults.set(network.rawValue, forKey: Key.network)
         defaults.set(nodeMode.rawValue, forKey: Key.nodeMode)
         defaults.set(customNodeURL, forKey: Key.customNode)
+    }
+}
+
+
+/// Exact transaction display is independent of the user's rounded balance preference.
+enum KasAmountFormat {
+    static func transaction(_ sompi: UInt64, locale: Locale = .current) -> String {
+        (Decimal(sompi) / Decimal(100_000_000)).formatted(
+            .number.locale(locale).grouping(.automatic).precision(.fractionLength(2...8))
+        )
+    }
+
+    static func decimal(_ amount: Decimal, locale: Locale = .current) -> String {
+        amount.formatted(.number.locale(locale).grouping(.automatic).precision(.fractionLength(2...8)))
+    }
+
+    static func input(_ sompi: UInt64, locale: Locale = .current) -> String {
+        (Decimal(sompi) / Decimal(100_000_000)).formatted(
+            .number.locale(locale).grouping(.never).precision(.fractionLength(0...8))
+        )
+    }
+
+    /// Strict grouping prevents malformed pasted numbers from silently changing value.
+    static func parse(_ text: String, locale: Locale = .current) -> UInt64? {
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let decimal = locale.decimalSeparator ?? "."
+        let grouping = locale.groupingSeparator ?? ","
+        let parts = raw.components(separatedBy: decimal)
+        guard !raw.isEmpty, parts.count <= 2 else { return nil }
+        let groups = parts[0].components(separatedBy: grouping)
+        func digits(_ value: String) -> Bool {
+            !value.isEmpty && value.utf8.allSatisfy { $0 >= 48 && $0 <= 57 }
+        }
+        guard groups.allSatisfy(digits) else { return nil }
+        if groups.count > 1 {
+            guard (1...3).contains(groups[0].count), groups.dropFirst().allSatisfy({ $0.count == 3 }) else { return nil }
+        }
+        let fraction = parts.count == 2 ? parts[1] : ""
+        guard fraction.count <= 8, fraction.isEmpty || digits(fraction),
+              let whole = UInt64(groups.joined()),
+              let fractional = UInt64(fraction.padding(toLength: 8, withPad: "0", startingAt: 0)) else { return nil }
+        let scaled = whole.multipliedReportingOverflow(by: 100_000_000)
+        let total = scaled.partialValue.addingReportingOverflow(fractional)
+        return scaled.overflow || total.overflow ? nil : total.partialValue
     }
 }

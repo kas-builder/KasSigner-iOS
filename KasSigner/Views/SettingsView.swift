@@ -8,6 +8,8 @@ struct SettingsView: View {
 
     @EnvironmentObject private var walletStore: WalletStore
     @EnvironmentObject private var protectedVaultStore: ProtectedVaultStore
+    @EnvironmentObject private var appLockService: AppLockService
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var engine: KasSignerEngine
     @EnvironmentObject private var preferences: AppPreferences
     @EnvironmentObject private var syncService: WalletSyncService
@@ -20,6 +22,7 @@ struct SettingsView: View {
     @State private var renameDraft = ""
     @State private var profilePendingDeletion: WalletProfile?
     @State private var showingAccountReorder = false
+    @State private var recoveryWordsRequestID = UUID()
     @State private var revealedTestnetWords: String?
     @State private var seedRevealError: String?
     @State private var vaultRecoveryDocument: ProtectedVaultRecoveryDocument?
@@ -62,8 +65,7 @@ struct SettingsView: View {
                                 HStack {
                                     VStack(alignment: .leading) {
                                         Text(profile.name)
-                                        Text(profile.network == KaspaNetwork.testnet10.rawValue
-                                             ? "Testnet 10 account" : "Watch-only account")
+                                        Text(profile.isLocalTestnetWallet ? "Testnet 10 account" : "Watch-only account")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
@@ -97,7 +99,7 @@ struct SettingsView: View {
                                     }
                                 }
 
-                                if profile.network == KaspaNetwork.testnet10.rawValue {
+                                if KaspaNetwork(rawValue: profile.network) != nil {
                                     Button("Export Vault Recovery File") {
                                         exportVaultRecoveryFile(for: profile)
                                     }
@@ -150,6 +152,18 @@ struct SettingsView: View {
                         Text("Currency")
                     }
 
+                    NavigationLink {
+                        TabsSettingsView()
+                    } label: {
+                        Text("Tabs")
+                    }
+
+                    NavigationLink {
+                        NotificationsSettingsView()
+                    } label: {
+                        Text("Notifications")
+                    }
+
                     Picker("Explorer", selection: $preferences.explorer) {
                         ForEach(ExplorerChoice.allCases) { explorer in
                             Text(explorer.title).tag(explorer)
@@ -169,10 +183,10 @@ struct SettingsView: View {
                             Text(mode.title).tag(mode)
                         }
                     }
+
+                    Toggle("Open to Fresh Address", isOn: $preferences.openToFreshAddress)
                 } header: {
                     Text("Preferences")
-                } footer: {
-                    Text("Checks each displayed receive address using the selected network's public API to determine whether it is fresh or has been used.")
                 }
                 .disabled(walletStore.selectedProfile == nil)
 
@@ -208,7 +222,7 @@ struct SettingsView: View {
                             .contentShape(Rectangle())
                         }
                     } else {
-                        LabeledContent("Node", value: "Automatic Testnet 10")
+                        LabeledContent("Node", value: "Automatic")
                     }
 
                     if preferences.activeNodeMode == .custom {
@@ -220,7 +234,7 @@ struct SettingsView: View {
 
                     statusRow
                 } header: {
-                    Text("Network & Node")
+                    Text("Network")
                 } footer: {
                     if preferences.activeNodeMode == .automatic {
                     } else {
@@ -229,15 +243,11 @@ struct SettingsView: View {
                 }
 
                 if preferences.network == .testnet10,
-                   let profile = walletStore.selectedProfile {
+                   let profile = walletStore.selectedProfile, profile.isLocalTestnetWallet {
                     Section {
                         Button("Show Recovery Words") {
                             Task { await revealTestnetWords(for: profile) }
                         }
-                    } header: {
-                        Text("Testnet 10 Wallet")
-                    } footer: {
-                        Text("This account signs Testnet 10 transactions on this iPhone. Keep its recovery words private.")
                     }
                 }
 
@@ -251,20 +261,12 @@ struct SettingsView: View {
                             if isDeriving {
                                 ProgressView()
                             } else {
-                                Text("Derive 20 More of Each")
+                                Text("Derive 20 More")
                             }
                         }
                         .disabled(isDeriving)
                     } header: {
                         Text("Address Derivation")
-                    } footer: {
-                        Text("Extends the watch-only receive and change address pools from the imported kpub. Private keys remain on the signing device.")
-                    }
-                }
-
-                Section {
-                    NavigationLink("Saved Wallet Settings") {
-                        SavedWalletSettingsView()
                     }
                 }
 
@@ -291,14 +293,12 @@ struct SettingsView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(SubtlePressButtonStyle())
-
-                    NavigationLink {
-                        DonateView()
-                    } label: {
-                        Text("Donate")
-                    }
                 }
             }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background { clearRevealedWords() }
+            }
+            .onDisappear { clearRevealedWords() }
             .sheet(isPresented: Binding(
                 get: { revealedTestnetWords != nil },
                 set: { if !$0 { revealedTestnetWords = nil } }
@@ -333,7 +333,7 @@ struct SettingsView: View {
             }
             .navigationTitle("Settings")
             .toolbar {
-                if walletStore.profiles.count > 1 {
+                if walletStore.activeProfiles.count > 1 {
                     Button("Edit") {
                         showingAccountReorder = true
                     }
@@ -517,7 +517,9 @@ struct SettingsView: View {
             let imported = try await protectedVaultStore.restoreRecoveryDocument(
                 document, for: profile, engine: engine
             )
-            if imported.totalImported == 0 {
+            if imported.totalImported == 0 && imported.updatedRecords > 0 {
+                vaultRecoveryMessage = "Updated records: \(imported.updatedRecords)\n\nRefresh the wallet to verify current on-chain status."
+            } else if imported.totalImported == 0 {
                 vaultRecoveryMessage = imported.recordsInFile == 0
                     ? "This file contains no vault records or setup drafts for “\(profile.name)”."
                     : "No new records were imported to “\(profile.name)”. All records from this file are already present."
@@ -526,7 +528,8 @@ struct SettingsView: View {
                     + "Protected Vaults: \(imported.protectedVaults)\n"
                     + "Time-Locked Vaults: \(imported.timeLockedVaults)\n"
                     + "Protected setup drafts: \(imported.protectedSetupDrafts)\n"
-                    + "Time-Locked setup drafts: \(imported.timeLockedSetupDrafts)\n\n"
+                    + "Time-Locked setup drafts: \(imported.timeLockedSetupDrafts)\n"
+                    + (imported.updatedRecords > 0 ? "Updated records: \(imported.updatedRecords)\n\n" : "\n")
                     + "Refresh the wallet to verify current on-chain status."
             }
         } catch {
@@ -594,8 +597,16 @@ struct SettingsView: View {
     }
 
     @MainActor
+    private func clearRevealedWords() {
+        recoveryWordsRequestID = UUID()
+        revealedTestnetWords = nil
+    }
+
+    @MainActor
     private func revealTestnetWords(for profile: WalletProfile) async {
-        guard profile.network == KaspaNetwork.testnet10.rawValue else { return }
+        let requestID = UUID()
+        recoveryWordsRequestID = requestID
+        guard profile.isLocalTestnetWallet else { return }
         let context = LAContext()
         var policyError: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &policyError) else {
@@ -607,7 +618,9 @@ struct SettingsView: View {
                 .deviceOwnerAuthentication,
                 localizedReason: "Show Testnet 10 recovery words"
             )
-            guard authorized else { return }
+            guard authorized, scenePhase != .background, recoveryWordsRequestID == requestID,
+                  walletStore.selectedProfileID == profile.id,
+                  !appLockService.requiresForegroundAuthentication else { return }
             revealedTestnetWords = try TestnetSeedStore.load(for: profile.id)
         } catch {
             seedRevealError = error.localizedDescription
@@ -660,12 +673,14 @@ private struct TestnetRecoveryWordsView: View {
 private struct AccountReorderView: View {
     @EnvironmentObject private var walletStore: WalletStore
     @Environment(\.dismiss) private var dismiss
+    @State private var saveError: String?
 
     var body: some View {
+        let network = walletStore.activeNetwork
         NavigationStack {
             List {
                 Section("Accounts") {
-                    ForEach(walletStore.profiles) { profile in
+                    ForEach(walletStore.activeProfiles) { profile in
                         HStack {
                             VStack(alignment: .leading) {
                                 Text(profile.name)
@@ -680,8 +695,19 @@ private struct AccountReorderView: View {
                             }
                         }
                     }
-                    .onMove(perform: walletStore.moveProfiles)
+                    .onMove { source, destination in
+                        if !walletStore.moveProfiles(from: source, to: destination, network: network) {
+                            saveError = "The account order could not be saved. Unlock the device and try again."
+                        }
+                    }
                 }
+            }
+            .alert("Account Order", isPresented: Binding(
+                get: { saveError != nil }, set: { if !$0 { saveError = nil } }
+            )) {
+                Button("OK", role: .cancel) { saveError = nil }
+            } message: {
+                Text(saveError ?? "")
             }
             .environment(\.editMode, .constant(.active))
             .navigationTitle("Reorder Accounts")
@@ -694,6 +720,24 @@ private struct AccountReorderView: View {
                 }
             }
         }
+    }
+}
+
+private struct TabsSettingsView: View {
+    @EnvironmentObject private var preferences: AppPreferences
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(preferences.tabOrder) { tab in
+                    Text(tab.title)
+                }
+                .onMove(perform: preferences.moveTabs)
+            }
+        }
+        .environment(\.editMode, .constant(.active))
+        .navigationTitle("Tabs")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -804,82 +848,6 @@ private struct OtherSettingsView: View {
                 .foregroundStyle(.orange)
                 .multilineTextAlignment(.trailing)
         }
-    }
-}
-
-private struct DonateView: View {
-    private let donationAddress =
-        "kaspa:qqpzpn5e7enn2ylfdxvlwtm3829gn6j9z9dnnmcsw5arkgnurktty6ulgzkfk"
-
-    @EnvironmentObject private var copyFeedbackCenter: CopyFeedbackCenter
-
-    var body: some View {
-        ScrollView {
-            VStack(spacing: 22) {
-                Button {
-                    copyDonationAddress()
-                } label: {
-                    SharedQRCodeView(payload: donationAddress)
-                }
-                .buttonStyle(SubtlePressButtonStyle())
-                .accessibilityLabel("Donation address QR code")
-                .accessibilityHint("Copies the full donation address")
-
-                HStack(spacing: 12) {
-                    Button {
-                        copyDonationAddress()
-                    } label: {
-                        Text(twoLineDonationAddress)
-                            .font(.system(size: 14, weight: .regular, design: .monospaced))
-                            .foregroundStyle(.primary)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(SubtlePressButtonStyle())
-                    .accessibilityLabel(donationAddress)
-                    .accessibilityHint("Copies the full donation address")
-
-                    Button {
-                        copyDonationAddress()
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                            .font(.title3.weight(.semibold))
-                            .frame(width: 44, height: 44)
-                    }
-                    .buttonStyle(SubtlePressButtonStyle())
-                    .accessibilityLabel("Copy donation address")
-                }
-                .padding(.leading, 16)
-                .padding(.trailing, 8)
-                .padding(.vertical, 10)
-                .background(
-                    .thinMaterial,
-                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                )
-            }
-            .padding()
-        }
-        .background(Color(.systemGroupedBackground))
-        .navigationTitle("Donate")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private var twoLineDonationAddress: String {
-        let midpoint = donationAddress.index(
-            donationAddress.startIndex,
-            offsetBy: donationAddress.count / 2
-        )
-        return String(donationAddress[..<midpoint])
-            + "\n"
-            + String(donationAddress[midpoint...])
-    }
-
-    private func copyDonationAddress() {
-        UIPasteboard.general.string = donationAddress
-        copyFeedbackCenter.showCopied(donationAddress)
     }
 }
 

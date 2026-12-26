@@ -1,0 +1,41 @@
+{
+  "gas": "0",
+  "inputs": [
+    {
+      "computeBudget": 10,
+      "previousOutpoint": {
+        "index": 1,
+        "transactionId": "27cf7cf8216e1a14ea49e638fb75297fd1fa9b051b5b902a568f0998d6154303"
+      },
+      "sequence": "0",
+      "sigOpCount": 0,
+      "signatureScript": "41d1327f0f3a0fcbb2d1eb5cb942b3ef1132f0e218255e4253a60797127f517f330bc18db172ffda700c756aa9478cc7dd0a8bbb20c57c10f4ac6394633e3f74ad01"
+    }
+  ],
+  "lockTime": "0",
+  "mass": "1800",
+  "outputs": [
+    {
+      "amount": "2500000000",
+      "covenant": {
+        "authorizingInput": 0,
+        "covenantId": "3bbf97ff676cb14ac902d9b892ce5596623c9fa2a38032cd2ef6e8fd1d309bb4"
+      },
+      "scriptPublicKey": {
+        "scriptPublicKey": "aa2001225e8a0ebe0f0bf60a6d1e6ff6548ff1dcfd4f4602c919f26f067926c3262d87",
+        "version": 0
+      }
+    },
+    {
+      "amount": "2499566400",
+      "covenant": null,
+      "scriptPublicKey": {
+        "scriptPublicKey": "206667dcd6b123fdefcc98440b54ac34b876d269b18602adfbfc5995d7aa2851c4ac",
+        "version": 0
+      }
+    }
+  ],
+  "payload": "",
+  "subnetworkId": "0000000000000000000000000000000000000000",
+  "version": 1
+}

@@ -143,7 +143,7 @@ pub fn borsh_write_address_pub(w: &mut impl Write, addr_str: &str) -> std::io::R
 // ─── Kaspa Address Borsh serialization ───
 
 fn borsh_write_address(w: &mut impl Write, addr_str: &str) -> std::io::Result<()> {
-    let (version, payload) = crate::address::decode_address(addr_str)
+    let (version, payload) = crate::address::decode_address_payload(addr_str)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
     let prefix_byte: u8 = if addr_str.starts_with("kaspatest:") {
@@ -497,6 +497,13 @@ fn resolve_utxo_derivations(utxos: &mut [UtxoEntry], wallet: &WalletData) -> Res
 }
 
 /// Fetch UTXOs for a single address (used for multisig P2SH)
+/// One request for the selected Tangem addresses; other wallet RPC paths are unchanged.
+pub(crate) async fn fetch_tangem_send_utxos(ws_url: &str, addresses: &[String]) -> Result<Vec<UtxoEntry>, String> {
+    let payload = build_get_utxos_payload(addresses)?;
+    let response = ws_rpc_call(ws_url, OP_GET_UTXOS_BY_ADDRESSES, &payload).await?;
+    parse_utxo_payload(&response)
+}
+
 pub async fn fetch_utxos_for_address(
     ws_url: &str,
     address: &str,
@@ -1619,6 +1626,76 @@ pub async fn get_block_raw(ws_url: &str, hash: &[u8; 32]) -> Result<Vec<u8>, Str
     req.push(1); // include_transactions = true
 
     ws_rpc_call(ws_url, OP_GET_BLOCK, &req).await
+}
+
+/// Pinned v2.1.0 GetVirtualChainFromBlock (128), with accepted IDs enabled.
+/// A containing block is a starting hint, never acceptance evidence itself.
+pub async fn transaction_is_accepted(ws_url: &str, start: [u8;32], id: [u8;32]) -> Result<bool, String> {
+    let mut start = start;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..100 {
+        if !seen.insert(start) { return Err("Acceptance pagination repeated".into()); }
+        let mut req = 2u16.to_le_bytes().to_vec();
+        req.extend_from_slice(&start); req.push(1); req.push(0); // include IDs, min confirmations=None
+        let raw = ws_rpc_call(ws_url, 128, &req).await?;
+        let (added, accepted) = parse_acceptance_payload(&raw, &id)?;
+        if accepted { return Ok(true); }
+        let Some(last) = added.last() else { return Ok(false); };
+        start = *last;
+    }
+    Err("Acceptance history limit reached".into())
+}
+
+pub(crate) fn parse_acceptance_payload(data: &[u8], target: &[u8;32]) -> Result<(Vec<[u8;32]>, bool), String> {
+    // Success tag + Serializable payload length + response version, followed
+    // by Borsh Vec<Hash>, Vec<Hash>, Vec<RpcAcceptedTransactionIds>.
+    let mut r = Cursor::new(data);
+    if br_u8(&mut r)? != 1 { return Err("Invalid acceptance response tag".into()); }
+    let len = br_u32(&mut r)? as usize;
+    if len != data.len().saturating_sub(5) || br_u16(&mut r)? != 1 { return Err("Invalid acceptance envelope".into()); }
+    fn hashes(r: &mut Cursor<&[u8]>) -> Result<Vec<[u8;32]>, String> {
+        let n = br_u32(r)? as usize;
+        if n > 1_000_000 || n > r.get_ref().len().saturating_sub(r.position() as usize) / 32 {
+            return Err("Invalid acceptance collection".into());
+        }
+        (0..n).map(|_| <[u8;32]>::deserialize_reader(r).map_err(|e| e.to_string())).collect()
+    }
+    let _removed = hashes(&mut r)?;
+    let added = hashes(&mut r)?;
+    let n = br_u32(&mut r)? as usize;
+    if n != added.len() { return Err("Acceptance chain/IDs mismatch".into()); }
+    let mut found = false;
+    for expected in &added {
+        let block = <[u8;32]>::deserialize_reader(&mut r).map_err(|e| e.to_string())?;
+        if &block != expected { return Err("Acceptance block mismatch".into()); }
+        found |= hashes(&mut r)?.contains(target);
+    }
+    if r.position() as usize != data.len() { return Err("Trailing acceptance data".into()); }
+    Ok((added, found))
+}
+
+#[cfg(test)]
+mod acceptance_tests {
+    use super::*;
+    #[test]
+    fn acceptance_requires_exact_id_chain_and_complete_envelope() {
+        // rpc/core/model/message.rs: GetVirtualChainFromBlockResponse::serialize;
+        // RpcAcceptedTransactionIds is Borsh, not a nested Serializable wrapper.
+        let block = [7u8;32]; let tx = [8u8;32];
+        let mut payload = 1u16.to_le_bytes().to_vec();
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes()); payload.extend_from_slice(&block);
+        payload.extend_from_slice(&1u32.to_le_bytes()); payload.extend_from_slice(&block);
+        payload.extend_from_slice(&1u32.to_le_bytes()); payload.extend_from_slice(&tx);
+        let mut envelope = vec![1]; envelope.extend_from_slice(&(payload.len() as u32).to_le_bytes()); envelope.extend(payload);
+        assert_eq!(parse_acceptance_payload(&envelope,&tx).unwrap(),(vec![block],true));
+        assert!(!parse_acceptance_payload(&envelope,&[9;32]).unwrap().1);
+        for n in 0..envelope.len() { assert!(parse_acceptance_payload(&envelope[..n],&tx).is_err()); }
+        let mut wrong=envelope.clone(); wrong[51]^=1; // accepting block differs from added chain
+        assert!(parse_acceptance_payload(&wrong,&tx).is_err());
+        let mut wrong=envelope.clone();wrong[0]=0;assert!(parse_acceptance_payload(&wrong,&tx).is_err());
+        let mut wrong=envelope.clone();wrong.push(0);assert!(parse_acceptance_payload(&wrong,&tx).is_err());
+    }
 }
 
 /// Search recent blocks for a TX that spends a specific outpoint,
@@ -3110,4 +3187,89 @@ pub fn compute_sighash_v1_subnet(
     let mut result = [0u8; 32];
     result.copy_from_slice(h.finalize().as_bytes());
     result
+}
+
+/// Network check used only by normal Tangem payments, never by M5/hot-wallet handlers.
+pub async fn assert_tangem_network(ws_url: &str, network: &str) -> Result<(), String> {
+    let response = ws_rpc_call(ws_url, OP_GET_BLOCK_DAG_INFO, &1u16.to_le_bytes()).await?;
+    validate_tangem_network_dag_response(&response, network)
+}
+fn validate_tangem_network_dag_response(response: &[u8], network: &str) -> Result<(), String> {
+    match network {
+        "testnet-10" => validate_testnet10_dag_response(response),
+        "mainnet" => {
+            if response.len() < 9 || response[0] != 1
+                || u32::from_le_bytes(response[1..5].try_into().unwrap()) as usize != response.len() - 5
+                || u16::from_le_bytes(response[5..7].try_into().unwrap()) != 1
+                || response[7] != 0 || response[8] != 0 {
+                return Err("The connected node is not Mainnet".into());
+            }
+            Ok(())
+        },
+        _ => Err("Unsupported Tangem network".into())
+    }
+}
+
+/// Fail closed before any Tangem experiment discovery or submission.
+pub async fn assert_testnet10(ws_url: &str) -> Result<(), String> {
+    let response = ws_rpc_call(ws_url, OP_GET_BLOCK_DAG_INFO, &1u16.to_le_bytes()).await?;
+    validate_testnet10_dag_response(&response)
+}
+fn validate_testnet10_dag_response(response: &[u8]) -> Result<(), String> {
+    // workflow_serializer envelope, inner u16 version, NetworkType::Testnet,
+    // Some(suffix=10). Never rely on an address prefix or node URL alone.
+    if response.len() < 13 || response[0] != 1
+        || u32::from_le_bytes(response[1..5].try_into().unwrap()) as usize != response.len() - 5
+        || u16::from_le_bytes(response[5..7].try_into().unwrap()) != 1
+        || response[7] != 1 || response[8] != 1
+        || u32::from_le_bytes(response[9..13].try_into().unwrap()) != 10 {
+        return Err("The connected node is not Testnet 10".into());
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tangem_network_tests {
+    #[test] fn normal_tangem_network_guards_are_distinct() {
+        let mainnet=vec![1,4,0,0,0,1,0,0,0];
+        let testnet=vec![1,8,0,0,0,1,0,1,1,10,0,0,0];
+        assert!(super::validate_tangem_network_dag_response(&mainnet,"mainnet").is_ok());
+        assert!(super::validate_tangem_network_dag_response(&testnet,"testnet-10").is_ok());
+        assert!(super::validate_tangem_network_dag_response(&testnet,"mainnet").is_err());
+        assert!(super::validate_tangem_network_dag_response(&mainnet,"testnet-10").is_err());
+        assert!(super::validate_tangem_network_dag_response(&mainnet,"testnet-11").is_err());
+        assert!(super::validate_tangem_network_dag_response(&[],"mainnet").is_err());
+    }
+    #[test] fn reject_mainnet_and_other_testnets() {
+        let mut data=vec![0u8;13];data[0]=1;data[1]=8;data[5]=1;data[7]=1;data[8]=1;data[9]=10;
+        assert!(super::validate_testnet10_dag_response(&data).is_ok());
+        data[7]=0;assert!(super::validate_testnet10_dag_response(&data).is_err());
+        data[7]=1;data[9]=11;assert!(super::validate_testnet10_dag_response(&data).is_err());
+        assert!(super::validate_testnet10_dag_response(&[]).is_err());
+    }
+}
+
+// Keep the ECDSA experiment out of the legacy 32-byte address decoder.
+fn tangem_utxo_request(key: &[u8;33]) -> Vec<u8> {
+    let mut payload=Vec::new();
+    payload.extend_from_slice(&1u16.to_le_bytes()); // request version
+    payload.extend_from_slice(&1u32.to_le_bytes()); // one address
+    payload.push(1); // testnet prefix
+    payload.push(1); // ECDSA address version
+    payload.extend_from_slice(&33u32.to_le_bytes());
+    payload.extend_from_slice(key);
+    payload
+}
+pub(crate) async fn fetch_tangem_test_utxos(ws_url: &str, key: &[u8;33]) -> Result<Vec<UtxoEntry>,String> {
+    let response=ws_rpc_call(ws_url,OP_GET_UTXOS_BY_ADDRESSES,&tangem_utxo_request(key)).await?;
+    parse_utxo_payload(&response)
+}
+#[cfg(test)]
+mod tangem_address_rpc_tests {
+    #[test] fn request_retains_all_33_ecdsa_key_bytes_and_testnet_prefix() {
+        let mut key=[0x42;33];key[0]=2;key[32]=0xab;
+        let payload=super::tangem_utxo_request(&key);
+        assert_eq!(&payload[..6],&[1,0,1,0,0,0]);
+        assert_eq!(&payload[6..12],&[1,1,33,0,0,0]);
+        assert_eq!(&payload[12..],&key);
+    }
 }

@@ -1,10 +1,10 @@
 # KasSigner iOS
 
-KasSigner iOS is a native iPhone wallet and portfolio app for Kaspa. It supports Mainnet watch-only accounts that use an air-gapped **M5 Stack Core S3** for signing, plus Testnet 10 accounts and Protected Vaults for testing.
+KasSigner iOS is a native iPhone wallet and portfolio app for Kaspa. It supports Mainnet watch-only accounts that use an air-gapped **M5 Stack Core S3** for signing, plus public or locally signed Testnet 10 accounts, protected vaults, and destination-bound time-lock vaults.
 
 The app bundles its own transaction runtime and connects directly to Kaspa network services or a supported node. It does not require a companion website to operate.
 
-**Project version:** 6.0 (build 1)
+**Project version:** 7.1 (build 1), release candidate. Physical-device validation is still pending; see [release validation](docs/RELEASE_VALIDATION.md).
 
 KAS donations: `kaspa:qqpzpn5e7enn2ylfdxvlwtm3829gn6j9z9dnnmcsw5arkgnurktty6ulgzkfk`
 
@@ -15,7 +15,7 @@ KasSigner iOS is under active development. Treat it as beta software. Test with 
 The app supports two distinct account workflows:
 
 - **Mainnet:** import a public account key (`kpub`) and use a compatible, air-gapped M5 Stack Core S3 to sign.
-- **Testnet 10:** create or restore a 12-word account in the app. The app stores its recovery words in the iOS Keychain and signs Testnet 10 transactions on the iPhone.
+- **Testnet 10:** import a public M5 account, or optionally create/restore a local 12-word test account. Only local test accounts store recovery words in the iOS Keychain and sign on the iPhone.
 
 Never include recovery words, private keys, or signing payloads in bug reports, screenshots, or logs.
 
@@ -31,7 +31,7 @@ Mainnet transaction signing is performed by a compatible air-gapped M5 Stack Cor
 
 ### Testnet 10 accounts
 
-Testnet 10 accounts can be generated in the app or restored with their 12 recovery words. The app stores those words in the iOS Keychain, scoped to the device and available only while it is unlocked. Back up the recovery words separately if you need to restore the account on another installation.
+Testnet 10 public accounts can be imported from a compatible M5 public-key QR code or pasted public key and signed on the M5. Optional local Testnet accounts can be generated in the app or restored with their 12 recovery words. The app stores those words in the iOS Keychain, scoped to the device and available only while it is unlocked. Back up the recovery words separately if you need to restore the account on another installation.
 
 Testnet 10 transactions are signed on the iPhone. Testnet 10 accounts and funds are separate from Mainnet accounts and funds.
 
@@ -87,23 +87,26 @@ The send flow supports:
 - Animated QR signing requests and out-of-order QR response scanning for Mainnet hardware signing
 - Device-owner authentication before broadcasting
 
-Mainnet sends use the M5 Stack Core S3 signing flow. Testnet 10 sends are signed on the iPhone and are intended for testing.
+Mainnet sends require the M5 Stack Core S3 signing flow. Testnet 10 supports M5 signing for public accounts and optional iPhone signing for local test accounts.
 
 ## Protected Vaults and programmable UTXOs
 
-Protected Vaults are currently available **only on Testnet 10**. On Mainnet, the **Create Programmable UTXO** button displays an availability alert; it does not create or fund a Mainnet vault. The **New Time-Locked UTXO** option is a placeholder and is not implemented.
+Protected Vaults and Time-Lock Vaults are implemented on Mainnet and Testnet 10 in this release candidate. Mainnet remains hardware-signing only. Use firmware matching the source provenance in `Runtime/kassee/tests/firmware-source.json`; the offline host tests do not certify the firmware currently installed on your M5.
 
-A Testnet 10 Protected Vault can define approved withdrawal addresses, a recovery address, a security delay, and a recovery path. The app supports funding, status refresh, and withdrawal flows. An unapproved withdrawal can enter a delayed stage and require a later transaction to complete; the delay is enforced by the covenant’s on-chain conditions.
+- **Protected Vault:** approved destinations, a fixed recovery destination/key, and a consensus-enforced security delay for other withdrawals. Funding supports a chosen deposit, selected wallet UTXOs, fees, and wallet change. A withdrawal consumes one selected vault output; delayed withdrawals require a second transaction after maturity. Recovery can spend the original or pending stage to the committed recovery destination.
+- **Time-Lock Vault:** a fixed destination and absolute DAA threshold. Its claim remains unavailable until the chain passes that threshold. The displayed date/countdown is an estimate; changing the phone clock does not change consensus maturity.
 
-Vault records are local app data. Use **Export Vault Recovery File** to save the vault records needed to restore them after reinstalling the app or restoring an account. The recovery file is separate from the account’s recovery words and does not replace the 12-word account backup. If vault records are missing, import the account first, then import its vault recovery file.
+Existing funded script versions retain their original bytes and restrictions; restoring a record does not upgrade its covenant. New creation uses the current versions and fee ceilings. A maximum fee is a limit, not the fee automatically charged.
 
-Protected Vaults and their transactions are experimental Testnet 10 functionality. They are not available on Mainnet.
+Vault records are local app data. Export a **Vault Recovery File** for either network and retain it separately from recovery words. It contains the descriptor/rules needed to locate and manage vaults, and can contain a signed pending funding transaction. Anyone holding such a signed transaction may submit that exact authorized transaction; the file does not contain the signing seed or authorize arbitrary new spends. Keep it private and do not attach it to bug reports.
+
+Before funding submission, the app durably saves the exact signed transaction and funding details. An uncertain attempt survives restart, cannot be deleted as an unfunded draft, and can be checked or rebroadcast from Vault Status. A successful refresh recognizes the exact funding output. Unbroadcast setup drafts can still be cancelled. Temporary protected-file access errors can be retried without replacing an unreadable registry.
 
 ## QR and transaction verification
 
-For Mainnet hardware signing, the app uses a versioned multi-frame QR envelope with transfer identity, message type, frame numbering, total length, and a payload digest. This helps prevent frames from separate transfers being combined and rejects malformed or inconsistent payloads.
+For hardware signing, the app uses a versioned multi-frame QR envelope with transfer identity, message type, frame numbering, total length, and a payload digest. This helps prevent frames from separate transfers being combined and rejects malformed or inconsistent payloads.
 
-When a signed transaction returns, the app checks it against the transaction originally approved. It verifies the expected signatures and broadcasts the verified transaction data. The app does not restore unfinished signing drafts after relaunch.
+When a signed transaction returns, the app checks it against the transaction originally approved. It verifies the expected signatures and broadcasts the verified transaction data. Ordinary unfinished signing sessions are transient. Saved vault setup drafts and journaled signed funding attempts have the separate recovery behavior described above.
 
 ## Portfolio
 
@@ -125,10 +128,10 @@ The Portfolio tab is separate from wallet signing and supports:
 - Authentication before transaction broadcast and protected operations
 - Protected wallet files use complete iOS file protection and are excluded from backups
 - Testnet 10 recovery words are stored in the iOS Keychain as device-only data
-- In-progress signing drafts are kept in memory
+- Ordinary in-progress signing sessions are kept in memory; vault setup drafts and signed funding attempts use protected persistent storage
 - Copy operations use a temporary local pasteboard entry
 
-Mainnet `kpub` data, addresses, balances, and transaction history are public-chain information, but can reveal an account’s activity and should be treated as privacy-sensitive. A Testnet 10 vault recovery file contains vault records and configuration; keep it with the same care as other wallet backup data.
+Mainnet `kpub` data, addresses, balances, and transaction history are public-chain information, but can reveal an account’s activity and should be treated as privacy-sensitive. A vault recovery file contains vault records, configuration, and any journaled signed funding attempts; keep it with the same care as other wallet backup data.
 
 Deleting an account removes its local profile and associated Testnet 10 recovery words from the app’s secure storage. Deleting the app removes its local files; do not rely on uninstalling to erase Keychain data. Neither action changes funds or replaces the need for account recovery words and any required vault recovery records.
 
@@ -223,3 +226,7 @@ KasSigner-iOS/
 - Compatible signing firmware: [M5 Stack Core S3 firmware fork](https://github.com/kas-builder/KasSigner-M5Stack-fork-brt)
 
 The project is licensed under GPL-3.0. See [`LICENSE`](LICENSE) and preserve the license and upstream notices associated with bundled runtime code.
+
+## Development and release validation
+
+See [Runtime/README.md](Runtime/README.md) for the pinned, offline runtime build and [docs/RELEASE_VALIDATION.md](docs/RELEASE_VALIDATION.md) for preparing the complete app/firmware changeset, validating a clean source snapshot, and the on-device sign-off checklist. Generated validation artifacts stay under ignored `tmp/` and `output/` directories.

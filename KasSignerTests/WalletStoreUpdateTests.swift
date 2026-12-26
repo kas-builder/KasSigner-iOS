@@ -43,7 +43,6 @@ final class WalletStoreUpdateTests: XCTestCase {
     func testUpdateRestoresInMemoryProfileWhenProtectedSaveFails() throws {
         let invalidDirectory = FileManager.default.temporaryDirectory
             .appending(path: "WalletUpdateFailure-\(UUID().uuidString)")
-        try Data("not a directory".utf8).write(to: invalidDirectory)
 
         let suiteName = "WalletUpdateFailure.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -65,6 +64,12 @@ final class WalletStoreUpdateTests: XCTestCase {
             protectedStorage: ProtectedWalletStorage(directoryURL: invalidDirectory),
             defaults: defaults
         )
+        XCTAssertEqual(store.profiles.first, original)
+        // Load valid state first; then make the next write fail. An unreadable
+        // state at launch must no longer fall back to a legacy profile.
+        try FileManager.default.moveItem(at: invalidDirectory,
+            to: invalidDirectory.appendingPathExtension("preserved"))
+        try Data("not a directory".utf8).write(to: invalidDirectory)
         var updated = original
         updated.earliestFreshReceiveIndex = 3
 
@@ -133,8 +138,8 @@ final class WalletPreferencesPersistenceTests: XCTestCase {
         XCTAssertEqual(value.secondaryCurrency, .usd, file: file, line: line)
         XCTAssertEqual(value.priceProvider, .automatic, file: file, line: line)
         XCTAssertFalse(value.showsCurrencyConverterInWallet, file: file, line: line)
-        XCTAssertTrue(value.opensToFreshAddress, file: file, line: line)
         XCTAssertTrue(value.hideAppSwitcherPreview, file: file, line: line)
+        XCTAssertTrue(value.showsProgrammableUTXOBadge, file: file, line: line)
     }
 
     func testFirstImportsReceiveDefaultsAndGlobalDefaultsRemainShared() {
@@ -168,8 +173,8 @@ final class WalletPreferencesPersistenceTests: XCTestCase {
             value.secondaryCurrency = .btc
             value.priceProvider = .coinPaprika
             value.showsCurrencyConverterInWallet = true
-            value.opensToFreshAddress = false
             value.hideAppSwitcherPreview = false
+            value.showsProgrammableUTXOBadge = false
             value.activate(other)
             assertDefaults(value)
             value.utxoCardDefault = .kyc
@@ -186,8 +191,8 @@ final class WalletPreferencesPersistenceTests: XCTestCase {
             XCTAssertEqual(reloaded.secondaryCurrency, .btc)
             XCTAssertEqual(reloaded.priceProvider, .coinPaprika)
             XCTAssertTrue(reloaded.showsCurrencyConverterInWallet)
-            XCTAssertFalse(reloaded.opensToFreshAddress)
             XCTAssertFalse(reloaded.hideAppSwitcherPreview)
+            XCTAssertFalse(reloaded.showsProgrammableUTXOBadge)
             XCTAssertEqual(reloaded.savedWallets.first { $0.id == first.stableIdentity }?.name, "Renamed")
             reloaded.activate(other)
             XCTAssertEqual(reloaded.utxoCardDefault, .kyc)
@@ -217,6 +222,13 @@ final class WalletPreferencesPersistenceTests: XCTestCase {
         XCTAssertEqual(reloaded.customNodeURL, "wss://example.invalid")
     }
 
+    func testLegacyFreshAddressFieldDoesNotAffectRemainingPreferences() throws {
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(WalletPreferences())) as? [String: Any])
+        object["opensToFreshAddress"] = false
+        let restored = try JSONDecoder().decode(WalletPreferences.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertEqual(restored, WalletPreferences())
+    }
+
     func testMigrationPreservesLegacyChoicesOnlyForExistingWallets() {
         defaults.set("light", forKey: "kassigner.appearanceTheme.v1")
         defaults.set(2, forKey: "kassigner.kasBalanceDecimalPlaces.v1")
@@ -233,7 +245,6 @@ final class WalletPreferencesPersistenceTests: XCTestCase {
             XCTAssertEqual(value.kasBalanceDecimalPlaces, .two)
             XCTAssertEqual(value.addressStatusDisplayMode, .off)
             XCTAssertEqual(value.utxoCardDefault, .kyc)
-            XCTAssertFalse(value.opensToFreshAddress)
         }
         value.appearanceTheme = .dark
         let reloaded = makePreferences()
@@ -1160,6 +1171,22 @@ private final class TestnetActivityFixtureProtocol: URLProtocol {
 
 @MainActor
 final class TestnetDiscoveryAndIndexerTests: XCTestCase {
+    func testTangemCoverageBatchesKeepLegacyDefaultsAndAllAddresses() throws {
+        let addresses = (0..<1024).map { "kaspatest:qyfixture\($0)" }
+        let legacy = try KaspaIndexerAPI.activityRequests(addresses: addresses, network: .testnet10)
+        let tangem = try KaspaIndexerAPI.activityRequests(addresses: addresses, network: .testnet10, batchSize: 50)
+        XCTAssertEqual(legacy.count, 5)
+        XCTAssertEqual(tangem.count, 21)
+        let flattened = try tangem.flatMap { request -> [String] in
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: request.httpBody!) as? [String: [String]])
+            let values = try XCTUnwrap(body["addresses"])
+            XCTAssertLessThanOrEqual(values.count, 50)
+            return values
+        }
+        XCTAssertEqual(flattened, addresses)
+        XCTAssertThrowsError(try KaspaIndexerAPI.activityRequests(addresses: addresses, network: .testnet10, batchSize: 0))
+    }
+
     private func session() -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [TestnetActivityFixtureProtocol.self]
@@ -1745,6 +1772,38 @@ final class AppSecurityPresentationTests: XCTestCase {
             succeed = true
             await service.unlock()
             XCTAssertFalse(service.requiresForegroundAuthentication)
+        }
+    }
+
+    func testWeatherCoverSharesAuthenticationDeadlineAndPreservesGracePeriod() async throws {
+        for delay in AppLockService.LockDelay.allCases {
+            let suite = "WeatherCoverDeadline.\(UUID())"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(true, forKey: "kassigner.security.appLockEnabled")
+            defaults.set(delay.rawValue, forKey: "kassigner.security.lockDelay")
+            var now = Date(timeIntervalSince1970: 1000)
+            let service = AppLockService(defaults: defaults, now: { now }, authenticationEvaluator: { _ in true })
+            XCTAssertTrue(service.shouldPresentPrivacyCover(enabled: true))
+            let unlocked = await service.unlockFromPrivacyCover()
+            XCTAssertTrue(unlocked)
+            XCTAssertFalse(service.shouldPresentPrivacyCover(enabled: true))
+            service.sceneDidEnterBackground()
+            if delay != .immediately {
+                now += 2
+                XCTAssertFalse(service.shouldPresentPrivacyCover(enabled: true))
+                service.sceneDidBecomeActive()
+                XCTAssertFalse(service.isLocked)
+                service.sceneDidEnterBackground()
+                now += delay.interval - 1
+                XCTAssertFalse(service.shouldPresentPrivacyCover(enabled: true))
+                now += 1
+            }
+            XCTAssertTrue(service.shouldPresentPrivacyCover(enabled: true))
+            service.sceneDidBecomeActive()
+            XCTAssertTrue(service.isLocked)
+            XCTAssertFalse(service.shouldPresentPrivacyCover(enabled: true, deferredUntilBackground: true))
+            XCTAssertTrue(service.requiresForegroundAuthentication)
         }
     }
 
@@ -3323,5 +3382,64 @@ extension RefreshContextSafetyTests {
             "outputs": [["amount": 100, "script_public_key_address": address]]])
         await lookup.value
         XCTAssertFalse(fixture.wallet.transactions.contains { $0.transactionID == id })
+    }
+}
+
+private final class AccountOrderFileManager: FileManager, @unchecked Sendable {
+    var failWrites = false
+    override func createDirectory(at url: URL, withIntermediateDirectories flag: Bool,
+                                  attributes: [FileAttributeKey: Any]? = nil) throws {
+        if failWrites { throw CocoaError(.fileWriteNoPermission) }
+        try super.createDirectory(at: url, withIntermediateDirectories: flag, attributes: attributes)
+    }
+}
+
+@MainActor final class WalletAccountReorderTests: XCTestCase {
+    func testNetworkOrdersAndSelectionsPersistIndependently() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "AccountOrder.\(UUID())"))
+        let storage = ProtectedWalletStorage(directoryURL: FileManager.default.temporaryDirectory.appending(path: "account-order-\(UUID())"))
+        let store = WalletStore(protectedStorage: storage, defaults: defaults)
+        let profiles = [WalletProfile(name: "M1", kpub: "fixture-m1"),
+            WalletProfile(name: "T1", kpub: "fixture-t1", network: "testnet-10"),
+            WalletProfile(name: "M2", kpub: "fixture-m2"),
+            WalletProfile(name: "T2", kpub: "fixture-t2", network: "testnet-10"),
+            WalletProfile(name: "M3", kpub: "fixture-m3")]
+        for profile in profiles { XCTAssertTrue(store.add(profile)) }
+        store.selectedProfileID = profiles[2].id
+        XCTAssertFalse(store.moveProfiles(from: IndexSet(integer: 0), to: 1, network: .testnet10))
+        XCTAssertEqual(store.profiles, profiles)
+        XCTAssertTrue(store.moveProfiles(from: IndexSet(integer: 2), to: 0, network: .mainnet))
+        XCTAssertEqual(store.profiles.map(\.name), ["M3", "T1", "M1", "T2", "M2"])
+        XCTAssertEqual(store.selectedProfileID, profiles[2].id)
+        store.activateNetwork(.testnet10)
+        store.selectedProfileID = profiles[3].id
+        XCTAssertTrue(store.moveProfiles(from: IndexSet(integer: 1), to: 0, network: .testnet10))
+        XCTAssertEqual(store.profiles.map(\.name), ["M3", "T2", "M1", "T1", "M2"])
+        XCTAssertEqual(store.selectedProfileID, profiles[3].id)
+        let reloaded = WalletStore(protectedStorage: storage, defaults: defaults)
+        XCTAssertEqual(reloaded.profiles, store.profiles)
+        reloaded.activateNetwork(.testnet10)
+        XCTAssertEqual(reloaded.selectedProfileID, profiles[3].id)
+        reloaded.activateNetwork(.mainnet)
+        XCTAssertEqual(reloaded.selectedProfileID, profiles[2].id)
+    }
+
+    func testFailedReorderRestoresInMemoryAndSavedOrder() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "AccountOrderFailure.\(UUID())"))
+        let manager = AccountOrderFileManager()
+        let storage = ProtectedWalletStorage(fileManager: manager,
+            directoryURL: FileManager.default.temporaryDirectory.appending(path: "account-order-failure-\(UUID())"))
+        let store = WalletStore(protectedStorage: storage, defaults: defaults)
+        let first = WalletProfile(name: "First", kpub: "fixture-first")
+        let second = WalletProfile(name: "Second", kpub: "fixture-second")
+        XCTAssertTrue(store.add(first)); XCTAssertTrue(store.add(second))
+        let selection = store.selectedProfileID
+        manager.failWrites = true
+        XCTAssertFalse(store.moveProfiles(from: IndexSet(integer: 1), to: 0, network: .mainnet))
+        XCTAssertEqual(store.profiles, [first, second])
+        XCTAssertEqual(store.selectedProfileID, selection)
+        manager.failWrites = false
+        let reloaded = WalletStore(protectedStorage: storage, defaults: defaults)
+        XCTAssertEqual(reloaded.profiles, [first, second])
     }
 }

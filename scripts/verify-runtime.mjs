@@ -1,0 +1,18 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import {pathToFileURL} from 'node:url';
+import {root} from './toolchain.mjs';
+const bundle=path.resolve(process.argv[2] ?? path.join(root,'KasSigner/Resources/Web/pkg/kassee_tx.js'));
+const bridge=path.resolve(process.argv[3] ?? path.join(root,'KasSigner/Resources/Web/bridge.html'));
+const bytes=fs.readFileSync(bundle.replace(/\.js$/,'_bg.wasm'));
+const hash=crypto.createHash('sha256').update(bytes).digest('hex');
+const text=fs.readFileSync(bridge,'utf8');
+assert.equal([...text.matchAll(/const transactionRuntimeVersion = "([0-9a-f]+)";/g)].length,1);
+assert.equal(text.match(/const transactionRuntimeVersion = "([0-9a-f]+)";/)[1],hash.slice(0,16),'Bridge cache version must match bundled WASM');
+const runtime=await import(pathToFileURL(bundle));
+runtime.initSync({module:bytes});
+const required=new Set([...text.matchAll(/\btransactionModule\.([A-Za-z0-9_]+)\s*\(/g)].map(m=>m[1]));
+for(const name of required) assert.equal(typeof runtime[name],'function',`Missing bridge export ${name}`);
+console.log(`PASS: ${required.size} bridge exports load; runtime SHA256 ${hash}`);

@@ -7,6 +7,19 @@ struct WalletImportResult: Codable, Equatable {
     let receiveAddresses: [String]
     let changeAddresses: [String]
 
+    func publicProfile(name: String, network: KaspaNetwork) throws -> WalletProfile {
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !receiveAddresses.isEmpty, !changeAddresses.isEmpty,
+              (receiveAddresses + changeAddresses).allSatisfy({ $0.hasPrefix(network.addressPrefix) }) else {
+            throw KasSignerEngine.EngineError.invalidResponse
+        }
+        let key = network == .testnet10 ? try KpubQRPayload.canonicalTestnetKpub(kpub) : kpub
+        return WalletProfile(name: name.trimmingCharacters(in: .whitespacesAndNewlines), kpub: key,
+            network: network.rawValue, receiveAddresses: receiveAddresses, changeAddresses: changeAddresses,
+            requiresInitialDiscovery: true, requiresInitialHistorySync: true,
+            requiresTestnetVaultRecovery: network == .testnet10, signingMode: .external)
+    }
+
     enum CodingKeys: String, CodingKey {
         case kpub
         case receiveAddresses = "receive_addresses"
@@ -130,6 +143,49 @@ final class TestnetAccountImportCoordinator: ObservableObject {
             profile = proposed
         }
 
+        return await finishRecovery(profile: profile, walletStore: walletStore,
+            reassociateVaults: reassociateVaults, recoverLegacyVaults: recoverLegacyVaults)
+    }
+
+    /// Public-only import has no seed input or Keychain operations.
+    func finishPublic(result: WalletImportResult, name: String, walletStore: WalletStore,
+                      reassociateVaults: (WalletProfile) -> Bool,
+                      recoverLegacyVaults: (WalletProfile) async throws -> Void) async -> Bool {
+        guard !isRunning, !candidateSeedStored else { return false }
+        isRunning = true; errorMessage = nil; savedProfileID = nil; stage = .savingAccount
+        defer { isRunning = false }
+        let proposed: WalletProfile
+        do { proposed = try result.publicProfile(name: name, network: .testnet10) }
+        catch { return fail("The public Testnet account could not be verified.") }
+        let profile: WalletProfile
+        if let existing = walletStore.profiles.first(where: {
+            $0.network == KaspaNetwork.testnet10.rawValue && ($0.kpub == proposed.kpub
+                || KpubQRPayload.sameTestnetAccount($0.kpub, proposed.kpub))
+        }) {
+            guard !walletStore.pendingAccountDeletionIDs.contains(existing.id) else {
+                return fail("Account cleanup is still pending. Reopen the app before importing this account again.")
+            }
+            profile = existing
+            savedProfileID = existing.id
+            walletStore.selectedProfileID = existing.id
+            if !existing.requiresTestnetVaultRecovery { stage = .complete; return true }
+        } else {
+            if let candidate, candidate.kpub != proposed.kpub {
+                return fail("Cancel this import before choosing another account.")
+            }
+            if candidate == nil { candidate = proposed }
+            guard let candidate, walletStore.add(candidate) else {
+                return fail("The account was not saved. Check device storage and retry.")
+            }
+            profile = candidate; savedProfileID = candidate.id
+        }
+        return await finishRecovery(profile: profile, walletStore: walletStore,
+            reassociateVaults: reassociateVaults, recoverLegacyVaults: recoverLegacyVaults)
+    }
+
+    private func finishRecovery(profile: WalletProfile, walletStore: WalletStore,
+                                reassociateVaults: (WalletProfile) -> Bool,
+                                recoverLegacyVaults: (WalletProfile) async throws -> Void) async -> Bool {
         stage = .restoringVaults
         await Task.yield()
         guard reassociateVaults(profile) else {
@@ -207,6 +263,12 @@ enum TestnetSeedStore {
         guard status == errSecSuccess else {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
         }
+    }
+
+    static func isStored(for profileID: UUID) -> Bool {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service, kSecAttrAccount as String: profileID.uuidString]
+        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
     }
 
     static func load(for profileID: UUID) throws -> String {

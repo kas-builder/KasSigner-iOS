@@ -31,8 +31,9 @@ pub fn encode_p2sh_address(script_hash: &[u8; 32], prefix: &str) -> String {
     encode_address(script_hash, 0x08, prefix)
 }
 
-/// Decode a Kaspa address → (version_byte, 32-byte payload)
-pub fn decode_address(addr: &str) -> Result<(u8, [u8; 32]), String> {
+/// Decode an address while preserving its version-specific payload length.
+pub fn decode_address_payload(addr: &str) -> Result<(u8, Vec<u8>), String> {
+    if addr.len() > 100 { return Err("Address too long".into()); }
     let prefix = if addr.starts_with("kaspa:") {
         "kaspa"
     } else if addr.starts_with("kaspatest:") {
@@ -79,22 +80,32 @@ pub fn decode_address(addr: &str) -> Result<(u8, [u8; 32]), String> {
         ));
     }
 
-    // Convert 5-bit → 8-bit
     let payload8 = conv5to8(payload5);
-    if payload8.len() < 33 {
-        return Err(format!("Payload too short: {} bytes", payload8.len()));
+    if payload8.is_empty() || conv8to5(&payload8) != payload5 {
+        return Err("Noncanonical address padding".into());
     }
-
     let version = payload8[0];
-    let mut hash = [0u8; 32];
-    hash.copy_from_slice(&payload8[1..33]);
+    let payload = payload8[1..].to_vec();
+    match version {
+        0x00 | 0x08 if payload.len() == 32 => {},
+        0x01 if payload.len() == 33 => {
+            k256::PublicKey::from_sec1_bytes(&payload).map_err(|_| "Invalid ECDSA public key")?;
+        },
+        0x00 | 0x01 | 0x08 => return Err("Invalid address payload length".into()),
+        _ => return Err(format!("Unknown version: {:#x}", version)),
+    }
+    Ok((version, payload))
+}
 
-    Ok((version, hash))
+/// Fixed-width decoder for existing Schnorr/P2SH-only callers. Never truncate ECDSA.
+pub fn decode_address(addr: &str) -> Result<(u8, [u8;32]), String> {
+    let (version,payload)=decode_address_payload(addr)?;
+    Ok((version,payload.try_into().map_err(|_| "Expected a 32-byte address payload")?))
 }
 
 /// Build script_public_key bytes from an address string
 pub fn address_to_script_pubkey(addr: &str) -> Result<Vec<u8>, String> {
-    let (version, hash) = decode_address(addr)?;
+    let (version, hash) = decode_address_payload(addr)?;
     match version {
         0x00 => {
             // P2PK: OP_DATA_32 <pubkey> OP_CHECKSIG
@@ -103,6 +114,10 @@ pub fn address_to_script_pubkey(addr: &str) -> Result<Vec<u8>, String> {
             script.extend_from_slice(&hash);
             script.push(0xAC);
             Ok(script)
+        }
+        0x01 => {
+            // OP_DATA_33 <compressed public key> OP_CHECKSIGECDSA.
+            Ok([vec![0x21], hash, vec![0xab]].concat())
         }
         0x08 => {
             // P2SH: OP_BLAKE2B OP_DATA_32 <hash> OP_EQUAL
@@ -119,7 +134,7 @@ pub fn address_to_script_pubkey(addr: &str) -> Result<Vec<u8>, String> {
 
 // ─── Internal ───
 
-fn encode_address(payload: &[u8; 32], version: u8, prefix: &str) -> String {
+fn encode_address(payload: &[u8], version: u8, prefix: &str) -> String {
     let mut data8 = Vec::with_capacity(33);
     data8.push(version);
     data8.extend_from_slice(payload);
@@ -220,4 +235,34 @@ fn conv5to8(payload: &[u8]) -> Vec<u8> {
         }
     }
     eight_bit
+}
+
+/// Encode a compressed ECDSA public key as a Kaspa address.
+pub(crate) fn encode_ecdsa_address(pubkey: &[u8; 33], prefix: &str) -> String {
+    encode_address(pubkey, 0x01, prefix)
+}
+
+#[cfg(test)]
+mod destination_tests {
+    use super::*;
+    #[test]
+    fn ecdsa_destination_preserves_full_key_and_opcode() {
+        let key: [u8;33] = hex::decode("02f1d3780546da20728ea8a1f5e5e51b8438002cd7c8382aafa7ddf680e12557e4").unwrap().try_into().unwrap();
+        assert_eq!(encode_ecdsa_address(&key,"kaspa"), "kaspa:qyp0r5mcq4rd5grj3652ra09u5dcgwqq9ntuswp247nama5quyj40eq03sc2dkx");
+        for prefix in ["kaspa", "kaspatest"] {
+            let address=encode_ecdsa_address(&key,prefix);
+            assert_eq!(decode_address_payload(&address).unwrap(),(1,key.to_vec()));
+            let mut script=vec![0x21]; script.extend(key); script.push(0xab);
+            assert_eq!(address_to_script_pubkey(&address).unwrap(),script);
+            assert!(decode_address(&address).is_err());
+            let mut corrupted=address.into_bytes(); let last=corrupted.len()-1; corrupted[last]=if corrupted[last]==b'q' {b'p'} else {b'q'};
+            assert!(decode_address_payload(std::str::from_utf8(&corrupted).unwrap()).is_err());
+        }
+    }
+    #[test]
+    fn rejects_wrong_length_version_and_invalid_ecdsa_point() {
+        for (version,payload) in [(1,vec![2;32]),(1,vec![2;34]),(1,vec![0;33]),(0,vec![2;33]),(8,vec![2;33]),(2,vec![2;32])] {
+            assert!(decode_address_payload(&encode_address(&payload,version,"kaspa")).is_err());
+        }
+    }
 }

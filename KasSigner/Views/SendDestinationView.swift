@@ -6,12 +6,7 @@ import Combine
 
 extension View {
     func sendStyleCard() -> some View {
-        self.frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .background(
-                Color(.secondarySystemGroupedBackground),
-                in: RoundedRectangle(cornerRadius: 15, style: .continuous)
-            )
+        modifier(AppCardSurface())
     }
 }
 
@@ -248,7 +243,11 @@ struct SendDestinationView: View {
         // P2SH scripts are one byte longer; the builder verifies the final scripts.
         let addresses = [destinationAddress] + additionalRecipients.map(\.address)
             + (sendMax ? [] : changeOutputs.map(\.address))
-        var lengths = addresses.map { $0.lowercased().hasPrefix("\(preferences.network.addressPrefix)p") ? 35 : 34 }
+        var lengths = addresses.map { address in
+            let normalized = address.lowercased()
+            return normalized.hasPrefix("\(preferences.network.addressPrefix)p")
+                || normalized.hasPrefix("\(preferences.network.addressPrefix)qy") ? 35 : 34
+        }
         while lengths.count < recipientCount + changeCount { lengths.append(34) }
         return StandardSendFee.estimate(inputCount: selectedUTXOs.count,
             outputScriptLengths: lengths, rate: rate)
@@ -347,7 +346,7 @@ struct SendDestinationView: View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(spacing: 14) {
+                    VStack(spacing: 12) {
                         if transactionType == .decoy {
                             decoyFundingCard
                         }
@@ -359,7 +358,7 @@ struct SendDestinationView: View {
                         feeCard
                         labelCard
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 20)
                     .padding(.vertical, 12)
                 }
                 .background(Color(.systemGroupedBackground))
@@ -928,7 +927,7 @@ struct SendDestinationView: View {
 
             let summary = try await engine.summarizePSKB(pskb, network: preferences.network)
 
-            guard let requiredFee = StandardSendFee.requiredFee(summary: summary, rate: freshFeeRate),
+            guard let requiredFee = StandardSendFee.requiredFee(summary: summary, rate: freshFeeRate, tangemInputs: activeProfile.isTangemWallet),
                   let actualFee = summary.feeSompi else {
                 showBuildError("Could not calculate the transaction fee. Try again.")
                 return
@@ -1265,14 +1264,14 @@ struct SendDestinationView: View {
                 )
             }
         }
-        .padding(14)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .fill(Color(.secondarySystemGroupedBackground))
         )
         .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
                 .stroke(Color.primary.opacity(0.045), lineWidth: 1)
         }
     }
@@ -1607,14 +1606,15 @@ struct SendDestinationView: View {
         guard let price = usdSpotPrice else { return }
         let normalized = text
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: ",", with: ".")
+
 
         guard !normalized.isEmpty else {
             amountText = ""
             return
         }
 
-        guard let usd = Double(normalized),
+        guard let parsed = KasAmountFormat.parse(normalized),
+              case let usd = Double(parsed) / 100_000_000,
               usd.isFinite,
               usd >= 0 else {
             amountText = ""
@@ -1864,59 +1864,7 @@ struct SendDestinationView: View {
     }
 
     private func parseKasTextToSompi(_ text: String) -> UInt64? {
-        let raw = text
-            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
-            .replacingOccurrences(of: ",", with: ".")
-
-        guard !raw.isEmpty,
-              !raw.contains("-"),
-              !raw.lowercased().contains("e")
-        else { return nil }
-
-        let parts = raw.split(
-            separator: ".",
-            omittingEmptySubsequences: false
-        )
-
-        guard parts.count <= 2 else { return nil }
-
-        let wholeText = String(parts[0])
-        let fractionalText = parts.count == 2
-            ? String(parts[1])
-            : ""
-
-        guard !wholeText.isEmpty,
-              wholeText.allSatisfy(\.isNumber),
-              fractionalText.allSatisfy(\.isNumber),
-              fractionalText.count <= 8,
-              let whole = UInt64(wholeText)
-        else {
-            return nil
-        }
-
-        let wholeSompi = whole.multipliedReportingOverflow(
-            by: 100_000_000
-        )
-
-        guard !wholeSompi.overflow else { return nil }
-
-        let paddedFraction = fractionalText.padding(
-            toLength: 8,
-            withPad: "0",
-            startingAt: 0
-        )
-
-        guard let fractionalSompi = UInt64(paddedFraction) else {
-            return nil
-        }
-
-        let total = wholeSompi.partialValue.addingReportingOverflow(
-            fractionalSompi
-        )
-
-        guard !total.overflow else { return nil }
-
-        return total.partialValue
+        KasAmountFormat.parse(text)
     }
 
     private var selectedTotalSummaryText: String {
@@ -1936,7 +1884,7 @@ struct SendDestinationView: View {
     }
 
     private func formatKas(sompi: UInt64) -> String {
-        formatPlainKas(sompi: sompi) + " \(preferences.network.currencySymbol)"
+        KasAmountFormat.transaction(sompi) + " " + (preferences.network.currencySymbol)
     }
 
     private func formatFeeRate(_ rate: Double) -> String {
@@ -1948,21 +1896,7 @@ struct SendDestinationView: View {
     }
 
     private func formatPlainKas(sompi: UInt64) -> String {
-        let whole = sompi / 100_000_000
-        let fractional = sompi % 100_000_000
-
-        guard fractional != 0 else {
-            return String(whole)
-        }
-
-        let fractionalText = String(format: "%08llu", fractional)
-            .replacingOccurrences(
-                of: "0+$",
-                with: "",
-                options: .regularExpression
-            )
-
-        return "\(whole).\(fractionalText)"
+        KasAmountFormat.input(sompi)
     }
 }
 
@@ -2093,7 +2027,7 @@ private struct AdditionalRecipientCard: View {
                         ? accentColor : .red)
             }
         }
-        .padding(14)
+        .padding(16)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 15))
         .onChange(of: recipient.address) { _, address in
             let normalized = normalizedAddress(from: address)
@@ -2158,6 +2092,19 @@ private struct AdditionalRecipientCard: View {
     }
 }
 
+struct BroadcastTransactionLabel: View {
+    var isBusy = false
+    var title = "Broadcast Transaction"
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if isBusy { ProgressView().controlSize(.small) }
+            Text(title).font(.headline)
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
 struct VerifiedTransactionReview: Identifiable, Hashable {
     let id = UUID()
     let profileID: UUID
@@ -2210,7 +2157,8 @@ extension VerifiedTransactionReview {
         selectedInputsVerified: Bool,
         destinationVerified: Bool,
         changeVerified: Bool,
-        feeVerified: Bool
+        feeVerified: Bool,
+        changeOutputs: [PlannedChangeOutput] = []
     ) {
         self.profileID = profileID
         transactionType = .standard
@@ -2221,7 +2169,7 @@ extension VerifiedTransactionReview {
         feeRateSompiPerGram = 0
         usesExactFee = true
         self.changeSompi = changeSompi
-        changeOutputs = []
+        self.changeOutputs = changeOutputs
         self.selectedInputCount = selectedInputCount
         self.selectedOutpoints = selectedOutpoints
         self.unsignedPSKB = unsignedPSKB
@@ -2232,6 +2180,21 @@ extension VerifiedTransactionReview {
         self.feeVerified = feeVerified
     }
 
+}
+
+/// Authentication may suspend while the selected account or node changes.
+/// Bind authorization to the reviewed context before invoking network submission.
+@MainActor
+enum TransactionBroadcastAuthorization {
+    static func run(verifyContext: () throws -> Void, authorize: () async -> Bool,
+                    broadcast: () async throws -> String) async throws -> String? {
+        try verifyContext()
+        let authorized = await authorize()
+        try Task.checkCancellation()
+        try verifyContext()
+        guard authorized else { return nil }
+        return try await broadcast()
+    }
 }
 
 private struct VerifiedTransactionReviewView: View {
@@ -2247,10 +2210,14 @@ private struct VerifiedTransactionReviewView: View {
 
     @EnvironmentObject private var coinControlStore: UTXOCoinControlStore
 
+    @State private var signingSessionID = UUID()
     @State private var showingSigning = false
     @State private var isCheckingReviewFee = false
     @State private var reviewFeeErrorMessage: String?
     @State private var isBroadcastingTestnet = false
+    @State private var isScanningTangemCard = false
+    @State private var pendingTangemSubmission: TangemSubmissionCheckpoint?
+    @State private var confirmingTangemRetry = false
     @State private var testnetErrorMessage: String?
     @State private var testnetTransactionID: String?
     @State private var showingBroadcastSuccess = false
@@ -2262,14 +2229,22 @@ private struct VerifiedTransactionReviewView: View {
         blue: 0.57
     )
 
+    private var usesTangemSigning: Bool {
+        walletStore.profiles.first(where: { $0.id == review.profileID })?.isTangemWallet == true
+    }
+
+    private var usesLocalTestnetSigning: Bool {
+        preferences.network == .testnet10 && walletStore.profiles.first(where: { $0.id == review.profileID })?.isLocalTestnetWallet == true
+    }
+
     var body: some View {
         ScrollView {
-            VStack(spacing: 16) {
+            VStack(spacing: 12) {
                 VerifiedTransactionSummaryCards(
                     review: review
                 )
                 securityChecksCard
-                if preferences.network == .testnet10, let testnetErrorMessage {
+                if preferences.network == .testnet10 || usesTangemSigning, let testnetErrorMessage {
                     Text(testnetErrorMessage)
                         .font(.footnote)
                         .foregroundStyle(.red)
@@ -2277,11 +2252,20 @@ private struct VerifiedTransactionReviewView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 }
-                if preferences.network != .testnet10 {
+                if usesTangemSigning, let checkpoint = pendingTangemSubmission {
+                    HStack {
+                        Button("Check Submission") { Task { await recoverTangemSubmission(checkpoint, retry: false) } }
+                        Spacer()
+                        Button("Retry Submission") { confirmingTangemRetry = true }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isBroadcastingTestnet)
+                }
+                if !usesLocalTestnetSigning && !usesTangemSigning {
                     continueButton
                 }
             }
-            .padding(.horizontal)
+            .padding(.horizontal, 20)
             .padding(.top, 12)
             .padding(.bottom, 24)
         }
@@ -2289,8 +2273,44 @@ private struct VerifiedTransactionReviewView: View {
         .navigationTitle("Review Transaction")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
-        .safeAreaInset(edge: .bottom) {
+        .onDisappear {
+            if !isScanningTangemCard { signingSessionID = UUID() }
+        }
+        .navigationBarBackButtonHidden(usesTangemSigning && isBroadcastingTestnet)
+        .task(id: review.id) {
+            guard usesTangemSigning, let profile = walletStore.profiles.first(where: { $0.id == review.profileID }) else { return }
+            do {
+                if let checkpoint = try TangemSubmissionStore.pending(profile: profile, outpoints: review.selectedOutpoints) {
+                    pendingTangemSubmission = checkpoint
+                    testnetTransactionID = checkpoint.transactionID
+                    testnetErrorMessage = "Previous submission status is uncertain. Transaction: " + checkpoint.transactionID
+                }
+            } catch { testnetErrorMessage = error.localizedDescription }
+        }
+        .confirmationDialog("Retry Previous Submission?", isPresented: $confirmingTangemRetry, titleVisibility: .visible) {
+            if let checkpoint = pendingTangemSubmission {
+                Button("Retry Submission") { Task { await recoverTangemSubmission(checkpoint, retry: true) } }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            if let checkpoint = pendingTangemSubmission {
+                let recipients = checkpoint.recipients.isEmpty
+                    ? "To: \(checkpoint.destination)\nAmount: \(formatKas(checkpoint.amount))"
+                    : checkpoint.recipients.map { "\($0.address)\n\(formatKas($0.amount))" }.joined(separator: "\n\n")
+                Text(recipients + "\nFee: \(formatKas(checkpoint.fee))")
+            }
+        }
+        .toolbar {
             if preferences.network == .testnet10 {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Text("Testnet 10").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if usesTangemSigning {
+                tangemBroadcastButton
+            } else if usesLocalTestnetSigning {
                 testnetBroadcastButton
             }
         }
@@ -2389,7 +2409,7 @@ private struct VerifiedTransactionReviewView: View {
                     if isCheckingReviewFee {
                         ProgressView()
                     } else {
-                        Text("Continue to Signing")
+                        Text("Sign Transaction")
                     }
                 }
                 .font(.headline)
@@ -2406,12 +2426,14 @@ private struct VerifiedTransactionReviewView: View {
         }
     }
 
-    private func refreshedFeeError() async -> String? {
+    private func refreshedFeeError(nodeConfiguration: [String: Any]? = nil, network: KaspaNetwork? = nil) async -> String? {
+        let node = nodeConfiguration ?? preferences.nodeConfiguration
+        let selectedNetwork = network ?? preferences.network
         do {
             let estimate = try await engine.getFeeEstimate(
-                nodeConfiguration: preferences.nodeConfiguration
+                nodeConfiguration: node
             )
-            let summary = try await engine.summarizePSKB(review.unsignedPSKB, network: preferences.network)
+            let summary = try await engine.summarizePSKB(review.unsignedPSKB, network: selectedNetwork)
             guard let requiredFee = StandardSendFee.requiredFee(summary: summary,
                     rate: review.usesExactFee ? 0 : estimate.normalSompiPerGram) else {
                 return "Could not verify the transaction fee. Go back and try again."
@@ -2425,20 +2447,45 @@ private struct VerifiedTransactionReviewView: View {
         }
     }
 
+    private var tangemBroadcastButton: some View {
+        Button {
+            Task { await signAndBroadcastTangem() }
+        } label: {
+            Group {
+                if isBroadcastingTestnet { ProgressView() }
+                else { Text("Sign & Broadcast with Tangem").font(.headline) }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(isBroadcastingTestnet || testnetTransactionID != nil
+            || !review.selectedInputsVerified || !review.destinationVerified || !review.changeVerified || !review.feeVerified)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(.ultraThinMaterial)
+    }
+
+    private func refreshedTangemFeeError(node: [String: Any]) async -> String? {
+        do {
+            guard let network = KaspaNetwork(rawValue: node["network"] as? String ?? "") else { return "Unsupported Tangem network." }
+            let estimate = try await engine.getFeeEstimate(nodeConfiguration: node)
+            let summary = try await engine.summarizePSKB(review.unsignedPSKB, network: network)
+            guard let fee = StandardSendFee.requiredFee(summary: summary,
+                rate: review.usesExactFee ? 0 : estimate.normalSompiPerGram, tangemInputs: true) else {
+                return "Could not verify the transaction fee. Go back and try again."
+            }
+            return review.feeSompi < fee ? "Fee too low. Required: \(fee) sompi. Go back to update the transaction." : nil
+        } catch { return "Could not update the network fee. Try again." }
+    }
+
     private var testnetBroadcastButton: some View {
         VStack(spacing: 10) {
             Button {
                 Task { await signAndBroadcastTestnet() }
             } label: {
-                Group {
-                    if isBroadcastingTestnet {
-                        ProgressView()
-                    } else {
-                        Text("Broadcast Transaction").font(.headline)
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
+                BroadcastTransactionLabel(isBusy: isBroadcastingTestnet)
+                    .padding(.vertical, 12)
             }
             .buttonStyle(.borderedProminent)
             .disabled(isBroadcastingTestnet || testnetTransactionID != nil
@@ -2484,37 +2531,232 @@ private struct VerifiedTransactionReviewView: View {
     }
 
     private func formatKas(_ sompi: UInt64) -> String {
-        let whole = sompi / 100_000_000
-        let fractional = sompi % 100_000_000
-
-        guard fractional != 0 else {
-            return "\(whole) \(preferences.network.currencySymbol)"
-        }
-
-        let fractionalText = String(format: "%08llu", fractional)
-            .replacingOccurrences(
-                of: "0+$",
-                with: "",
-                options: .regularExpression
-            )
-
-        return "\(whole).\(fractionalText) \(preferences.network.currencySymbol)"
+        KasAmountFormat.transaction(sompi) + " " + (preferences.network.currencySymbol)
     }
 
     @MainActor
+    private func recoverTangemSubmission(_ checkpoint: TangemSubmissionCheckpoint, retry: Bool) async {
+        guard !isBroadcastingTestnet, let profile = walletStore.profiles.first(where: { $0.id == review.profileID }),
+              profile.isTangemWallet else { return }
+        isBroadcastingTestnet = true
+        testnetErrorMessage = nil
+        defer { isBroadcastingTestnet = false }
+        let node = preferences.nodeConfiguration
+        let sessionID = signingSessionID
+        let context = VaultRefreshCoordinator.Context(network: preferences.network.rawValue, node: node)
+        func verifyContext() throws {
+            try CovenantNetworkPolicy.requireCurrentReview(context,
+                current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+                accountID: profile.id, selectedAccountID: walletStore.selectedProfileID)
+            guard signingSessionID == sessionID, walletStore.selectedProfileID == profile.id,
+                  checkpoint.network == preferences.network.rawValue, checkpoint.network == profile.network,
+                  checkpoint.accountIdentity == profile.stableIdentity,
+                  walletStore.profiles.contains(where: { $0.id == profile.id && $0.kpub == profile.kpub && $0.tangem == profile.tangem }),
+                  node["network"] as? String == preferences.network.rawValue else {
+                throw SendVerificationError.walletStateChanged
+            }
+        }
+        do {
+            try verifyContext()
+            let plan = try JSONDecoder().decode(TangemNormalSendPlan.self, from: Data(checkpoint.planJSON.utf8))
+            try plan.validate(profile: profile, wire: plan.wire)
+            guard plan.transaction_id == checkpoint.transactionID, plan.fee == checkpoint.fee else { throw SendVerificationError.integrityCheckFailed }
+            let signaturesJSON = String(decoding: try JSONEncoder().encode(checkpoint.signatures), as: UTF8.self)
+            let accepted: Bool
+            do {
+                accepted = try await engine.tangemSendCall("status", arguments: ["plan": checkpoint.planJSON, "anchor": checkpoint.anchor, "node": node]) as? Bool == true
+            } catch {
+                // An explicit exact-transaction retry can still use fresh input/network
+                // checks if the old status anchor is no longer available on this node.
+                guard retry else { throw error }
+                accepted = false
+            }
+            try verifyContext()
+            if !accepted {
+                guard retry else {
+                    testnetErrorMessage = "Not confirmed yet. Transaction: " + checkpoint.transactionID
+                    return
+                }
+                guard let id = try await TransactionBroadcastAuthorization.run(verifyContext: verifyContext,
+                    authorize: { await appLockService.authorizeTransactionBroadcast() },
+                    broadcast: {
+                        guard let id = try await engine.tangemSendCall("broadcast", arguments: ["plan": checkpoint.planJSON, "signatures": signaturesJSON, "node": node]) as? String,
+                              id == checkpoint.transactionID else { throw SendVerificationError.integrityCheckFailed }
+                        return id
+                    }), id == checkpoint.transactionID else { return }
+            }
+            try verifyContext()
+            testnetTransactionID = checkpoint.transactionID
+            guard walletStore.recordBroadcastedTransaction(profileID: profile.id, transactionID: checkpoint.transactionID,
+                destination: checkpoint.destination, amountSompi: checkpoint.amount, feeSompi: checkpoint.fee,
+                committedChangeIndices: checkpoint.changeIndices) else {
+                testnetErrorMessage = "Transaction submitted, but local state could not be saved. Refresh before sending again."
+                return
+            }
+            try TangemSubmissionStore.acknowledge(checkpoint)
+            pendingTangemSubmission = nil
+            showingBroadcastSuccess = true
+            await syncService.refresh(.init(reason: .postBroadcast, work: [.wallet]),
+                profile: profile, walletStore: walletStore, engine: engine, preferences: preferences)
+        } catch { testnetErrorMessage = "Check transaction \(checkpoint.transactionID). " + error.localizedDescription }
+    }
+
+    @MainActor
+    private func signAndBroadcastTangem() async {
+        guard !isBroadcastingTestnet, testnetTransactionID == nil,
+              let profile = walletStore.profiles.first(where: {
+                  $0.id == review.profileID && $0.network == preferences.network.rawValue && $0.isTangemWallet
+              }) else { return }
+        let network = preferences.network
+        isBroadcastingTestnet = true
+        testnetErrorMessage = nil
+        defer { isBroadcastingTestnet = false }
+        let sessionID = signingSessionID
+        let node = preferences.nodeConfiguration
+        let context = VaultRefreshCoordinator.Context(network: preferences.network.rawValue, node: node)
+        func verifyContext() throws {
+            guard signingSessionID == sessionID else { throw ExternalVaultDiscoveryError.changedDuringRefresh }
+            try CovenantNetworkPolicy.requireCurrentReview(context,
+                current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+                accountID: review.profileID, selectedAccountID: walletStore.selectedProfileID)
+            guard walletStore.profiles.contains(where: { $0.id == profile.id && $0.kpub == profile.kpub && $0.isTangemWallet && $0.tangem == profile.tangem }) else {
+                throw SendVerificationError.walletStateChanged
+            }
+        }
+        do {
+            try verifyContext()
+            if let checkpoint = try TangemSubmissionStore.pending(profile: profile, outpoints: review.selectedOutpoints) {
+                pendingTangemSubmission = checkpoint
+                testnetTransactionID = checkpoint.transactionID
+                testnetErrorMessage = "Previous submission status is uncertain. Transaction: " + checkpoint.transactionID
+                return
+            }
+            let feeError = await refreshedTangemFeeError(node: node)
+            try verifyContext()
+            if let feeError { testnetErrorMessage = feeError; return }
+            let digest = SHA256.hash(data: Data(review.unsignedPSKB.utf8))
+                .map { String(format: "%02x", $0) }.joined()
+            guard digest == review.verifiedDigest,
+                  review.selectedInputsVerified, review.destinationVerified,
+                  review.changeVerified, review.feeVerified else {
+                throw SendVerificationError.integrityCheckFailed
+            }
+            // The Tangem plan checks the selected live inputs directly. A whole-wallet
+            // discovery pass here repeats that work and can block on unrelated history.
+            let unsigned = try await engine.summarizePSKB(review.unsignedPSKB, network: network)
+            try verifyContext()
+            let prepared = try await engine.prepareTangemSend(review.unsignedPSKB, profile: profile, node: node)
+            try verifyContext()
+            guard prepared.plan.fee == review.feeSompi,
+                  Set(prepared.plan.inputs.map { $0.id.lowercased() }) == Set(review.selectedOutpoints.map { $0.lowercased() }) else {
+                throw SendVerificationError.integrityCheckFailed
+            }
+            isScanningTangemCard = true
+            let signatures: [String]
+            do {
+                signatures = try await TangemAccountSetup.sign(plan: prepared.plan, profile: profile, wire: review.unsignedPSKB)
+                isScanningTangemCard = false
+            } catch {
+                isScanningTangemCard = false
+                throw error
+            }
+            try verifyContext()
+            let signaturesJSON = String(decoding: try JSONEncoder().encode(signatures), as: UTF8.self)
+            guard try await engine.tangemSendCall("verify", arguments: ["plan": prepared.json, "signatures": signaturesJSON]) as? Bool == true else {
+                throw TangemProofError.message("Tangem signature verification failed.")
+            }
+            try verifyContext()
+            if let feeError = await refreshedTangemFeeError(node: node) { testnetErrorMessage = feeError; return }
+            try verifyContext()
+            let signedSummary = unsigned
+            guard let txid = try await TransactionBroadcastAuthorization.run(verifyContext: verifyContext,
+                // The fresh card session and verified signatures above authorize this exact review.
+                // Saved-transaction retries retain their separate app authentication.
+                authorize: { true },
+                broadcast: {
+                    let checkpoint = TangemSubmissionCheckpoint(accountIdentity: profile.stableIdentity, network: profile.network,
+                        transactionID: prepared.plan.transaction_id, planJSON: prepared.json, signatures: signatures,
+                        anchor: prepared.anchor, outpoints: review.selectedOutpoints, destination: review.destination,
+                        amount: review.recipientTotalSompi, fee: review.feeSompi, changeIndices: review.changeOutputs.map(\.addressIndex),
+                        recipients: review.recipients.map { .init(address: $0.address, amount: $0.amountSompi) })
+                    try TangemSubmissionStore.save(checkpoint)
+                    pendingTangemSubmission = checkpoint
+                    testnetTransactionID = prepared.plan.transaction_id
+                    guard let id = try await engine.tangemSendCall("broadcast", arguments: ["plan": prepared.json, "signatures": signaturesJSON, "node": node]) as? String,
+                          id == prepared.plan.transaction_id else { throw TangemProofError.message("Unexpected transaction ID.") }
+                    return id
+                }) else {
+                testnetErrorMessage = appLockService.authenticationError.map {
+                    "Authentication failed: \($0)"
+                } ?? "Authentication is required to broadcast this transaction."
+                return
+            }
+            testnetTransactionID = txid
+            let labelsForBroadcast = review.labelAssignment.flatMap {
+                BroadcastLabelAssignment.make(profile: $0.profile, draft: $0.draft,
+                                              changeOutputs: $0.changeOutputs, outputs: signedSummary.outputs ?? [])
+            }
+            coinControlStore.saveBroadcastLabels(labelsForBroadcast, transactionID: txid)
+            let recorded = walletStore.recordBroadcastedTransaction(
+                profileID: review.profileID, transactionID: txid,
+                destination: review.recipients.count == 1
+                    ? review.destination : "\(review.recipients.count) Destinations",
+                amountSompi: review.recipientTotalSompi, feeSompi: review.feeSompi,
+                committedChangeIndices: review.changeOutputs.map(\.addressIndex)
+            )
+            guard recorded else {
+                testnetErrorMessage = "Broadcast succeeded, but the local change-address state was not saved. Refresh before sending again."
+                return
+            }
+            if let checkpoint = pendingTangemSubmission {
+                try TangemSubmissionStore.acknowledge(checkpoint)
+                pendingTangemSubmission = nil
+            }
+            if let onTestnetBroadcast {
+                onTestnetBroadcast(txid)
+            } else {
+                showingBroadcastSuccess = true
+            }
+            if context == .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration), walletStore.selectedProfileID == profile.id {
+                await syncService.refresh(.init(reason: .postBroadcast, work: [.wallet]),
+                    profile: profile, walletStore: walletStore, engine: engine, preferences: preferences)
+            }
+        } catch {
+            if let id = testnetTransactionID {
+                testnetErrorMessage = "Submission failed or is uncertain. Check transaction \(id) before retrying. " + error.localizedDescription
+                return
+            }
+            testnetErrorMessage = error is ExternalVaultDiscoveryError
+                ? "The account or network changed. Go back and review this transaction again."
+                : StandardSendFee.errorMessage(error.localizedDescription)
+        }
+    }
+    @MainActor
     private func signAndBroadcastTestnet() async {
-        guard !isBroadcastingTestnet, preferences.network == .testnet10,
+        guard !isBroadcastingTestnet, testnetTransactionID == nil, preferences.network == .testnet10,
               let profile = walletStore.profiles.first(where: {
                   $0.id == review.profileID && $0.network == KaspaNetwork.testnet10.rawValue
               }) else { return }
         isBroadcastingTestnet = true
         testnetErrorMessage = nil
         defer { isBroadcastingTestnet = false }
-        if let feeError = await refreshedFeeError() {
-            testnetErrorMessage = feeError
-            return
+        let sessionID = signingSessionID
+        let node = preferences.nodeConfiguration
+        let context = VaultRefreshCoordinator.Context(network: preferences.network.rawValue, node: node)
+        func verifyContext() throws {
+            guard signingSessionID == sessionID else { throw ExternalVaultDiscoveryError.changedDuringRefresh }
+            try CovenantNetworkPolicy.requireCurrentReview(context,
+                current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
+                accountID: review.profileID, selectedAccountID: walletStore.selectedProfileID)
+            guard walletStore.profiles.contains(where: { $0.id == profile.id && $0.kpub == profile.kpub && $0.isLocalTestnetWallet }) else {
+                throw SendVerificationError.walletStateChanged
+            }
         }
         do {
+            try verifyContext()
+            let feeError = await refreshedFeeError(nodeConfiguration: node, network: .testnet10)
+            try verifyContext()
+            if let feeError { testnetErrorMessage = feeError; return }
             let digest = SHA256.hash(data: Data(review.unsignedPSKB.utf8))
                 .map { String(format: "%02x", $0) }.joined()
             guard digest == review.verifiedDigest,
@@ -2524,6 +2766,7 @@ private struct VerifiedTransactionReviewView: View {
             }
             await syncService.refresh(.init(reason: .transactionValidation, work: [.wallet]),
                 profile: profile, walletStore: walletStore, engine: engine, preferences: preferences)
+            try verifyContext()
             guard syncService.state == .connected else {
                 throw SendVerificationError.walletStateChanged
             }
@@ -2531,22 +2774,24 @@ private struct VerifiedTransactionReviewView: View {
             guard review.selectedOutpoints.allSatisfy({ current.contains($0.lowercased()) }) else {
                 throw SendVerificationError.walletStateChanged
             }
-            let mnemonic = try TestnetSeedStore.load(for: profile.id)
             let unsigned = try await engine.summarizePSKB(review.unsignedPSKB, network: .testnet10)
+            try verifyContext()
+            let mnemonic = try TestnetSeedStore.load(for: profile.id)
             let signed = try await engine.signTestnet10FundingPSKB(review.unsignedPSKB, mnemonic: mnemonic)
+            try verifyContext()
             let signedSummary = try await engine.summarizePSKB(signed, network: .testnet10)
             try SignedProtectedVaultFundingVerifier.verify(unsigned: unsigned, signed: signedSummary)
             try await engine.verifyStandardPSKBSignatures(signed)
             _ = try await engine.finalizeSignedPSKB(signed)
-            let isAuthorized = await appLockService.authorizeTransactionBroadcast()
-            guard isAuthorized else {
+            try verifyContext()
+            guard let txid = try await TransactionBroadcastAuthorization.run(verifyContext: verifyContext,
+                authorize: { await appLockService.authorizeTransactionBroadcast() },
+                broadcast: { try await engine.broadcastSignedPSKB(signed, nodeConfiguration: node) }) else {
                 testnetErrorMessage = appLockService.authenticationError.map {
                     "Authentication failed: \($0)"
                 } ?? "Authentication is required to broadcast this transaction."
                 return
             }
-            let txid = try await engine.broadcastSignedPSKB(signed,
-                nodeConfiguration: preferences.nodeConfiguration)
             testnetTransactionID = txid
             let labelsForBroadcast = review.labelAssignment.flatMap {
                 BroadcastLabelAssignment.make(profile: $0.profile, draft: $0.draft,
@@ -2569,11 +2814,39 @@ private struct VerifiedTransactionReviewView: View {
             } else {
                 showingBroadcastSuccess = true
             }
+            if context == .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration), walletStore.selectedProfileID == profile.id {
             await syncService.refresh(.init(reason: .postBroadcast, work: [.wallet]),
                 profile: profile, walletStore: walletStore, engine: engine, preferences: preferences)
+            }
         } catch {
-            testnetErrorMessage = StandardSendFee.errorMessage(error.localizedDescription)
+            testnetErrorMessage = error is ExternalVaultDiscoveryError
+                ? "The account or network changed. Go back and review this transaction again."
+                : StandardSendFee.errorMessage(error.localizedDescription)
         }
+    }
+}
+
+/// Shared surfaces match the existing time-lock Vault Status cards.
+struct AppCardSurface: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+            .background(Color(.secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+    }
+}
+
+struct AppAddressBubble: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(12)
+            .background(Color(.tertiarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color.primary.opacity(0.07), lineWidth: 1)
+            }
     }
 }
 
@@ -2612,38 +2885,30 @@ struct SendReviewAddressCard: View {
                     .font(.body.monospaced())
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-                    .background(Color(.tertiarySystemGroupedBackground),
-                                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(Color.primary.opacity(0.07), lineWidth: 1)
-                    }
+                    .modifier(AppAddressBubble())
             }
             .buttonStyle(SubtlePressButtonStyle())
             .accessibilityLabel(accessibilityLabel)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .background(Color(.secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .modifier(AppCardSurface())
     }
 }
 
-private struct VerifiedTransactionSummaryCards: View {
+struct VerifiedTransactionSummaryCards: View {
     let review: VerifiedTransactionReview
+    var destinationTitle = "Destination"
 
     @EnvironmentObject private var preferences: AppPreferences
     @EnvironmentObject private var copyFeedbackCenter: CopyFeedbackCenter
     @EnvironmentObject private var priceService: PriceService
 
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 12) {
             transactionCard
             ForEach(Array(review.recipients.enumerated()), id: \.offset) { index, recipient in
                 addressCard(
                     title: review.recipients.count == 1
-                        ? "Destination"
+                        ? destinationTitle
                         : "Destination \(index + 1)",
                     amountSompi: recipient.amountSompi,
                     address: recipient.address,
@@ -2768,21 +3033,7 @@ private struct VerifiedTransactionSummaryCards: View {
     }
 
     private func formatKas(_ sompi: UInt64) -> String {
-        let whole = sompi / 100_000_000
-        let fractional = sompi % 100_000_000
-
-        guard fractional != 0 else {
-            return "\(whole) \(preferences.network.currencySymbol)"
-        }
-
-        let fractionalText = String(format: "%08llu", fractional)
-            .replacingOccurrences(
-                of: "0+$",
-                with: "",
-                options: .regularExpression
-            )
-
-        return "\(whole).\(fractionalText) \(preferences.network.currencySymbol)"
+        KasAmountFormat.transaction(sompi) + " " + (preferences.network.currencySymbol)
     }
 
     private func formatUSD(_ sompi: UInt64) -> String? {
@@ -2800,6 +3051,36 @@ private struct VerifiedTransactionSummaryCards: View {
 
 }
 
+
+/// Public-only preparation, bound to the exact transaction reviewed by the caller.
+struct VaultHardwareSigningSession {
+    let originalPSKB: String
+    let review: VerifiedTransactionReview
+    let network: KaspaNetwork
+
+    @MainActor
+    static func prepare(originalPSKB: String, ownerProfileID: UUID, signingKpub: String,
+                        chain: UInt32, index: UInt32, network: KaspaNetwork,
+                        engine: KasSignerEngine) async throws -> Self {
+        let wire = try await engine.prepareVaultSigningPSKB(originalPSKB, chain: chain, index: index,
+            network: network, signingKpub: signingKpub)
+        let before = try await engine.summarizePSKB(originalPSKB, network: network)
+        let summary = try await engine.summarizePSKB(wire, network: network)
+        try SignedProtectedVaultFundingVerifier.verifyTransactionContents(unsigned: before, signed: summary)
+        guard summary.inputCount == 1, summary.outputCount == 1,
+              let input = summary.inputs?.first, let txid = input.txID, let index = input.index,
+              let destination = summary.outputs?.first?.address,
+              let amount = summary.totalOutputSompi, let fee = summary.feeSompi else {
+            throw KasSignerEngine.EngineError.invalidResponse
+        }
+        let digest = SHA256.hash(data: Data(wire.utf8)).map { String(format: "%02x", $0) }.joined()
+        let review = VerifiedTransactionReview(profileID: ownerProfileID, destination: destination,
+            amountSompi: amount, feeSompi: fee, changeSompi: 0, selectedInputCount: 1,
+            selectedOutpoints: ["\(txid):\(index)"], unsignedPSKB: wire, verifiedDigest: digest,
+            selectedInputsVerified: true, destinationVerified: true, changeVerified: true, feeVerified: true)
+        return Self(originalPSKB: originalPSKB, review: review, network: network)
+    }
+}
 
 struct VerifiedSignedPSKBGate {
     private(set) var payload: String?
@@ -2831,16 +3112,39 @@ struct VerifiedSigningPreparationView: View {
     let onBroadcastComplete: ((String) -> Void)?
     let protectedVaultMode: Bool
     let protectedVaultApprovedSpend: Bool
+    let vaultSigningNetwork: KaspaNetwork?
+    let onVaultBroadcast: ((String) async throws -> String)?
+    /// The protected-withdrawal handler retains its own mandatory app-lock authorization.
+    /// Delegating the whole action avoids introducing a second authentication prompt.
+    let onVaultBroadcastWithAuthentication: ((String) async throws -> String)?
+    private var vaultBroadcastHandler: ((String) async throws -> String)? {
+        onVaultBroadcastWithAuthentication ?? onVaultBroadcast
+    }
+    let onVaultReviewChecks: ((String) async throws -> [ProtectedVaultSecurityCheck])?
+    let vaultDestinationTitle: String?
+    let vaultCommittedDestination: String?
 
     init(
         review: VerifiedTransactionReview,
         protectedVaultMode: Bool = false,
         protectedVaultApprovedSpend: Bool = false,
+        vaultSigningNetwork: KaspaNetwork? = nil,
+        onVaultBroadcast: ((String) async throws -> String)? = nil,
+        onVaultBroadcastWithAuthentication: ((String) async throws -> String)? = nil,
+        onVaultReviewChecks: ((String) async throws -> [ProtectedVaultSecurityCheck])? = nil,
+        vaultDestinationTitle: String? = nil,
+        vaultCommittedDestination: String? = nil,
         onBroadcastComplete: ((String) -> Void)? = nil,
         onComplete: @escaping () -> Void
     ) {
         self.review = review
         self.protectedVaultMode = protectedVaultMode
+        self.vaultSigningNetwork = vaultSigningNetwork
+        self.onVaultBroadcast = onVaultBroadcast
+        self.onVaultBroadcastWithAuthentication = onVaultBroadcastWithAuthentication
+        self.onVaultReviewChecks = onVaultReviewChecks
+        self.vaultDestinationTitle = vaultDestinationTitle
+        self.vaultCommittedDestination = vaultCommittedDestination
         self.protectedVaultApprovedSpend = protectedVaultApprovedSpend
         self.onBroadcastComplete = onBroadcastComplete
         self.onComplete = onComplete
@@ -2856,6 +3160,9 @@ struct VerifiedSigningPreparationView: View {
     @State private var decoderProgressTotal = 0
     @State private var decoderBits: [Bool] = []
     @State private var signedPayload: String?
+    @State private var originalHardwarePSKB: String?
+    @State private var signingContext: VaultRefreshCoordinator.Context?
+    @State private var signingProfileID: UUID?
     @State private var originalRelayKSPT: String?
     @State private var signedBroadcastGate = VerifiedSignedPSKBGate()
     @State private var isAuthorizingBroadcast = false
@@ -2863,6 +3170,7 @@ struct VerifiedSigningPreparationView: View {
     @State private var broadcastTransactionID: String?
     @State private var showingBroadcastSuccess = false
     @State private var showingBroadcastReview = false
+    @State private var signedReviewChecks: [ProtectedVaultSecurityCheck] = []
     @State private var scanErrorMessage: String?
     @State private var isStartingScanner = false
     @State private var signedScanFeedback: QRScanFeedback = .idle
@@ -2873,19 +3181,52 @@ struct VerifiedSigningPreparationView: View {
         "\(isPlaying)-\(frameIndex)-\(qrFrames.count)"
     }
 
+    private var currentSigningContext: VaultRefreshCoordinator.Context {
+        .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration)
+    }
+
+    private func verifySigningContext() throws {
+        guard signingContext == currentSigningContext,
+              signingProfileID == walletStore.selectedProfileID else {
+            throw KasSignerEngine.EngineError.javascript("The account or network changed. Go back and try again.")
+        }
+    }
+
+    private func invalidateSigningContext() {
+        qrFrames = []
+        originalRelayKSPT = nil
+        originalHardwarePSKB = nil
+        signedBroadcastGate.clear()
+        signedReviewChecks = []
+        signedPayload = nil
+        showingSignedQRScanner = false
+        showingBroadcastReview = false
+        errorMessage = "The account or network changed. Go back and try again."
+    }
+
     var body: some View {
         ScrollView {
-            VStack(spacing: 16) {
+            VStack(spacing: 12) {
                 signingCard
             }
-            .padding(.horizontal)
+            .padding(.horizontal, 20)
             .padding(.top, 12)
             .padding(.bottom, 24)
         }
         .background(Color(.systemGroupedBackground))
-        .navigationTitle("Signing")
+        .navigationTitle(showingBroadcastReview ? "Review Transaction" : "Signing")
+        .navigationBarBackButtonHidden(isAuthorizingBroadcast || isBroadcastingSignedTransaction)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
+        .toolbar {
+            if preferences.network == .testnet10 {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Text("Testnet 10").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .onChange(of: currentSigningContext) { _, _ in invalidateSigningContext() }
+        .onChange(of: walletStore.selectedProfileID) { _, _ in invalidateSigningContext() }
         .task {
             await loadQRFrames()
         }
@@ -2964,8 +3305,14 @@ struct VerifiedSigningPreparationView: View {
                 .padding(.vertical, 28)
             } else if showingBroadcastReview {
                 VStack(spacing: 20) {
-                    VerifiedTransactionSummaryCards(review: review)
-                    if protectedVaultMode {
+                    VerifiedTransactionSummaryCards(review: review, destinationTitle: vaultDestinationTitle ?? "Destination")
+                    if let vaultCommittedDestination {
+                        SendReviewAddressCard(title: "Committed Destination", address: vaultCommittedDestination,
+                            accessibilityLabel: "Copy committed destination address")
+                    }
+                    if onVaultReviewChecks != nil {
+                        ProtectedVaultSecurityChecksCard(checks: signedReviewChecks)
+                    } else if protectedVaultMode {
                         Label(
                             "M5 signatures present and transaction contents verified",
                             systemImage: "checkmark.circle.fill"
@@ -2973,7 +3320,7 @@ struct VerifiedSigningPreparationView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Color(red: 0.20, green: 0.62, blue: 0.57))
 
-                        Text("Broadcast only after confirming the M5 review matched this funding transaction.")
+                        Text(vaultSigningNetwork != nil ? "Confirm the M5 review matched this withdrawal." : "Broadcast only after confirming the M5 review matched this funding transaction.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -3048,12 +3395,6 @@ struct VerifiedSigningPreparationView: View {
 
                 }
 
-                Text("Keep this screen visible while the M5 scans the transaction.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-
-
                 Divider()
                     .padding(.vertical, 4)
 
@@ -3067,10 +3408,7 @@ struct VerifiedSigningPreparationView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 12)
                     } else {
-                        Label(
-                            "Scan Signed QR",
-                            systemImage: "qrcode.viewfinder"
-                        )
+                        Text("Scan Signed Transaction")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
@@ -3167,6 +3505,7 @@ struct VerifiedSigningPreparationView: View {
         scanErrorMessage = nil
         signedPayload = nil
         signedBroadcastGate.clear()
+        signedReviewChecks = []
         broadcastTransactionID = nil
         isBroadcastingSignedTransaction = false
         decoderProgressCount = 0
@@ -3197,18 +3536,10 @@ struct VerifiedSigningPreparationView: View {
                     await broadcastSignedTransaction()
                 }
             } label: {
-                HStack(spacing: 8) {
-                    if isAuthorizingBroadcast || isBroadcastingSignedTransaction {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "paperplane.fill")
-                    }
-
-                    Text(broadcastButtonTitle)
-                    .fontWeight(.semibold)
-                }
-                .frame(maxWidth: .infinity)
+                BroadcastTransactionLabel(
+                    isBusy: isAuthorizingBroadcast || isBroadcastingSignedTransaction,
+                    title: broadcastButtonTitle
+                )
                 .padding(.vertical, 12)
             }
             .modifier(ProtectedVaultActionButtonModifier(isProtectedVault: protectedVaultMode))
@@ -3246,15 +3577,28 @@ struct VerifiedSigningPreparationView: View {
             return
         }
 
+        do { try verifySigningContext() } catch { scanErrorMessage = error.localizedDescription; return }
+        if let onVaultBroadcastWithAuthentication {
+            // This existing handler verifies live inputs, authorizes with AppLockService,
+            // rechecks context, verifies signatures, and only then submits the transaction.
+            await performVaultBroadcast(verifiedSignedPSKBForBroadcast, action: onVaultBroadcastWithAuthentication)
+            return
+        }
         scanErrorMessage = nil
         isAuthorizingBroadcast = true
         let isAuthorized = await appLockService.authorizeTransactionBroadcast()
         isAuthorizingBroadcast = false
 
+        do { try verifySigningContext() } catch { scanErrorMessage = error.localizedDescription; return }
         guard isAuthorized else {
             if let authenticationError = appLockService.authenticationError {
                 scanErrorMessage = "Authentication failed: \(authenticationError)"
             }
+            return
+        }
+
+        if let onVaultBroadcast {
+            await performVaultBroadcast(verifiedSignedPSKBForBroadcast, action: onVaultBroadcast)
             return
         }
 
@@ -3296,7 +3640,8 @@ struct VerifiedSigningPreparationView: View {
                 labelsForBroadcast = nil
             }
             let rawTransactionID: String
-            if protectedVaultMode {
+            try verifySigningContext()
+            if protectedVaultMode || preferences.network == .testnet10 {
                 rawTransactionID = try await engine.broadcastSignedPSKB(
                     verifiedSignedPSKBForBroadcast,
                     nodeConfiguration: preferences.nodeConfiguration
@@ -3336,6 +3681,23 @@ struct VerifiedSigningPreparationView: View {
         } catch {
             scanErrorMessage =
                 "Broadcast failed: \(error.localizedDescription)"
+        }
+    }
+
+    @MainActor
+    private func performVaultBroadcast(_ signed: String, action: (String) async throws -> String) async {
+        isBroadcastingSignedTransaction = true
+        scanErrorMessage = nil
+        defer { isBroadcastingSignedTransaction = false }
+        do {
+            let transactionID = try await action(signed)
+            broadcastTransactionID = transactionID
+            signedBroadcastGate.clear()
+            if let onBroadcastComplete { onBroadcastComplete(transactionID) }
+            else { showingBroadcastSuccess = true }
+            Task { await refreshWalletAfterBroadcast() }
+        } catch {
+            scanErrorMessage = error.localizedDescription
         }
     }
 
@@ -3383,23 +3745,25 @@ struct VerifiedSigningPreparationView: View {
                 guard currentDigest == review.verifiedDigest else {
                     throw SendVerificationError.integrityCheckFailed
                 }
-                guard let originalRelayKSPT else {
+                try verifySigningContext()
+                guard let originalRelayKSPT, let originalHardwarePSKB else {
                     throw SendVerificationError.missingOriginalRelay
                 }
 
                 let mergedPSKB = try await engine.verifyAndMergeSignedKSPTIntoPSKB(
                     signedKSPTHex: signedKSPT,
                     originalRelayKSPTHex: originalRelayKSPT,
-                    originalPSKBHex: review.unsignedPSKB
+                    originalPSKBHex: originalHardwarePSKB
                 )
 
-                if protectedVaultMode {
-                    let unsignedSummary = try await engine.summarizePSKB(review.unsignedPSKB)
-                    let signedSummary = try await engine.summarizePSKB(mergedPSKB)
+                try verifySigningContext()
+                if protectedVaultMode || preferences.network == .testnet10 {
+                    let unsignedSummary = try await engine.summarizePSKB(review.unsignedPSKB, network: vaultSigningNetwork ?? preferences.network)
+                    let signedSummary = try await engine.summarizePSKB(mergedPSKB, network: vaultSigningNetwork ?? preferences.network)
                     try SignedProtectedVaultFundingVerifier.verify(
                         unsigned: unsignedSummary, signed: signedSummary
                     )
-                    if protectedVaultApprovedSpend {
+                    if protectedVaultApprovedSpend || vaultSigningNetwork != nil {
                         try await engine.verifyProtectedVaultApprovedSignature(mergedPSKB)
                     } else {
                         try await engine.verifyStandardPSKBSignatures(mergedPSKB)
@@ -3408,6 +3772,21 @@ struct VerifiedSigningPreparationView: View {
                     try await verifyFinalAddresses(in: mergedPSKB)
                 }
 
+                if let vaultSigningNetwork {
+                    guard preferences.network == vaultSigningNetwork, vaultBroadcastHandler != nil else {
+                        throw SendVerificationError.integrityCheckFailed
+                    }
+                    _ = try await engine.vaultTransactionPolicy(mergedPSKB)
+                }
+                let completedChecks: [ProtectedVaultSecurityCheck]
+                if let onVaultReviewChecks {
+                    completedChecks = try await onVaultReviewChecks(mergedPSKB)
+                    guard !completedChecks.isEmpty, completedChecks.allSatisfy({ $0.passed == true }) else {
+                        throw SendVerificationError.integrityCheckFailed
+                    }
+                } else { completedChecks = [] }
+                try verifySigningContext()
+                signedReviewChecks = completedChecks
                 signedBroadcastGate.accept(mergedPSKB)
                 signedPayload = mergedPSKB
                 signedScanFeedback = .accepted
@@ -3465,6 +3844,7 @@ struct VerifiedSigningPreparationView: View {
         } catch {
             signedBroadcastGate.clear()
             signedPayload = nil
+            signedReviewChecks = []
             signedScanFeedback = .rejected
             scanErrorMessage = error.localizedDescription
 
@@ -3476,7 +3856,7 @@ struct VerifiedSigningPreparationView: View {
 
     @MainActor
     private func verifyFinalAddresses(in mergedPSKB: String) async throws {
-        let summary = try await engine.summarizePSKB(mergedPSKB)
+        let summary = try await engine.summarizePSKB(mergedPSKB, network: preferences.network)
         guard let outputs = summary.outputs else {
             throw SendVerificationError.missingOutputs
         }
@@ -3517,6 +3897,10 @@ struct VerifiedSigningPreparationView: View {
     @MainActor
     private func loadQRFrames() async {
         loading = true
+        if signingContext == nil {
+            signingContext = currentSigningContext
+            signingProfileID = walletStore.selectedProfileID
+        }
         errorMessage = nil
         frameIndex = 0
         isPlaying = true
@@ -3534,9 +3918,40 @@ struct VerifiedSigningPreparationView: View {
         }
 
         do {
-            let compactKSPT = try await engine.relayPSKBToKSPT(
-                review.unsignedPSKB
-            )
+            try verifySigningContext()
+            guard walletStore.profiles.contains(where: { $0.id == review.profileID && $0.network == preferences.network.rawValue }) else {
+                throw SendVerificationError.integrityCheckFailed
+            }
+            var hardwarePSKB = review.unsignedPSKB
+            if vaultSigningNetwork == nil && (preferences.network == .testnet10 || vaultBroadcastHandler != nil) {
+                guard let profile = walletStore.profiles.first(where: { $0.id == review.profileID }) else {
+                    throw SendVerificationError.integrityCheckFailed
+                }
+                hardwarePSKB = try await engine.prepareNetworkSigningPSKB(hardwarePSKB, profile: profile, network: preferences.network)
+                let before = try await engine.summarizePSKB(review.unsignedPSKB, network: preferences.network)
+                let after = try await engine.summarizePSKB(hardwarePSKB, network: preferences.network)
+                try SignedProtectedVaultFundingVerifier.verifyTransactionContents(unsigned: before, signed: after)
+            }
+            try verifySigningContext()
+            let compactKSPT = try await engine.relayPSKBToKSPT(hardwarePSKB)
+            if vaultBroadcastHandler != nil {
+                guard protectedVaultMode else {
+                    throw SendVerificationError.integrityCheckFailed
+                }
+            }
+            if vaultBroadcastHandler != nil && vaultSigningNetwork == nil {
+                guard String(compactKSPT.dropFirst(8).prefix(6)) == (preferences.network == .mainnet ? "070000" : "070001") else {
+                    throw SendVerificationError.integrityCheckFailed
+                }
+            }
+            if let vaultSigningNetwork {
+                guard preferences.network == vaultSigningNetwork, vaultBroadcastHandler != nil,
+                      String(compactKSPT.dropFirst(8).prefix(2)) == "05" else {
+                    throw SendVerificationError.integrityCheckFailed
+                }
+            }
+            try verifySigningContext()
+            originalHardwarePSKB = hardwarePSKB
             originalRelayKSPT = compactKSPT
 
             let generatedFrames = try await engine.generateQRFrames(
@@ -3549,6 +3964,7 @@ struct VerifiedSigningPreparationView: View {
                 throw SigningQRGenerationError.emptyFrames
             }
 
+            try verifySigningContext()
             qrFrames = generatedFrames
             loading = false
         } catch {
@@ -3820,10 +4236,13 @@ private enum SendVerificationError: LocalizedError {
 }
 
 @MainActor
-private func changeAddressFreshnessWarning(
+func changeAddressFreshnessWarning(
     for outputs: [PlannedChangeOutput],
     profileID: UUID,
-    walletStore: WalletStore
+    walletStore: WalletStore,
+    checkStatus: @escaping @Sendable (String) async throws -> AddressUsageStatus = {
+        try await AddressUsageChecker.shared.status(for: $0)
+    }
 ) async -> String? {
     var usedIndices: [Int] = []
     var uncheckedIndices: [Int] = []
@@ -3841,7 +4260,7 @@ private func changeAddressFreshnessWarning(
     ) { group in
         for output in toCheck {
             group.addTask {
-                let status = (try? await AddressUsageChecker.shared.status(for: output.address))
+                let status = (try? await checkStatus(output.address))
                     ?? .unavailable
                 return (output.addressIndex + 1, status)
             }
@@ -3886,7 +4305,106 @@ private func changeAddressFreshnessWarning(
     return messages.joined(separator: " ")
 }
 
+/// Single-output covenant funding picker; freshness warnings use normal sending's policy.
+struct CovenantChangeAddressPickerView: View {
+    @EnvironmentObject private var notificationSettings: NotificationSettings
+    let profile: WalletProfile
+    @Binding var selectedIndex: Int?
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var walletStore: WalletStore
+    @EnvironmentObject private var preferences: AppPreferences
+    @State private var isChecking = false
+    @State private var pendingSelection: PlannedChangeOutput?
+    @State private var freshnessWarning: String?
+    @State private var selectionTask: Task<Void, Never>?
+
+    var body: some View {
+        NavigationStack {
+            ScrollViewReader { proxy in
+                List {
+                    ForEach(profile.changeAddresses.indices, id: \.self) { index in
+                        ChangeAddressSelectionRow(index: index, address: profile.changeAddresses[index],
+                            isSelected: index == (pendingSelection?.addressIndex ?? selectedIndex ?? profile.nextChangeIndex),
+                            isTracked: notificationSettings.isTracking(address: profile.changeAddresses[index], network: profile.network),
+                            isLocallyUsed: walletStore.isChangeAddressLocallyUsed(profile.changeAddresses[index], profileID: profile.id),
+                            allowsUnverifiedSelection: true) {
+                                checkSelection(index)
+                            }
+                            .id(index)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                    }
+                }
+                .disabled(isChecking)
+                .navigationTitle("Change Address")
+                .navigationBarTitleDisplayMode(.inline)
+                .onAppear {
+                    let target = selectedIndex ?? profile.nextChangeIndex
+                    guard profile.changeAddresses.indices.contains(target) else { return }
+                    Task { @MainActor in
+                        await Task.yield()
+                        proxy.scrollTo(target, anchor: .center)
+                    }
+                }
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                }
+                .confirmationDialog("Change address freshness", isPresented: Binding(
+                    get: { freshnessWarning != nil },
+                    set: { if !$0 { freshnessWarning = nil } }
+                )) {
+                    Button("Continue Anyway", role: .destructive) {
+                        if let pendingSelection { applySelection(pendingSelection) }
+                    }
+                    Button("Choose Different Addresses", role: .cancel) {
+                        pendingSelection = nil
+                        freshnessWarning = nil
+                    }
+                } message: {
+                    Text(freshnessWarning ?? "")
+                }
+            }
+        }
+        .onDisappear { selectionTask?.cancel(); pendingSelection = nil }
+        .onChange(of: walletStore.selectedProfileID) { _, _ in dismiss() }
+        .onChange(of: preferences.network) { _, _ in dismiss() }
+    }
+
+    private func isCurrent(_ output: PlannedChangeOutput) -> Bool {
+        guard walletStore.selectedProfileID == profile.id,
+              preferences.network.rawValue == profile.network,
+              let current = walletStore.profiles.first(where: { $0.id == profile.id }),
+              current.changeAddresses.indices.contains(output.addressIndex) else { return false }
+        return current.changeAddresses[output.addressIndex] == output.address
+    }
+
+    private func checkSelection(_ index: Int) {
+        guard !isChecking, profile.changeAddresses.indices.contains(index) else { return }
+        let output = PlannedChangeOutput(addressIndex: index, address: profile.changeAddresses[index], amountSompi: 0)
+        guard isCurrent(output) else { return }
+        pendingSelection = nil
+        isChecking = true
+        selectionTask = Task { @MainActor in
+            defer { isChecking = false }
+            let warning = await changeAddressFreshnessWarning(for: [output], profileID: profile.id, walletStore: walletStore)
+            guard !Task.isCancelled, isCurrent(output) else { return }
+            if let warning {
+                pendingSelection = output
+                freshnessWarning = warning
+            } else { applySelection(output) }
+        }
+    }
+
+    private func applySelection(_ output: PlannedChangeOutput) {
+        guard isCurrent(output) else { return }
+        selectedIndex = output.addressIndex
+        dismiss()
+    }
+}
+
 private struct ChangeAddressPickerView: View {
+    @EnvironmentObject private var notificationSettings: NotificationSettings
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var engine: KasSignerEngine
     @EnvironmentObject private var walletStore: WalletStore
@@ -4062,6 +4580,7 @@ private struct ChangeAddressPickerView: View {
                 index: index,
                 address: address,
                 isSelected: draftOutputs.contains { $0.addressIndex == index },
+                isTracked: notificationSettings.isTracking(address: address, network: profile.network),
                 isLocallyUsed: walletStore.isChangeAddressLocallyUsed(address, profileID: profileID),
                 allowsUnverifiedSelection: true
             ) {
@@ -4392,7 +4911,7 @@ private struct ChangeAllocationView: View {
         VStack(alignment: alignment, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 5) {
                 if transactionType == .decoy && index == 0 {
-                    Text(formatPlainKas(output.amountSompi))
+                    Text(KasAmountFormat.transaction(output.amountSompi))
                         .font(.subheadline.weight(.semibold).monospacedDigit())
                         .accessibilityLabel("Decoy amount matches destination amount")
                 } else {
@@ -4577,38 +5096,15 @@ private struct ChangeAllocationView: View {
     }
 
     private static func formatAmountForField(_ sompi: UInt64) -> String {
-        let whole = sompi / 100_000_000
-        let fractional = sompi % 100_000_000
-        guard fractional != 0 else { return String(whole) }
-        let fractionText = String(format: "%08llu", fractional)
-            .replacingOccurrences(
-                of: "0+$",
-                with: "",
-                options: .regularExpression
-            )
-        return "\(whole).\(fractionText)"
+        KasAmountFormat.input(sompi)
     }
 
     private func parseAmount(_ text: String) -> UInt64? {
-        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines).split(
-            separator: ".", omittingEmptySubsequences: false
-        )
-        guard parts.count <= 2,
-              let whole = UInt64(parts.first.map(String.init) ?? "0")
-        else { return nil }
-        let fractionText = parts.count == 2 ? String(parts[1]) : ""
-        guard fractionText.count <= 8,
-              fractionText.allSatisfy(\.isNumber),
-              let fraction = UInt64(fractionText.padding(toLength: 8, withPad: "0", startingAt: 0))
-        else { return nil }
-        let scaled = whole.multipliedReportingOverflow(by: 100_000_000)
-        guard !scaled.overflow else { return nil }
-        let total = scaled.partialValue.addingReportingOverflow(fraction)
-        return total.overflow ? nil : total.partialValue
+        KasAmountFormat.parse(text)
     }
 
     private func formatKas(_ sompi: UInt64) -> String {
-        "\(formatPlainKas(sompi)) \(preferences.network.currencySymbol)"
+        KasAmountFormat.transaction(sompi) + " " + (preferences.network.currencySymbol)
     }
 
     private func formatUSD(_ sompi: UInt64) -> String? {
@@ -4624,10 +5120,7 @@ private struct ChangeAllocationView: View {
     }
 
     private func formatPlainKas(_ sompi: UInt64) -> String {
-        let whole = sompi / 100_000_000
-        let fractional = sompi % 100_000_000
-        guard fractional != 0 else { return String(whole) }
-        return "\(whole).\(String(format: "%08llu", fractional).replacingOccurrences(of: "0+$", with: "", options: .regularExpression))"
+        KasAmountFormat.input(sompi)
     }
 }
 
@@ -4635,6 +5128,7 @@ struct ChangeAddressSelectionRow: View {
     let index: Int
     let address: String
     let isSelected: Bool
+    let isTracked: Bool
     let isLocallyUsed: Bool
     let allowsUnverifiedSelection: Bool
     let select: () -> Void
@@ -4654,7 +5148,15 @@ struct ChangeAddressSelectionRow: View {
                         .truncationMode(.middle)
                 }
                 Spacer()
-                statusView
+                HStack(spacing: 6) {
+                    if isTracked {
+                        Image(systemName: "checkmark")
+                            .font(.body.weight(.light))
+                            .foregroundStyle(accentColor)
+                            .accessibilityLabel("Address tracking enabled")
+                    }
+                    statusView
+                }
             }
             .padding(.horizontal, 13)
             .padding(.vertical, 12)

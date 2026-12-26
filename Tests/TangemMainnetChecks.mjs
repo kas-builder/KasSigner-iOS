@@ -1,0 +1,27 @@
+// Offline Mainnet encoding and signing-plan checks. Public synthetic fixtures only.
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import * as r from '../KasSigner/Resources/Web/pkg/kassee_tx.js';
+r.initSync({module:fs.readFileSync(new URL('../KasSigner/Resources/Web/pkg/kassee_tx_bg.wasm',import.meta.url))});
+const alphabet='123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+const decode=s=>{let n=0n;for(const c of s)n=n*58n+BigInt(alphabet.indexOf(c));let h=n.toString(16);return Buffer.concat([Buffer.alloc(s.match(/^1*/)[0].length),Buffer.from(h.length%2?'0'+h:h,'hex')]);};
+const encode=b=>{let n=BigInt('0x'+b.toString('hex')),s='';while(n){s=alphabet[Number(n%58n)]+s;n/=58n;}return '1'.repeat(b.findIndex(x=>x!==0))+s;};
+const sha=b=>createHash('sha256').update(b).digest();
+const fixture=JSON.parse(fs.readFileSync(new URL('Fixtures/TangemNormalSend.json',import.meta.url)));
+const payload=decode(fixture.plan.wallet.kpub).subarray(0,78);
+Buffer.from('038f332e','hex').copy(payload);
+const kpub=encode(Buffer.concat([payload,sha(sha(payload)).subarray(0,4)]));
+assert.ok(kpub.startsWith('kpub'));
+const wallet=JSON.parse(r.tangem_extend_addresses(JSON.stringify({...fixture.plan.wallet,kpub,receive_addresses:[],change_addresses:[]}),4,4));
+assert.ok([...wallet.receive_addresses,...wallet.change_addresses].every(a=>a.startsWith('kaspa:qy')));
+const mainnet=JSON.parse(r.tangem_send_prepare(fixture.plan.wire,JSON.stringify(wallet)));
+assert.equal(mainnet.network,'mainnet');
+assert.equal(r.tangem_send_verify(JSON.stringify(mainnet),JSON.stringify(fixture.signatures)),true);
+assert.equal(mainnet.transaction_id,fixture.plan.transaction_id);
+assert.ok(JSON.parse(r.pskt_summary(mainnet.wire,'mainnet')).outputs.every(o=>o.address.startsWith('kaspa:')));
+assert.throws(()=>r.tangem_send_prepare(mainnet.wire,JSON.stringify({...wallet,receive_addresses:fixture.plan.wallet.receive_addresses})));
+assert.throws(()=>r.pskt_prepare_network_signing(mainnet.wire,JSON.stringify(wallet),0));
+const fixtureOut={...fixture,plan:mainnet};
+if(process.argv[2])fs.writeFileSync(process.argv[2],JSON.stringify(fixtureOut));
+console.log('PASS: Mainnet Tangem account/address encoding, both input branches, signatures, review and network-mismatch rejection; M5 signer stays isolated');

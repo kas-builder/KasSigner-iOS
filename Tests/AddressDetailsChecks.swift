@@ -1,0 +1,47 @@
+// Host-only checks of production metadata decoding and cached UTXO totals.
+import Foundation
+
+@main struct AddressDetailsChecks {
+    struct Vector: Encodable { let address: String; let type: String; let script: String }
+    static func main() throws {
+        let addresses = try JSONDecoder().decode([String].self,
+            from: Data(contentsOf: URL(fileURLWithPath: "Tests/Fixtures/AddressQRScan.json")))
+        var vectors: [Vector] = []
+        let expectedTypes = ["P2PK · Schnorr", "P2PK · Schnorr", "P2PK · ECDSA", "P2PK · ECDSA", "P2SH", "P2SH"]
+        for (i,address) in addresses.enumerated() {
+            guard let decoded = AddressDetailsData.decode(address) else { fatalError("Valid fixture rejected") }
+            precondition(decoded.type == expectedTypes[i % 6])
+            vectors.append(Vector(address: address,type: decoded.type,
+                script: decoded.script.map { String(format: "%02x",$0) }.joined()))
+            let unrelated = AddressDetailsData.decode(addresses[(i + 1) % addresses.count])!.script
+            let outputs = [
+                WalletUTXO(txID: "a",index: 0,amount: 125000000,scriptPublicKey: decoded.script,
+                           blockDAAScore: 1,covenantID: nil),
+                WalletUTXO(txID: "b",index: 0,amount: 75000000,scriptPublicKey: decoded.script,
+                           blockDAAScore: 1,covenantID: nil),
+                WalletUTXO(txID: "other",index: 0,amount: 999000000,scriptPublicKey: unrelated,
+                           blockDAAScore: 1,covenantID: nil,derivationChain: "receive",derivationIndex: 0)
+            ]
+            let summary = AddressDetailsData.summary(address: address,utxos: outputs)
+            precondition(summary.balanceSompi == 200000000 && summary.utxoCount == 2)
+            let empty = AddressDetailsData.summary(address: address,utxos: [])
+            precondition(empty.balanceSompi == 0 && empty.utxoCount == 0)
+            let unavailable = AddressDetailsData.summary(address: address,utxos: nil)
+            precondition(unavailable.type == decoded.type && unavailable.balanceSompi == nil && unavailable.utxoCount == nil)
+            var overflowOutputs = outputs
+            overflowOutputs[0] = WalletUTXO(txID:"max",index:0,amount:UInt64.max,
+                scriptPublicKey:decoded.script,blockDAAScore:1,covenantID:nil)
+            precondition(AddressDetailsData.summary(address:address,utxos:overflowOutputs).balanceSompi == nil)
+        }
+        let first = addresses[0]
+        let invalid = String(first.dropLast()) + (first.last == "q" ? "p" : "q")
+        for value in [invalid,"",String(repeating:"q",count:121),"kaspa:invalid",first.uppercased()] {
+            precondition(AddressDetailsData.decode(value) == nil)
+            precondition(AddressDetailsData.summary(address:value,utxos:[]).utxoCount == nil)
+        }
+        if CommandLine.arguments.count > 1 {
+            try JSONEncoder().encode(vectors).write(to: URL(fileURLWithPath:CommandLine.arguments[1]))
+        }
+        print("Passed 12 address fixtures, exact script matching, per-address balances/counts, empty versus unavailable snapshots, overflow, invalid checksums")
+    }
+}

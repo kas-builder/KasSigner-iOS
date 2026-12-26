@@ -65,6 +65,7 @@ final class KaspaLiveRPCService: ObservableObject {
         let profileID: UUID
         let nodeURL: URL
         let addresses: [String]
+        let usesTangemSubscriptions: Bool
     }
 
     private var socket: (any LiveRPCSocket)?
@@ -101,6 +102,10 @@ final class KaspaLiveRPCService: ObservableObject {
         engine: KasSignerEngine,
         additionalAddresses: [String] = []
     ) async {
+        guard !profile.isTangemWallet || KaspaNetwork(rawValue: profile.network) != nil else {
+            stop(state: .failed("Unsupported Tangem subscription network."))
+            return
+        }
         let addresses = Array(Set(
             profile.receiveAddresses + profile.changeAddresses + additionalAddresses
         )).sorted()
@@ -116,7 +121,8 @@ final class KaspaLiveRPCService: ObservableObject {
         let next = Configuration(
             profileID: profile.id,
             nodeURL: url,
-            addresses: addresses
+            addresses: addresses,
+            usesTangemSubscriptions: profile.isTangemWallet
         )
 
         guard next != configuration || socket == nil else { return }
@@ -187,7 +193,7 @@ final class KaspaLiveRPCService: ObservableObject {
                 if let subscriptionRequest {
                     request = try await subscriptionRequest(address, UInt64(offset + 1))
                 } else {
-                    request = try await engine.buildUTXOSubscriptionRequest(address: address, requestID: UInt64(offset + 1))
+                    request = try await engine.buildUTXOSubscriptionRequest(address: address, requestID: UInt64(offset + 1), tangem: configuration.usesTangemSubscriptions)
                 }
                 try Task.checkCancellation()
                 guard generation == connectionGeneration else { return }

@@ -85,6 +85,52 @@ enum KpubQRPayload {
         return base58Encode(raw + Array(secondHash.prefix(4)))
     }
 
+    /// Preserve existing Testnet wallet fingerprints by encoding the same account
+    /// as ktub. Version bytes are not part of its derivation path or public key.
+    static func canonicalTestnetKpub(_ value: String) throws -> String {
+        var raw = try accountPayload(value)
+        let testnetVersion: [UInt8] = [0x03, 0x90, 0xa2, 0x41]
+        raw.replaceSubrange(0..<4, with: testnetVersion)
+        let hash = SHA256.hash(data: Data(SHA256.hash(data: Data(raw))))
+        return base58Encode(raw + Array(hash.prefix(4)))
+    }
+
+    /// Parent fingerprint and version are serialization metadata; the account
+    /// public key plus chain code define the non-hardened descendants.
+    static func sameTestnetAccount(_ lhs: String, _ rhs: String) -> Bool {
+        guard let left = try? accountPayload(lhs), let right = try? accountPayload(rhs) else { return false }
+        return left[13..<78] == right[13..<78]
+    }
+
+    private static func accountPayload(_ value: String) throws -> [UInt8] {
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (text.hasPrefix("kpub") || text.hasPrefix("ktub")), text.count <= 128 else {
+            throw KpubQRPayloadError.invalidKpub
+        }
+        var bytes = [Int]() // little-endian base-256
+        for character in text {
+            guard let digit = base58Alphabet.firstIndex(of: character) else { throw KpubQRPayloadError.invalidKpub }
+            var carry = digit
+            for index in bytes.indices {
+                carry += bytes[index] * 58
+                bytes[index] = carry & 255
+                carry >>= 8
+            }
+            while carry > 0 { bytes.append(carry & 255); carry >>= 8 }
+        }
+        let decoded = Array(repeating: UInt8(0), count: text.prefix(while: { $0 == "1" }).count)
+            + bytes.reversed().map { UInt8($0) }
+        guard decoded.count == 82 else { throw KpubQRPayloadError.invalidKpub }
+        let raw = Array(decoded.prefix(78))
+        let checksum = SHA256.hash(data: Data(SHA256.hash(data: Data(raw))))
+        let testnetVersion: [UInt8] = [0x03, 0x90, 0xa2, 0x41]
+        guard Array(decoded.suffix(4)) == Array(checksum.prefix(4)),
+              Array(raw.prefix(4)) == kpubVersion || Array(raw.prefix(4)) == testnetVersion,
+              raw[4] == 3, Array(raw[9..<13]) == accountZero,
+              raw[45] == 2 || raw[45] == 3 else { throw KpubQRPayloadError.invalidKpub }
+        return raw
+    }
+
     private static func base58Encode<C: Collection>(_ bytes: C) -> String
     where C.Element == UInt8 {
         let input = Array(bytes)
@@ -120,6 +166,12 @@ struct AddWalletView: View {
     @EnvironmentObject private var discoveryPresentation:
         AccountDiscoveryPresentationModel
 
+    private enum TestnetAccountType: String, CaseIterable {
+        case external = "M5Stack Core S3"
+        case local = "Hot Wallet"
+        case tangem = "Tangem"
+    }
+    @State private var testnetAccountType: TestnetAccountType = .external
     @State private var walletName = ""
     @State private var kpub = ""
     @State private var isImporting = false
@@ -142,7 +194,18 @@ struct AddWalletView: View {
     var body: some View {
         NavigationStack {
             Form {
-                if preferences.network == .testnet10 {
+                Section {
+                    Picker("Signing", selection: $testnetAccountType) {
+                        if preferences.network == .testnet10 {
+                            ForEach(TestnetAccountType.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        } else {
+                            Text(TestnetAccountType.external.rawValue).tag(TestnetAccountType.external)
+                            Text("Tangem").tag(TestnetAccountType.tangem)
+                        }
+                    }
+                    .disabled(isImporting)
+                }
+                if preferences.network == .testnet10 && testnetAccountType == .local {
                     Section("Testnet 10 Account") {
                         TextField("Account name", text: $walletName)
                         Button("Generate 12-word wallet") {
@@ -166,22 +229,29 @@ struct AddWalletView: View {
                 Section("Account") {
                     TextField("Account name", text: $walletName)
 
-                    TextField("Paste kpub", text: $kpub, axis: .vertical)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .lineLimit(4...8)
+                    if usesTangemImport {
+                        Button { importTangemAccount() } label: {
+                            Label("Scan Tangem Card", systemImage: "wave.3.right")
+                        }
+                        .disabled(!canImportTangem)
+                    } else {
+                        TextField("Paste kpub", text: $kpub, axis: .vertical)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .lineLimit(4...8)
 
-                    Button {
-                        isShowingScanner = true
-                    } label: {
-                        Label("Scan kpub", systemImage: "qrcode.viewfinder")
+                        Button { isShowingScanner = true } label: {
+                            Label("Scan kpub", systemImage: "qrcode.viewfinder")
+                        }
                     }
                 }
 
+                if preferences.network == .mainnet && !usesTangemImport {
                 Text("KasSigner stores watch-only public wallet data. It never requests or stores the seed phrase or private keys.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .listRowBackground(Color.clear)
+                }
                 }
 
                 if let errorMessage {
@@ -195,7 +265,7 @@ struct AddWalletView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
-                        .disabled(preferences.network == .testnet10 && isImporting)
+                        .disabled((preferences.network == .testnet10 || usesTangemImport) && isImporting)
                 }
                 ToolbarItem(placement: .principal) {
                     Text("Add Account")
@@ -203,7 +273,7 @@ struct AddWalletView: View {
                         .foregroundStyle(teal)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    if preferences.network == .mainnet {
+                    if usesPublicImport {
                         Button("Import") { importWallet() }
                             .disabled(!canImport)
                     }
@@ -247,7 +317,7 @@ struct AddWalletView: View {
                 Text("This KasSigner account is already on this iPhone.")
             }
             .overlay {
-                if isImporting && preferences.network == .mainnet {
+                if isImporting && usesPublicImport {
                     AccountDiscoveryLoadingView(
                         progress: discoveryPresentation.progress,
                         detail: discoveryPresentation.detail
@@ -325,8 +395,20 @@ struct AddWalletView: View {
                 .interactiveDismissDisabled(testnetImport.isRunning || testnetImport.needsSeedCleanup)
             }
         }
-        .interactiveDismissDisabled(preferences.network == .testnet10 && (isImporting || testnetImport.isRunning))
+        .interactiveDismissDisabled((preferences.network == .testnet10 || usesTangemImport) && (isImporting || testnetImport.isRunning))
         .tint(teal)
+    }
+
+    private var usesTangemImport: Bool {
+        testnetAccountType == .tangem
+    }
+
+    private var canImportTangem: Bool {
+        usesTangemImport && !isImporting && !walletName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var usesPublicImport: Bool {
+        !usesTangemImport && (preferences.network == .mainnet || testnetAccountType == .external)
     }
 
     private var canImport: Bool {
@@ -425,6 +507,7 @@ struct AddWalletView: View {
         isProcessingScan = true
         defer { isProcessingScan = false }
 
+        let network = preferences.network
         do {
             if value.hasPrefix("KSBIN:") {
                 let frameHex = String(value.dropFirst("KSBIN:".count))
@@ -437,7 +520,7 @@ struct AddWalletView: View {
                     let canonicalKpub = try KpubQRPayload.canonicalKpub(
                         from: completedHex
                     )
-                    let imported = try await engine.importKpub(canonicalKpub)
+                    let imported = try await engine.importKpub(canonicalKpub, network: network)
                     kpub = imported.kpub
                     errorMessage = nil
                     scannerFeedback = .accepted
@@ -450,10 +533,10 @@ struct AddWalletView: View {
                 scannerFeedback = .accepted
                 scannerProgressText = "\(progress.count) of \(progress.total) frames received"
             } else {
-                guard value.hasPrefix("kpub") else {
+                guard value.hasPrefix("kpub") || (network == .testnet10 && value.hasPrefix("ktub")) else {
                     throw KpubQRPayloadError.invalidKpub
                 }
-                let imported = try await engine.importKpub(value)
+                let imported = try await engine.importKpub(value, network: network)
                 kpub = imported.kpub
                 errorMessage = nil
                 scannerFeedback = .accepted
@@ -475,43 +558,84 @@ struct AddWalletView: View {
         Task { try? await engine.resetQRDecoder() }
     }
 
+    private func importTangemAccount() {
+        guard canImportTangem else { return }
+        isImporting = true
+        errorMessage = nil
+        // Dismiss the keyboard before Tangem presents its native NFC screens.
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        let network = preferences.network
+        let name = walletName.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task { @MainActor in
+            defer { isImporting = false }
+            do {
+                let profile = try await TangemAccountSetup.importAccount(name: name, network: network)
+                guard usesTangemImport, preferences.network == network else {
+                    throw TangemProofError.message("The account selection changed. Import again.")
+                }
+                if let existing = walletStore.profiles.first(where: {
+                    $0.network == network.rawValue && KpubQRPayload.sameTestnetAccount($0.kpub, profile.kpub)
+                }) {
+                    guard !walletStore.pendingAccountDeletionIDs.contains(existing.id) else {
+                        throw TangemProofError.message("Account cleanup is still pending.")
+                    }
+                    duplicateProfile = existing
+                    return
+                }
+                guard walletStore.add(profile) else { throw TangemProofError.message("Unable to save account.") }
+                dismiss()
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
     private func importWallet() {
+        guard canImport, usesPublicImport else { return }
         isImporting = true
         errorMessage = nil
         discoveryPresentation.start()
-
+        let network = preferences.network
         let cleanedName = walletName.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedKpub = kpub.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        Task {
+        Task { @MainActor in
+            defer { isImporting = false }
             do {
-                let imported = try await engine.importKpub(cleanedKpub)
-
-                if let existingProfile = walletStore.profiles.first(where: {
-                    $0.network == "mainnet" && $0.kpub == imported.kpub
-                }) {
-                    discoveryPresentation.cancel()
-                    duplicateProfile = existingProfile
-                    isImporting = false
-                    return
+                let imported = try await engine.importKpub(cleanedKpub, network: network)
+                guard preferences.network == network, usesPublicImport else {
+                    throw KasSignerEngine.EngineError.javascript("The network changed. Import the account again.")
                 }
-
-                walletStore.beginPendingImport(
-                    WalletProfile(
-                        name: cleanedName,
-                        kpub: imported.kpub,
-                        receiveAddresses: imported.receiveAddresses,
-                        changeAddresses: imported.changeAddresses,
-                        requiresInitialDiscovery: true,
-                        requiresInitialHistorySync: true
-                    )
-                )
-                dismiss()
+                if let existing = walletStore.profiles.first(where: {
+                    guard $0.network == network.rawValue else { return false }
+                    return $0.kpub == imported.kpub || (network == .testnet10
+                        && KpubQRPayload.sameTestnetAccount($0.kpub, imported.kpub))
+                }) {
+                    guard !walletStore.pendingAccountDeletionIDs.contains(existing.id) else {
+                        throw KasSignerEngine.EngineError.javascript("Account cleanup is still pending. Reopen the app before importing this account again.")
+                    }
+                    if network == .mainnet || !existing.requiresTestnetVaultRecovery {
+                        discoveryPresentation.cancel()
+                        duplicateProfile = existing
+                        return
+                    }
+                }
+                if network == .testnet10 {
+                    let complete = await testnetImport.finishPublic(result: imported, name: cleanedName,
+                        walletStore: walletStore,
+                        reassociateVaults: { protectedVaultStore.reassociateVaults(to: $0) },
+                        recoverLegacyVaults: { profile in
+                            _ = try await protectedVaultStore.recoverLegacyOrphanedVaults(to: profile,
+                                knownProfileIDs: Set(walletStore.profiles.map(\.id)), engine: engine)
+                        })
+                    discoveryPresentation.cancel()
+                    guard complete else { errorMessage = testnetImport.errorMessage; return }
+                    clearTestnetImportDraft()
+                } else {
+                    walletStore.beginPendingImport(try imported.publicProfile(name: cleanedName, network: network))
+                    dismiss()
+                }
             } catch {
                 discoveryPresentation.cancel()
                 errorMessage = error.localizedDescription
             }
-            isImporting = false
         }
     }
 }
