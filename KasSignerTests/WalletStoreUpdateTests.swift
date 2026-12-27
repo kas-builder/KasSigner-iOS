@@ -1367,6 +1367,9 @@ private final class HistoryRequestCounter: @unchecked Sendable {
     func increment(_ key: String) -> Int {
         lock.withLock { values[key, default: 0] += 1; return values[key]! }
     }
+    func value(_ key: String) -> Int {
+        lock.withLock { values[key, default: 0] }
+    }
 }
 
 @MainActor
@@ -2365,7 +2368,7 @@ final class RefreshRequestInterfaceTests: XCTestCase {
                 XCTAssertEqual(request.url?.host, network == .mainnet ? "api.kaspa.org" : "api-tn10.kaspa.org")
                 return (200, try JSONSerialization.data(withJSONObject: [["address": address, "active": false]]))
             }
-            let request = WalletSyncService.RefreshRequest(reason: .historyScreen, work: [.transactionHistory], force: false)
+            let request = WalletSyncService.RefreshRequest(reason: .historyScreen, work: [.transactionHistory], force: false, historyMode: .full)
             let completed = await service.refresh(request, profile: profile,
                 walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
             XCTAssertEqual(completed[.transactionHistory], .completed)
@@ -2376,7 +2379,7 @@ final class RefreshRequestInterfaceTests: XCTestCase {
                 walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
             XCTAssertEqual(throttled[.transactionHistory], .unchanged)
             TestnetActivityFixtureProtocol.install { _ in (403, Data()) }
-            let failed = await service.refresh(.init(reason: .manual, work: [.transactionHistory], forceTransactionHistory: true),
+            let failed = await service.refresh(.init(reason: .manual, work: [.transactionHistory], forceTransactionHistory: true, historyMode: .full),
                 profile: profile, walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
             guard case .failed(let message) = failed[.transactionHistory] else {
                 XCTFail("Expected the history worker's error"); continue
@@ -2477,18 +2480,58 @@ final class RefreshRequestInterfaceTests: XCTestCase {
         XCTAssertEqual(service.state, .idle)
     }
 
-    func testHistoricalCoverageRequestKeepsItsExistingCooldown() async {
-        let fixture = RefreshScopeOneFixture()
-        defer { fixture.cleanup() }
-        let profile = WalletProfile(name: "Coverage", kpub: "request-coverage", lastHistoricalDiscoveryAt: Date())
-        XCTAssertTrue(fixture.wallet.add(profile))
-        let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true })
-        let result = await service.refresh(.init(reason: .scheduled, work: [.historicalAddresses], force: false),
-            profile: profile, walletStore: fixture.wallet, engine: KasSignerEngine(), preferences: fixture.preferences)
-        XCTAssertEqual(result[.historicalAddresses], .unchanged)
-        XCTAssertEqual(result[.wallet], .notRequested)
-        XCTAssertEqual(service.state, .idle)
+    func testRoutineRefreshCannotStartHistoricalCoverageOnEitherNetwork() async {
+        for network in [KaspaNetwork.mainnet, .testnet10] {
+            let fixture = RefreshScopeOneFixture()
+            defer { fixture.cleanup() }
+            fixture.preferences.network = network
+            let profile = WalletProfile(name: "Coverage", kpub: "request-coverage", network: network.rawValue)
+            XCTAssertTrue(fixture.wallet.add(profile))
+            let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true })
+            defer { service.reset() }
+            for reason in [WalletSyncService.RefreshReason.activation, .scheduled, .connectivityRestored,
+                           .liveNotification, .postBroadcast, .nodeSettingsChanged, .historyScreen] {
+                let result = await service.refresh(.init(reason: reason, work: [.historicalAddresses]),
+                    profile: profile, walletStore: fixture.wallet, engine: KasSignerEngine(), preferences: fixture.preferences)
+                XCTAssertEqual(result[.historicalAddresses], .notRequested)
+                XCTAssertEqual(result[.wallet], .notRequested)
+                XCTAssertFalse(service.isCheckingHistoricalAddresses)
+                XCTAssertNil(service.historicalDiscoveryError)
+                XCTAssertNil(fixture.wallet.selectedProfile?.lastHistoricalDiscoveryAt)
+            }
+        }
     }
+
+    func testDeepDiscoveryRemainsAvailableForExplicitRequestsAndImports() {
+        for reason in [WalletSyncService.RefreshReason.manual, .importRetry, .historicalDiscovery] {
+            XCTAssertTrue(reason.permitsDeepDiscovery)
+        }
+        for network in [KaspaNetwork.mainnet, .testnet10] {
+            let fixture = RefreshScopeOneFixture()
+            defer { fixture.cleanup() }
+            fixture.preferences.network = network
+            var profile = WalletProfile(name: "Import", kpub: "import-coverage", network: network.rawValue)
+            profile.requiresInitialDiscovery = true
+            XCTAssertTrue(fixture.wallet.add(profile))
+            let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { false })
+            service.preload(profile: profile)
+            let context = service.refreshContext(profile: profile, preferences: fixture.preferences)
+            XCTAssertNotNil(context)
+            if let context {
+                var policy = WalletSyncService.ActivationRefreshPolicy()
+                XCTAssertEqual(policy.request(profile: profile, context: context).addressDiscoveryPolicy, .comprehensive)
+                profile.requiresInitialDiscovery = false
+                XCTAssertEqual(policy.request(profile: profile, context: context).addressDiscoveryPolicy, .lightweight)
+                let reconnect = policy.request(profile: profile, context: context, reconnecting: true)
+                XCTAssertEqual(reconnect.reason, .connectivityRestored)
+                XCTAssertTrue(reconnect.force)
+                XCTAssertTrue(reconnect.reason.needsFreshPass)
+                XCTAssertFalse(reconnect.forceTransactionHistory)
+                XCTAssertEqual(reconnect.addressDiscoveryPolicy, .lightweight)
+            }
+        }
+    }
+
 }
 
 @MainActor
@@ -2807,24 +2850,24 @@ final class RefreshCoalescingTests: XCTestCase {
         var initialFinished = false
         let initial = Task {
             let result = await service.refresh(.init(reason: .historyScreen, work: [.transactionHistory],
-                forceTransactionHistory: true, keepTransactionProgressThroughReconciliation: true),
+                forceTransactionHistory: true, keepTransactionProgressThroughReconciliation: true, historyMode: .full),
                 profile: profile, walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences)
             initialFinished = true
             return result
         }
         try await waitUntil { gate.count == 1 }
         let shared = Task { await service.refresh(.init(reason: .historyScreen, work: [.transactionHistory],
-            forceTransactionHistory: true, keepTransactionProgressThroughReconciliation: true),
+            forceTransactionHistory: true, keepTransactionProgressThroughReconciliation: true, historyMode: .full),
             profile: profile, walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
         var expanded = profile
         let additionalAddress = "kaspa:qadditionalhistory"
         expanded.receiveAddresses.append(additionalAddress)
         let expandedProfile = expanded
         let manual = Task { await service.refresh(.init(reason: .manual, work: [.transactionHistory],
-            forceTransactionHistory: true, keepTransactionProgressThroughReconciliation: true),
+            forceTransactionHistory: true, keepTransactionProgressThroughReconciliation: true, historyMode: .full),
             profile: expandedProfile, walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
         let olderProfileRequest = Task { await service.refresh(.init(reason: .manual, work: [.transactionHistory],
-            forceTransactionHistory: true, keepTransactionProgressThroughReconciliation: true),
+            forceTransactionHistory: true, keepTransactionProgressThroughReconciliation: true, historyMode: .full),
             profile: profile, walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
         try await Task.sleep(for: .milliseconds(20))
         XCTAssertEqual(gate.count, 1)
@@ -2944,7 +2987,7 @@ extension RefreshCoalescingTests {
             let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true }, historyClient: client)
             defer { service.reset(); RefreshScopeOneProtocol.install(nil); fixture.cleanup() }
             let engine = KasSignerEngine()
-            let request = WalletSyncService.RefreshRequest(reason: .historyScreen, work: [.transactionHistory], force: false)
+            let request = WalletSyncService.RefreshRequest(reason: .historyScreen, work: [.transactionHistory], force: false, historyMode: .full)
             let old = Task { await service.refresh(request, profile: a,
                 walletStore: fixture.wallet, engine: engine, preferences: fixture.preferences) }
             try await waitUntil { gate.count == 1 }
@@ -2977,7 +3020,7 @@ extension RefreshCoalescingTests {
         let client = TransactionHistoryClient(session: URLSession(configuration: configuration), pause: { _ in })
         let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true }, historyClient: client)
         defer { service.reset(); TestnetActivityFixtureProtocol.install(nil); fixture.cleanup() }
-        let request = WalletSyncService.RefreshRequest(reason: .historyScreen, work: [.transactionHistory], force: false)
+        let request = WalletSyncService.RefreshRequest(reason: .historyScreen, work: [.transactionHistory], force: false, historyMode: .full)
         let engine = KasSignerEngine()
         TestnetActivityFixtureProtocol.install { _ in throw URLError(.cancelled) }
         let canceled = await service.refresh(request, profile: a,
@@ -3441,5 +3484,166 @@ private final class AccountOrderFileManager: FileManager, @unchecked Sendable {
         manager.failWrites = false
         let reloaded = WalletStore(protectedStorage: storage, defaults: defaults)
         XCTAssertEqual(reloaded.profiles, [first, second])
+    }
+}
+
+
+@MainActor
+final class WalletBalanceFastPathTests: XCTestCase {
+    func testManualBalanceReadSkipsDiscoveryFeesAndInitialHistoryOnBothNetworks() async throws {
+        for network in KaspaNetwork.allCases {
+            let fixture = RefreshScopeOneFixture()
+            fixture.preferences.network = network
+            fixture.wallet.activateNetwork(network)
+            let profile = WalletProfile(name: "Balance", kpub: "balance-fixture", network: network.rawValue,
+                receiveAddresses: [network.addressPrefix + "known-receive"],
+                changeAddresses: [network.addressPrefix + "known-change"], requiresInitialHistorySync: true)
+            XCTAssertTrue(fixture.wallet.add(profile))
+            var reads = 0, feeReads = 0
+            let historyReads = HistoryRequestCounter()
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [TestnetActivityFixtureProtocol.self]
+            TestnetActivityFixtureProtocol.install { _ in
+                _ = historyReads.increment("balance-fast-path")
+                return (500, Data())
+            }
+            let client = TransactionHistoryClient(session: URLSession(configuration: configuration), pause: { _ in })
+            let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true }, historyClient: client,
+                walletSync: { queried, _ in
+                    reads += 1
+                    XCTAssertEqual(queried.receiveAddresses, profile.receiveAddresses)
+                    XCTAssertEqual(queried.changeAddresses, profile.changeAddresses)
+                    return WalletSyncPayload(balance: WalletBalanceInfo(totalSompi: 0, totalKas: 0, utxoCount: 0,
+                        fundedAddresses: 0, fundedReceiveIndices: [], fundedChangeIndices: []), utxos: [],
+                        nodeURL: "wss://balance-fixture.invalid", resolverName: "fixture", syncedAt: Date().timeIntervalSince1970)
+                }, feeEstimate: { _ in feeReads += 1; throw URLError(.badServerResponse) })
+            defer { service.reset(); TestnetActivityFixtureProtocol.install(nil); WalletSnapshotCache.shared.remove(profileID: profile.id); fixture.cleanup() }
+            let result = await service.refreshBalance(profile: profile, walletStore: fixture.wallet,
+                engine: KasSignerEngine(), preferences: fixture.preferences)
+            XCTAssertEqual(result, .completed)
+            XCTAssertEqual(service.snapshot?.balance.totalSompi, 0)
+            XCTAssertEqual(service.snapshot?.utxos, [])
+            XCTAssertEqual(reads, 1)
+            XCTAssertEqual(feeReads, 0)
+            XCTAssertEqual(historyReads.value("balance-fast-path"), 0)
+            XCTAssertFalse(service.isCheckingHistoricalAddresses)
+            XCTAssertFalse(service.isRefreshingTransactionHistory)
+            XCTAssertTrue(try XCTUnwrap(fixture.wallet.selectedProfile).requiresInitialHistorySync)
+        }
+    }
+
+    func testUnfinishedImportCannotBeOpenedByBalanceRefresh() async {
+        let fixture = RefreshScopeOneFixture()
+        let profile = WalletProfile(name: "Import", kpub: "pending-balance-fixture", requiresInitialDiscovery: true)
+        XCTAssertTrue(fixture.wallet.add(profile))
+        var reads = 0
+        let service = WalletSyncService(defaults: fixture.defaults, walletSync: { _, _ in
+            reads += 1; throw URLError(.badServerResponse)
+        })
+        defer { service.reset(); fixture.cleanup() }
+        let result = await service.refreshBalance(profile: profile, walletStore: fixture.wallet,
+            engine: KasSignerEngine(), preferences: fixture.preferences)
+        XCTAssertEqual(result, .obsolete)
+        XCTAssertEqual(reads, 0)
+        XCTAssertNil(service.snapshot)
+    }
+}
+
+@MainActor
+final class AutomaticMiningHistoryTests: XCTestCase {
+    func testAutomaticHistoryReadsCoinbaseWithoutRunningWalletLaneOnBothNetworks() async throws {
+        defer { TestnetActivityFixtureProtocol.install(nil) }
+        for network in KaspaNetwork.allCases {
+            let fixture = RefreshScopeOneFixture()
+            defer { fixture.cleanup() }
+            fixture.preferences.network = network
+            fixture.wallet.activateNetwork(network)
+            let address = network.addressPrefix + String(repeating: "q", count: 62)
+            let profile = WalletProfile(name: "Mining", kpub: "automatic-mining", network: network.rawValue,
+                receiveAddresses: [address])
+            XCTAssertTrue(fixture.wallet.add(profile))
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [TestnetActivityFixtureProtocol.self]
+            let client = TransactionHistoryClient(session: URLSession(configuration: config), pause: { _ in })
+            let checkpointStore = TransactionHistoryCheckpointStore(storage: ProtectedWalletStorage(directoryURL: fixture.root))
+            let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true }, historyClient: client,
+                walletSync: { _, _ in XCTFail("History-only work reached the balance lane"); throw URLError(.badServerResponse) },
+                historyCheckpoints: checkpointStore)
+            defer { service.reset(); TransactionGraphCache.shared.remove(profileID: profile.id) }
+            TestnetActivityFixtureProtocol.install { request in
+                XCTAssertEqual(request.url?.host, network == .mainnet ? "api.kaspa.org" : "api-tn10.kaspa.org")
+                XCTAssertTrue(request.url!.path.hasSuffix("full-transactions-page"))
+                return (200, try JSONSerialization.data(withJSONObject: [[
+                    "transaction_id": "mining-reward", "block_time": 10_000,
+                    "is_accepted": true, "accepting_block_blue_score": 100,
+                    "subnetwork_id": IndexedTransaction.coinbaseSubnetworkID, "inputs": NSNull(), "outputs": [["amount": 50_000_000_000, "script_public_key_address": address]]
+                ]]))
+            }
+            let result = await service.refresh(.init(reason: .activation, work: [.transactionHistory]),
+                profile: profile, walletStore: fixture.wallet, engine: KasSignerEngine(), preferences: fixture.preferences)
+            XCTAssertEqual(result[.transactionHistory], .completed)
+            XCTAssertEqual(result[.wallet], .notRequested)
+            XCTAssertNil(service.snapshot)
+            XCTAssertEqual(service.state, .idle)
+            let row = try XCTUnwrap(fixture.wallet.transactions.first { $0.transactionID == "mining-reward" })
+            XCTAssertEqual(row.direction, .received)
+            XCTAssertEqual(row.feeSompi, 0)
+            XCTAssertEqual(row.amountSompi, 50_000_000_000)
+            XCTAssertNotNil(try checkpointStore.load(profile: profile).revision)
+        }
+    }
+
+    func testInitialMiningHistoryDoesNotCompleteAfterOnlyOneBatchOnBothNetworks() async throws {
+        defer { TestnetActivityFixtureProtocol.install(nil) }
+        for network in KaspaNetwork.allCases {
+            let fixture = RefreshScopeOneFixture()
+            defer { fixture.cleanup() }
+            fixture.preferences.network = network
+            fixture.wallet.activateNetwork(network)
+            let address = network.addressPrefix + String(repeating: "q", count: 62)
+            let profile = WalletProfile(name: "Mining import", kpub: "mining-import", network: network.rawValue,
+                receiveAddresses: [address], requiresInitialHistorySync: true)
+            XCTAssertTrue(fixture.wallet.add(profile))
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [TestnetActivityFixtureProtocol.self]
+            let client = TransactionHistoryClient(session: URLSession(configuration: config), pause: { _ in })
+            let checkpoints = TransactionHistoryCheckpointStore(storage: ProtectedWalletStorage(directoryURL: fixture.root))
+            let service = WalletSyncService(defaults: fixture.defaults, networkAvailability: { true }, historyClient: client,
+                historyCheckpoints: checkpoints)
+            defer { service.reset(); TransactionGraphCache.shared.remove(profileID: profile.id) }
+            TestnetActivityFixtureProtocol.install({ request in
+                let before = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "before" }?.value
+                let page = before.flatMap(Int.init).map { 10_000 - $0 + 1 } ?? 0
+                return (200, try JSONSerialization.data(withJSONObject: [[
+                    "transaction_id": "reward-\(page)", "block_time": 10_000 - page,
+                    "is_accepted": true, "subnetwork_id": IndexedTransaction.coinbaseSubnetworkID, "inputs": NSNull(),
+                    "outputs": [["amount": 1000, "script_public_key_address": address]]
+                ]]))
+            }, headers: { request in
+                let before = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "before" }?.value
+                let page = before.flatMap(Int.init).map { 10_000 - $0 + 1 } ?? 0
+                return page < 7 ? ["X-Next-Page-Before": String(10_000 - page)] : [:]
+            })
+            for pass in 0..<2 {
+                service.setHistoryRuntimeActive(true)
+                let latest = try XCTUnwrap(fixture.wallet.selectedProfile)
+                let result = await service.refresh(.init(reason: .activation, work: [.transactionHistory], forceTransactionHistory: true),
+                    profile: latest, walletStore: fixture.wallet, engine: KasSignerEngine(), preferences: fixture.preferences)
+                service.setHistoryRuntimeActive(false)
+                service.completeTransactionHistoryReconciliation(profileID: profile.id, walletStore: fixture.wallet)
+                if pass == 0 {
+                    XCTAssertEqual(result[.transactionHistory], .scheduled)
+                    XCTAssertTrue(fixture.wallet.selectedProfile!.requiresInitialHistorySync)
+                    XCTAssertTrue(service.hasPendingIncrementalHistory)
+                    XCTAssertEqual(service.transactionHistoryProgress?.loadedTransactions, 6)
+                    XCTAssertNotNil(service.transactionHistoryProgress?.fraction)
+                } else {
+                    XCTAssertEqual(result[.transactionHistory], .completed)
+                    XCTAssertFalse(fixture.wallet.selectedProfile!.requiresInitialHistorySync)
+                    XCTAssertFalse(service.hasPendingIncrementalHistory)
+                }
+            }
+            XCTAssertEqual(fixture.wallet.transactions.filter { $0.profileID == profile.id }.count, 8)
+        }
     }
 }

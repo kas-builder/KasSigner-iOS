@@ -178,6 +178,7 @@ enum WalletTransactionStatus: String, Codable, Equatable {
 }
 
 enum WalletConfirmationPresentation: Equatable {
+    case notAccepted
     case checking
     case count(UInt64)
     case confirmed
@@ -205,6 +206,7 @@ struct WalletTransaction: Identifiable, Codable, Equatable {
     let reportedAcceptance: Bool?
     let acceptanceVerification: TransactionAcceptanceVerification?
     let acceptingBlockBlueScore: UInt64?
+    let isCoinbase: Bool
 
     init(
         id: UUID = UUID(),
@@ -220,7 +222,8 @@ struct WalletTransaction: Identifiable, Codable, Equatable {
         acceptingBlockBlueScore: UInt64? = nil,
         isLocallyBroadcast: Bool = false,
         reportedAcceptance: Bool? = nil,
-        acceptanceVerification: TransactionAcceptanceVerification? = nil
+        acceptanceVerification: TransactionAcceptanceVerification? = nil,
+        isCoinbase: Bool = false
     ) {
         self.id = id
         self.profileID = profileID
@@ -236,6 +239,7 @@ struct WalletTransaction: Identifiable, Codable, Equatable {
         self.reportedAcceptance = reportedAcceptance
         self.acceptanceVerification = acceptanceVerification
         self.acceptingBlockBlueScore = acceptingBlockBlueScore
+        self.isCoinbase = isCoinbase
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -253,6 +257,7 @@ struct WalletTransaction: Identifiable, Codable, Equatable {
         case isLocallyBroadcast
         case reportedAcceptance
         case acceptanceVerification
+        case isCoinbase
     }
 
     init(from decoder: Decoder) throws {
@@ -274,6 +279,7 @@ struct WalletTransaction: Identifiable, Codable, Equatable {
         ) ?? (direction == .sent ? .sent : .received)
         reportedAcceptance = try container.decodeIfPresent(Bool.self, forKey: .reportedAcceptance)
         acceptanceVerification = try container.decodeIfPresent(TransactionAcceptanceVerification.self, forKey: .acceptanceVerification)
+        isCoinbase = try container.decodeIfPresent(Bool.self, forKey: .isCoinbase) ?? false
         isLocallyBroadcast = try container.decodeIfPresent(Bool.self, forKey: .isLocallyBroadcast) ?? false
         let decodedStatus = try container.decodeIfPresent(
             WalletTransactionStatus.self,
@@ -300,7 +306,8 @@ struct WalletTransaction: Identifiable, Codable, Equatable {
             status: status,
             acceptingBlockBlueScore: acceptingBlockBlueScore,
             isLocallyBroadcast: isLocallyBroadcast,
-            reportedAcceptance: reportedAcceptance, acceptanceVerification: acceptanceVerification
+            reportedAcceptance: reportedAcceptance, acceptanceVerification: acceptanceVerification,
+            isCoinbase: isCoinbase
         )
     }
 
@@ -328,22 +335,42 @@ struct WalletTransaction: Identifiable, Codable, Equatable {
             status: status,
             acceptingBlockBlueScore: acceptingBlockBlueScore,
             isLocallyBroadcast: isLocallyBroadcast,
-            reportedAcceptance: reportedAcceptance, acceptanceVerification: acceptanceVerification
+            reportedAcceptance: reportedAcceptance, acceptanceVerification: acceptanceVerification,
+            isCoinbase: isCoinbase
         )
+    }
+
+    /// Coinbase records enter ordinary wallet history only after the same
+    /// confirmation threshold used by their Confirmed status is reached.
+    func isVisibleInTransactionHistory(currentBlueScore: UInt64?) -> Bool {
+        guard isCoinbase else { return true }
+        return direction == .received && amountSompi > 0 && reportedAcceptance != false
+            && acceptanceVerification?.accepted != false
+            && confirmationPresentation(currentBlueScore: currentBlueScore) == .confirmed
+    }
+
+    func identifyingCoinbase() -> WalletTransaction {
+        WalletTransaction(id: id, profileID: profileID, transactionID: transactionID,
+            destination: destination, amountSompi: amountSompi, feeSompi: feeSompi,
+            broadcastAt: broadcastAt, direction: direction, kind: kind, status: status,
+            acceptingBlockBlueScore: acceptingBlockBlueScore, isLocallyBroadcast: isLocallyBroadcast,
+            reportedAcceptance: reportedAcceptance, acceptanceVerification: acceptanceVerification,
+            isCoinbase: true)
     }
 
     var requiresAcceptanceResolution: Bool {
         acceptingBlockBlueScore == nil || reportedAcceptance == false
     }
 
-    func verifyingAcceptance(_ accepted: Bool, at date: Date = Date()) -> WalletTransaction {
+    func verifyingAcceptance(_ accepted: Bool, at date: Date = Date(), isCoinbase: Bool? = nil) -> WalletTransaction {
         WalletTransaction(id: id, profileID: profileID, transactionID: transactionID,
             destination: destination, amountSompi: amountSompi, feeSompi: feeSompi,
             broadcastAt: broadcastAt, direction: direction, kind: kind,
             status: accepted ? .confirmed : .checking,
             acceptingBlockBlueScore: accepted ? acceptingBlockBlueScore : nil,
             isLocallyBroadcast: isLocallyBroadcast, reportedAcceptance: accepted,
-            acceptanceVerification: TransactionAcceptanceVerification(accepted: accepted, checkedAt: date))
+            acceptanceVerification: TransactionAcceptanceVerification(accepted: accepted, checkedAt: date),
+            isCoinbase: self.isCoinbase || isCoinbase == true)
     }
 
     /// Preserve known acceptance through incomplete responses. Only a fresh
@@ -361,7 +388,7 @@ struct WalletTransaction: Identifiable, Codable, Equatable {
         if let verification = incoming.acceptanceVerification, !verification.accepted {
             // A negative response may have incomplete monetary details. Retain
             // the last known record while invalidating only its acceptance.
-            return existing.verifyingAcceptance(false, at: verification.checkedAt)
+            return existing.verifyingAcceptance(false, at: verification.checkedAt, isCoinbase: incoming.isCoinbase)
         }
         let score = incoming.acceptingBlockBlueScore ?? existing.acceptingBlockBlueScore
         let accepted = score != nil || incoming.status == .confirmed || existing.status == .confirmed
@@ -374,7 +401,8 @@ struct WalletTransaction: Identifiable, Codable, Equatable {
             direction: incoming.direction, kind: incoming.kind, status: mergedStatus,
             acceptingBlockBlueScore: score, isLocallyBroadcast: local,
             reportedAcceptance: incoming.reportedAcceptance ?? existing.reportedAcceptance,
-            acceptanceVerification: incoming.acceptanceVerification ?? existing.acceptanceVerification)
+            acceptanceVerification: incoming.acceptanceVerification ?? existing.acceptanceVerification,
+            isCoinbase: incoming.isCoinbase || existing.isCoinbase)
     }
 
     /// Disk reload restores absent records and fills missing acceptance, but
@@ -389,7 +417,8 @@ struct WalletTransaction: Identifiable, Codable, Equatable {
             acceptingBlockBlueScore: cached.acceptingBlockBlueScore,
             isLocallyBroadcast: isLocallyBroadcast || cached.isLocallyBroadcast,
             reportedAcceptance: reportedAcceptance ?? cached.reportedAcceptance,
-            acceptanceVerification: cached.acceptanceVerification)
+            acceptanceVerification: cached.acceptanceVerification,
+            isCoinbase: isCoinbase || cached.isCoinbase)
     }
 
     func confirmationCount(currentBlueScore: UInt64?) -> UInt64? {
@@ -404,6 +433,7 @@ struct WalletTransaction: Identifiable, Codable, Equatable {
     func confirmationPresentation(
         currentBlueScore: UInt64?
     ) -> WalletConfirmationPresentation {
+        if isCoinbase, acceptanceVerification?.accepted == false { return .notAccepted }
         guard let count = confirmationCount(currentBlueScore: currentBlueScore) else {
             return .checking
         }
@@ -1306,12 +1336,35 @@ final class WalletStore: ObservableObject {
         return true
     }
 
+    /// Immutable identity upgrade for an existing account history. One linear
+    /// update and one save avoid rewriting a mining archive for every API batch.
+    @discardableResult
+    func identifyCoinbaseTransactions(_ ids: Set<String>, profileID: UUID) -> Bool {
+        guard !ids.isEmpty else { return true }
+        var changed = false
+        transactions = transactions.map { transaction in
+            guard transaction.profileID == profileID, !transaction.isCoinbase,
+                  ids.contains(transaction.transactionID.lowercased()) else { return transaction }
+            changed = true
+            return transaction.identifyingCoinbase()
+        }
+        guard changed else { return true }
+        pendingTransactions = pendingTransactions.map { transaction in
+            guard transaction.profileID == profileID, !transaction.isCoinbase,
+                  ids.contains(transaction.transactionID.lowercased()) else { return transaction }
+            return transaction.identifyingCoinbase()
+        }
+        transactionRevision &+= 1
+        return persistTransactionHistory(profileID: profileID)
+    }
+
+    @discardableResult
     func mergeResolvedTransactions(
         _ resolvedTransactions: [WalletTransaction],
         profileID: UUID,
         acceptanceInvalidationBaselines: [String: WalletTransaction] = [:]
-    ) {
-        guard !resolvedTransactions.isEmpty else { return }
+    ) -> Bool {
+        guard !resolvedTransactions.isEmpty else { return true }
         var updated = transactions
 
         for transaction in resolvedTransactions where transaction.profileID == profileID {
@@ -1335,7 +1388,7 @@ final class WalletStore: ObservableObject {
         pendingTransactions += updated.filter { $0.profileID == profileID && $0.requiresAcceptanceResolution }
         transactions = updated
         transactionRevision &+= 1
-        _ = persistTransactionHistory(profileID: profileID)
+        return persistTransactionHistory(profileID: profileID)
     }
 
     func reloadCachedTransactions(profileID: UUID) {
@@ -1533,6 +1586,16 @@ final class WalletStore: ObservableObject {
         }
 
         cleanup(intent.profileID)
+        let historyProgress = "history-progress-\(intent.network)-\(intent.profileID.uuidString.lowercased()).json"
+        guard protectedStorage.removeAndVerify(fileName: historyProgress) else {
+            accountDeletionRecoveryMessage = "History progress could not be removed. Account cleanup will retry when the app is reopened."
+            return .journalPersistenceFailed
+        }
+        let reconciliation = "targeted-reconciliation-\(intent.network)-\(intent.profileID.uuidString.lowercased()).json"
+        guard protectedStorage.removeAndVerify(fileName: reconciliation) else {
+            accountDeletionRecoveryMessage = "Transaction repair progress could not be removed. Account cleanup will retry when the app is reopened."
+            return .journalPersistenceFailed
+        }
         let remaining = intents.filter { $0.profileID != intent.profileID }
         guard saveDeletionIntents(remaining) else {
             accountDeletionRecoveryMessage = "Account data was removed, but its deletion record could not be cleared. Cleanup will be verified again when the app is reopened."

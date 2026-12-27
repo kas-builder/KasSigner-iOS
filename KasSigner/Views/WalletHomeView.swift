@@ -1206,12 +1206,7 @@ struct WalletHomeView: View {
             .padding()
         }
         .refreshable {
-            async let walletRefresh: Void = refreshSelectedWallet(force: true)
-            async let priceRefresh: Void = priceService.refresh(
-                preferences: preferences,
-                force: true
-            )
-            _ = await (walletRefresh, priceRefresh)
+            await refreshSelectedWallet(force: true)
         }
         .navigationDestination(isPresented: $showingSendFlow) {
             SendTransactionTypeSelectionView(
@@ -1761,37 +1756,16 @@ struct WalletHomeView: View {
 
     private func refreshSelectedWallet(force: Bool) async {
         guard let profile = walletStore.selectedProfile else { return }
-        if !force, syncService.snapshot != nil { return }
-        if profile.isTangemWallet {
-            await syncService.refresh(.init(reason: force ? .manual : .activation, work: [.wallet]),
-                profile: profile, walletStore: walletStore, engine: engine, preferences: preferences)
-            if force {
-                Task { @MainActor in
-                    await syncService.checkHistoricalAddressesIfNeeded(profile: profile, walletStore: walletStore,
-                        engine: engine, preferences: preferences, force: true)
-                    guard walletStore.selectedProfileID == profile.id else { return }
-                    await syncService.refreshTransactionHistory(profile: walletStore.selectedProfile ?? profile,
-                        walletStore: walletStore, force: true)
-                }
-            }
+        if force {
+            _ = await syncService.refreshBalance(profile: profile, walletStore: walletStore,
+                engine: engine, preferences: preferences)
             return
         }
+        guard syncService.snapshot == nil else { return }
         await syncService.refresh(
-            .init(reason: force ? .manual : .activation),
-            profile: profile,
-            walletStore: walletStore,
-            engine: engine,
-            preferences: preferences
+            .init(reason: .activation, work: profile.isTangemWallet ? [.wallet] : [.wallet, .transactionHistory]),
+            profile: profile, walletStore: walletStore, engine: engine, preferences: preferences
         )
-        if force {
-            await syncService.refresh(
-                .init(reason: .manual, work: [.historicalAddresses]),
-                profile: profile,
-                walletStore: walletStore,
-                engine: engine,
-                preferences: preferences
-            )
-        }
     }
 
     private func historicalCoverageMessage(for profile: WalletProfile) -> String? {

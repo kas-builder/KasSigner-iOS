@@ -284,6 +284,24 @@ final class UTXOCoinControlStore: ObservableObject {
         _ = commit(updated)
     }
 
+    /// Mark the selected wallet's current outputs atomically, including outputs
+    /// hidden by a display filter. Other metadata and spent-output badges stay intact.
+    @discardableResult
+    func setKYCStatus(_ status: UTXOKYCStatus?, for utxos: [WalletUTXO], profile: WalletProfile) -> Bool {
+        guard storageAvailable, activeProfile?.id == profile.id,
+              activeProfile?.stableIdentity == profile.stableIdentity else { return false }
+        guard !utxos.isEmpty else { return true }
+        var updated = metadata
+        for utxo in utxos {
+            let key = normalized(utxo.id)
+            if let status { updated.kycStatuses[key] = status }
+            else { updated.kycStatuses.removeValue(forKey: key) }
+            updated.knownUTXOIDs.insert(key)
+        }
+        guard updated.kycStatuses != metadata.kycStatuses || updated.knownUTXOIDs != metadata.knownUTXOIDs else { return true }
+        return commit(updated)
+    }
+
     func applyDefaultKYCStatus(to utxos: [WalletUTXO], defaultStatus: UTXOKYCStatus?) {
         guard storageAvailable, activeProfile != nil else { return }
         let currentIDs = Set(utxos.map { normalized($0.id) })

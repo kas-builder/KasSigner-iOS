@@ -106,75 +106,207 @@ private enum AddressUsageError: Error {
     case invalidTransactionCount
 }
 
-actor AddressUsageChecker {
+@MainActor
+final class AddressUsageChecker: ObservableObject {
     static let shared = AddressUsageChecker()
 
     private struct CacheEntry {
         let status: AddressUsageStatus
         let checkedAt: Date
     }
-
-    private let freshCacheLifetime: TimeInterval = 30
-    private var cachedStatuses: [String: CacheEntry] = [:]
-    private var inFlight: [String: Task<AddressUsageStatus, Error>] = [:]
+    private struct Query {
+        let id: UUID
+        let isCount: Bool
+        let task: Task<AddressUsageStatus, Error>
+    }
+    private static let usedFileName = "verified-address-usage-v1.json"
+    @Published private var verifiedUsed = Set<String>()
+    @Published private var cachedStatuses: [String: CacheEntry] = [:]
+    private var loadedUsed = false
+    private var needsSave = false
+    private var inFlight: [String: Query] = [:]
+    private var countRequests = 0
+    private var countWaiters: [CheckedContinuation<Void, Never>] = []
     private let session: URLSession
+    private let storage: ProtectedWalletStorage
+    private let now: () -> Date
+    private let activityLookup: ([String]) async throws -> Set<String>
 
-    init(session: URLSession = .shared) { self.session = session }
-
-    func status(
-        for address: String,
-        forceRefresh: Bool = false
-    ) async throws -> AddressUsageStatus {
-        if !forceRefresh, let cachedEntry = cachedStatuses[address] {
-            if cachedEntry.status == .used
-                || Date().timeIntervalSince(cachedEntry.checkedAt) < freshCacheLifetime {
-                return cachedEntry.status
+    init(session: URLSession = .shared, storage: ProtectedWalletStorage = .shared,
+         now: @escaping () -> Date = Date.init,
+         activityLookup: (([String]) async throws -> Set<String>)? = nil) {
+        self.session = session
+        self.storage = storage
+        self.now = now
+        self.activityLookup = activityLookup ?? { addresses in
+            if addresses.first?.hasPrefix("kaspatest:") == true {
+                return try await Testnet10AddressActivityClient(session: session).activeAddresses(in: addresses)
             }
+            return try await TransactionHistoryClient(session: session).activeAddresses(in: addresses)
         }
+        // A locked/unreadable file is retried before any API result can be used.
+        try? loadUsed()
+    }
 
-        if let pending = inFlight[address] {
-            return try await pending.value
+    private func normalized(_ address: String) -> String {
+        address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private func loadUsed() throws {
+        guard !loadedUsed else { return }
+        let saved = try storage.loadIfPresent([String].self, fileName: Self.usedFileName) ?? []
+        verifiedUsed.formUnion(saved.map(normalized))
+        loadedUsed = true
+    }
+
+    private func saveUsedIfNeeded() throws {
+        guard needsSave else { return }
+        // Never replace a protected file that could not be read.
+        try loadUsed()
+        try storage.saveVerified(verifiedUsed.sorted(), fileName: Self.usedFileName)
+        needsSave = false
+    }
+
+    func cachedStatus(for address: String) -> AddressUsageStatus? {
+        let key = normalized(address)
+        if verifiedUsed.contains(key) { return .used }
+        guard let cached = cachedStatuses[key] else { return nil }
+        let age = now().timeIntervalSince(cached.checkedAt)
+        return age >= 0 && age < 30 ? cached.status : nil
+    }
+
+    private func validate(_ address: String) throws {
+        guard address.hasPrefix("kaspa:") || address.hasPrefix("kaspatest:") else {
+            throw AddressUsageError.invalidAddress
         }
+    }
 
-        let session = session
-        let pending = Task<AddressUsageStatus, Error> {
-            let apiBase: String
-            if address.hasPrefix("kaspa:") {
-                apiBase = "https://api.kaspa.org"
-            } else if address.hasPrefix("kaspatest:") {
-                apiBase = "https://api-tn10.kaspa.org"
-            } else {
-                throw AddressUsageError.invalidAddress
+    private func acquireCountRequest() async {
+        if countRequests < 4 { countRequests += 1; return }
+        await withCheckedContinuation { countWaiters.append($0) }
+    }
+
+    private func releaseCountRequest() {
+        if countWaiters.isEmpty { countRequests -= 1 }
+        else { countWaiters.removeFirst().resume() }
+    }
+
+    private func startQuery(addresses: [String], isCount: Bool = false,
+                            fetch: @escaping () async throws -> [String: AddressUsageStatus]) {
+        let id = UUID()
+        let work = Task { @MainActor [self] in
+            defer {
+                for address in addresses where inFlight[address]?.id == id {
+                    inFlight.removeValue(forKey: address)
+                }
             }
-
-            let url = URL(string: apiBase)!
-                .appending(path: "addresses")
-                .appending(path: address)
-                .appending(path: "transactions-count")
-
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 10
-            request.cachePolicy = .reloadIgnoringLocalCacheData
-
-            let (data, response) = try await session.data(for: request)
-            guard let httpResponse = response as? HTTPURLResponse,
-                  (200...299).contains(httpResponse.statusCode) else {
+            let values = try await fetch()
+            guard Set(values.keys) == Set(addresses),
+                  values.values.allSatisfy({ $0 == .used || $0 == .fresh || $0 == .unavailable }) else {
                 throw AddressUsageError.invalidResponse
             }
-
-            let result = try JSONDecoder().decode(AddressTransactionCountResponse.self, from: data)
-            guard result.total >= 0 else {
-                throw AddressUsageError.invalidTransactionCount
+            let newlyUsed = Set(values.filter { $0.value == .used }.map(\.key)).subtracting(verifiedUsed)
+            if !newlyUsed.isEmpty {
+                verifiedUsed.formUnion(newlyUsed)
+                needsSave = true
             }
-
-            let status: AddressUsageStatus = result.total == 0 ? .fresh : .used
-            return status
+            var updated = cachedStatuses
+            for address in addresses {
+                // Usage is monotonic even if an older zero-count response arrives later.
+                if verifiedUsed.contains(address) || values[address] == .fresh {
+                    updated[address] = CacheEntry(status: verifiedUsed.contains(address) ? .used : .fresh,
+                                                  checkedAt: now())
+                } else {
+                    // A negative batch result is not proof of an unused address.
+                    updated.removeValue(forKey: address)
+                }
+            }
+            cachedStatuses = updated
+            try saveUsedIfNeeded()
+            return values
         }
-        inFlight[address] = pending
-        defer { inFlight.removeValue(forKey: address) }
-        let status = try await pending.value
-        cachedStatuses[address] = CacheEntry(status: status, checkedAt: Date())
-        return status
+        for address in addresses {
+            let task = Task { @MainActor [self] in
+                do {
+                    let values = try await work.value
+                    return verifiedUsed.contains(address) ? .used : values[address]!
+                } catch {
+                    // Keep positive proof in memory if protected storage is temporarily unavailable.
+                    if verifiedUsed.contains(address) { return .used }
+                    throw error
+                }
+            }
+            inFlight[address] = Query(id: id, isCount: isCount, task: task)
+        }
+    }
+
+    func status(for address: String, forceRefresh: Bool = false) async throws -> AddressUsageStatus {
+        let key = normalized(address)
+        try validate(key)
+        try loadUsed()
+        // Used cannot be refreshed, including through a forced/programmatic request.
+        if verifiedUsed.contains(key) {
+            try? saveUsedIfNeeded()
+            return .used
+        }
+        if !forceRefresh, let cached = cachedStatus(for: key) { return cached }
+        if let pending = inFlight[key], !pending.isCount {
+            // Batch activity may prove Used, but cannot satisfy count verification.
+            _ = try? await pending.task.value
+            if verifiedUsed.contains(key) { return .used }
+            if !forceRefresh, let cached = cachedStatus(for: key) { return cached }
+        }
+        if inFlight[key] == nil {
+            let session = session
+            startQuery(addresses: [key], isCount: true) { [self] in
+                await acquireCountRequest()
+                defer { releaseCountRequest() }
+                let base = key.hasPrefix("kaspatest:") ? "https://api-tn10.kaspa.org" : "https://api.kaspa.org"
+                let url = URL(string: base)!.appending(path: "addresses").appending(path: key)
+                    .appending(path: "transactions-count")
+                var request = URLRequest(url: url)
+                request.timeoutInterval = 10
+                request.cachePolicy = .reloadIgnoringLocalCacheData
+                let (data, response) = try await session.data(for: request)
+                guard let response = response as? HTTPURLResponse, (200...299).contains(response.statusCode) else {
+                    throw AddressUsageError.invalidResponse
+                }
+                let count = try JSONDecoder().decode(AddressTransactionCountResponse.self, from: data)
+                guard count.total >= 0 else { throw AddressUsageError.invalidTransactionCount }
+                return [key: count.total == 0 ? .fresh : .used]
+            }
+        }
+        return try await inFlight[key]!.task.value
+    }
+
+    func statuses(for addresses: [String]) async throws -> [String: AddressUsageStatus] {
+        try loadUsed()
+        try? saveUsedIfNeeded()
+        let keys = Array(Set(addresses.map(normalized))).sorted()
+        for key in keys { try validate(key) }
+        let missing = keys.filter { cachedStatus(for: $0) == nil && inFlight[$0] == nil }
+        // Preserve efficient validated batch lookups, excluding all known Used/Fresh results.
+        for prefix in ["kaspa:", "kaspatest:"] {
+            let candidates = missing.filter { $0.hasPrefix(prefix) }
+            guard !candidates.isEmpty else { continue }
+            let lookup = activityLookup
+            startQuery(addresses: candidates) {
+                let active = Set(try await lookup(candidates).map { $0.lowercased() })
+                guard active.isSubset(of: Set(candidates)) else { throw AddressUsageError.invalidResponse }
+                return Dictionary(uniqueKeysWithValues: candidates.map { ($0, active.contains($0) ? .used : .unavailable) })
+            }
+        }
+        // Capture shared tasks before awaiting, since a completed batch removes its entries.
+        let pending = keys.compactMap { key in inFlight[key].map { (key, $0.task) } }
+        var result = Dictionary(uniqueKeysWithValues: keys.compactMap { key in
+            cachedStatus(for: key).map { (key, $0) }
+        })
+        for (key, task) in pending { result[key] = try await task.value }
+        return result
+    }
+
+    func activeAddresses(in addresses: [String]) async throws -> Set<String> {
+        Set(try await statuses(for: addresses).filter { $0.value == .used }.map(\.key))
     }
 }
 
@@ -183,19 +315,28 @@ actor AddressUsageChecker {
 enum FreshReceiveAddressSelection {
     static func index(in addresses: [String], cachedIndex: Int?,
                       isLocallyUsed: (String) -> Bool,
-                      verifyCached: (String) async throws -> Bool,
+                      verifyCandidate: (String) async throws -> Bool,
                       fetchActive: ([String]) async throws -> Set<String>) async throws -> Int? {
         try Task.checkCancellation()
         guard !addresses.isEmpty else { return nil }
         if let cachedIndex, addresses.indices.contains(cachedIndex),
            !isLocallyUsed(addresses[cachedIndex]),
-           try await verifyCached(addresses[cachedIndex]) {
+           try await verifyCandidate(addresses[cachedIndex]) {
             try Task.checkCancellation()
             return cachedIndex
         }
         let active = Set(try await fetchActive(addresses).map { $0.lowercased() })
         try Task.checkCancellation()
-        return addresses.firstIndex { !active.contains($0.lowercased()) && !isLocallyUsed($0) }
+        for index in addresses.indices {
+            try Task.checkCancellation()
+            let address = addresses[index]
+            guard !active.contains(address.lowercased()), !isLocallyUsed(address) else { continue }
+            if try await verifyCandidate(address) {
+                try Task.checkCancellation()
+                return index
+            }
+        }
+        return nil
     }
 }
 
@@ -208,6 +349,7 @@ private enum AddressChain: String, CaseIterable, Identifiable {
 
 struct ReceiveView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var usageChecker = AddressUsageChecker.shared
     @EnvironmentObject private var syncService: WalletSyncService
     @EnvironmentObject private var walletStore: WalletStore
     @EnvironmentObject private var engine: KasSignerEngine
@@ -222,11 +364,13 @@ struct ReceiveView: View {
     @State private var addressErrorTitle = "Unable to Generate Address"
     @State private var selectedAddressIndex = 0
     @State private var addressUsageStatus: AddressUsageStatus = .checking
+    @State private var addressUsageAddress = ""
     @State private var addressWasManuallySelected = false
     @State private var addressChain: AddressChain = .receive
     @State private var showingChangeAddressWarning = false
     @State private var showingAddressPicker = false
     @State private var freshAddressSelectionID: UUID?
+    @State private var freshSelectionStatus: AddressUsageStatus = .checking
 
     private let context = CIContext()
 
@@ -454,6 +598,11 @@ struct ReceiveView: View {
             addressWasManuallySelected = false
             selectInitialAddress()
         }
+        .onChange(of: showingAddressPicker) { wasShowing, isShowing in
+            if wasShowing && !isShowing {
+                Task { await checkAddressUsage(currentAddress) }
+            }
+        }
         .onChange(of: addressChain) { _, _ in
             addressWasManuallySelected = false
             selectInitialAddress()
@@ -546,9 +695,24 @@ struct ReceiveView: View {
         "\(profile.id.uuidString):\(addressChain.rawValue):\(currentAddresses.count):\(preferences.openToFreshAddress)"
     }
 
+    private var displayedAddressUsageStatus: AddressUsageStatus {
+        let locallyUsed = addressChain == .change
+            ? walletStore.isChangeAddressLocallyUsed(currentAddress, profileID: profile.id)
+            : walletStore.isReceiveAddressLocallyUsed(currentAddress, profileID: profile.id)
+        if locallyUsed || usageChecker.cachedStatus(for: currentAddress) == .used { return .used }
+        if preferences.openToFreshAddress, addressChain == .receive, !addressWasManuallySelected,
+           freshSelectionStatus != .fresh {
+            return freshSelectionStatus
+        }
+        guard addressUsageAddress == currentAddress else {
+            return usageChecker.cachedStatus(for: currentAddress) ?? .checking
+        }
+        return addressUsageStatus
+    }
+
     @ViewBuilder
     private func addressUsageLabel(showsText: Bool) -> some View {
-        switch addressUsageStatus {
+        switch displayedAddressUsageStatus {
         case .checking:
             HStack(spacing: 5) {
                 ProgressView()
@@ -577,32 +741,35 @@ struct ReceiveView: View {
             .accessibilityLabel("Fresh address")
             .accessibilityHint("Checks this address again")
         case .used:
-            Button {
-                Task {
-                    await checkAddressUsage(currentAddress, forceRefresh: true)
-                }
-            } label: {
+            Group {
                 if showsText {
                     Label("Used Address", systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.yellow)
                 } else {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.yellow)
                 }
             }
-            .buttonStyle(.plain)
+            .foregroundStyle(.yellow)
             .accessibilityLabel("Used address")
-            .accessibilityHint("Checks this address again")
         case .unavailable:
-            Group {
+            Button {
+                Task {
+                    if preferences.openToFreshAddress, addressChain == .receive, !addressWasManuallySelected {
+                        await selectOldestFreshAddress(forceRefresh: true)
+                    } else {
+                        await checkAddressUsage(currentAddress, forceRefresh: true)
+                    }
+                }
+            } label: {
                 if showsText {
                     Label("Status Unavailable", systemImage: "questionmark.circle.fill")
                 } else {
                     Image(systemName: "questionmark.circle.fill")
                 }
             }
+            .buttonStyle(.plain)
             .foregroundStyle(.secondary)
             .accessibilityLabel("Address usage status unavailable")
+            .accessibilityHint("Checks this address again")
         }
     }
 
@@ -716,29 +883,30 @@ struct ReceiveView: View {
         guard preferences.openToFreshAddress, addressChain == .receive,
               !addressWasManuallySelected, !addresses.isEmpty else { return }
 
+        freshSelectionStatus = .checking
         let selectionID = UUID()
         freshAddressSelectionID = selectionID
         defer {
             if freshAddressSelectionID == selectionID { freshAddressSelectionID = nil }
         }
         do {
-            let network = activeProfile.network
             let earliestFreshIndex = try await FreshReceiveAddressSelection.index(
                 in: addresses,
                 cachedIndex: forceRefresh ? nil : activeProfile.earliestFreshReceiveIndex,
                 isLocallyUsed: { walletStore.isReceiveAddressLocallyUsed($0, profileID: profile.id) },
-                verifyCached: { try await AddressUsageChecker.shared.status(for: $0) == .fresh },
-                fetchActive: { addresses in
-                    if network == KaspaNetwork.testnet10.rawValue {
-                        return try await Testnet10AddressActivityClient().activeAddresses(in: addresses)
+                verifyCandidate: { try await usageChecker.status(for: $0, forceRefresh: true) == .fresh },
+                fetchActive: { candidates in
+                    let unchecked = candidates.filter {
+                        !walletStore.isReceiveAddressLocallyUsed($0, profileID: profile.id)
                     }
-                    return try await TransactionHistoryClient().activeAddresses(in: addresses)
+                    return try await usageChecker.activeAddresses(in: unchecked)
                 }
             )
             try Task.checkCancellation()
             guard preferences.openToFreshAddress, addressChain == .receive, !addressWasManuallySelected,
                   freshAddressSelectionID == selectionID else { return }
             guard let earliestFreshIndex else {
+                freshSelectionStatus = .used
                 addressUsageStatus = .used
                 return
             }
@@ -747,6 +915,7 @@ struct ReceiveView: View {
                 var updatedProfile = activeProfile
                 updatedProfile.earliestFreshReceiveIndex = earliestFreshIndex
                 guard walletStore.update(updatedProfile) else {
+                    freshSelectionStatus = .unavailable
                     addressErrorTitle = "Unable to Save Address"
                     addressErrorMessage = "KasSigner couldn't save the fresh receive-address choice. Your current address was kept. Please try again."
                     return
@@ -754,6 +923,8 @@ struct ReceiveView: View {
             }
             selectedAddressIndex = earliestFreshIndex
             persistSelectedAddressIndex()
+            addressUsageAddress = currentAddress
+            freshSelectionStatus = .fresh
             addressUsageStatus = .fresh
         } catch is CancellationError {
             return
@@ -761,6 +932,7 @@ struct ReceiveView: View {
             // An unavailable indexer cannot establish freshness. Keep the last choice.
             guard preferences.openToFreshAddress, addressChain == .receive, !addressWasManuallySelected,
                   freshAddressSelectionID == selectionID else { return }
+            freshSelectionStatus = .unavailable
             addressUsageStatus = .unavailable
         }
     }
@@ -775,6 +947,7 @@ struct ReceiveView: View {
             return
         }
 
+        addressUsageAddress = address
         let isLocallyUsed = addressChain == .change
             ? walletStore.isChangeAddressLocallyUsed(address, profileID: profile.id)
             : walletStore.isReceiveAddressLocallyUsed(address, profileID: profile.id)
@@ -783,10 +956,11 @@ struct ReceiveView: View {
             return
         }
 
-        addressUsageStatus = .checking
+        let cached = usageChecker.cachedStatus(for: address)
+        addressUsageStatus = forceRefresh ? .checking : (cached ?? .checking)
 
         do {
-            if !forceRefresh {
+            if !forceRefresh && cached == nil {
                 try await Task.sleep(for: .milliseconds(200))
             }
             let status = try await AddressUsageChecker.shared.status(
@@ -880,6 +1054,7 @@ private struct ReceiveAddressDetailsCard: View {
 }
 
 private struct AddressNavigationPickerView: View {
+    @ObservedObject private var usageChecker = AddressUsageChecker.shared
     @EnvironmentObject private var notificationSettings: NotificationSettings
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var walletStore: WalletStore
@@ -892,7 +1067,7 @@ private struct AddressNavigationPickerView: View {
     @Binding var selectedIndex: Int
     let select: (Int) -> Void
 
-    @State private var historicallyActive: Set<String>?
+    @State private var usageStatuses: [String: AddressUsageStatus]?
     @State private var activityLookupFailed = false
 
     var body: some View {
@@ -925,38 +1100,42 @@ private struct AddressNavigationPickerView: View {
                     Button("Cancel") { dismiss() }
                 }
             }
-            .task(id: addresses.count) {
+            .task(id: addresses) {
                 guard showsAddressStatus else { return }
+                usageStatuses = nil
+                activityLookupFailed = false
                 do {
-                    if addresses.first?.hasPrefix("kaspatest:") == true {
-                        historicallyActive = try await Testnet10AddressActivityClient()
-                            .activeAddresses(in: addresses)
-                    } else {
-                        historicallyActive = try await TransactionHistoryClient()
-                            .activeAddresses(in: addresses)
-                    }
+                    let statuses = try await usageChecker.statuses(for: addresses.filter { !isLocallyUsed($0) })
+                    try Task.checkCancellation()
+                    usageStatuses = statuses
                     activityLookupFailed = false
                 } catch is CancellationError {
                     return
                 } catch {
+                    guard !Task.isCancelled else { return }
                     activityLookupFailed = true
                 }
             }
         }
     }
 
-    private func status(for address: String) -> AddressUsageStatus {
-        let locallyUsed = chain == .receive
+    private func isLocallyUsed(_ address: String) -> Bool {
+        chain == .receive
             ? walletStore.isReceiveAddressLocallyUsed(address, profileID: profileID)
             : walletStore.isChangeAddressLocallyUsed(address, profileID: profileID)
-        if locallyUsed { return .used }
+    }
+
+    private func status(for address: String) -> AddressUsageStatus {
+        if isLocallyUsed(address) { return .used }
+        if let cached = usageChecker.cachedStatus(for: address) { return cached }
         if activityLookupFailed { return .unavailable }
-        guard let historicallyActive else { return .checking }
-        return historicallyActive.contains(address.lowercased()) ? .used : .fresh
+        return usageStatuses?[address.lowercased()] ?? .checking
     }
 }
 
 private struct AddressNavigationSelectionRow: View {
+    @ObservedObject private var usageChecker = AddressUsageChecker.shared
+    @State private var checkedStatus: AddressUsageStatus?
     let chain: AddressChain
     let index: Int
     let address: String
@@ -1011,10 +1190,22 @@ private struct AddressNavigationSelectionRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .task(id: address) {
+            guard showsAddressStatus, status != .used else { return }
+            checkedStatus = .checking
+            do {
+                let verified = try await usageChecker.status(for: address)
+                try Task.checkCancellation()
+                checkedStatus = verified
+            } catch {
+                guard !Task.isCancelled else { return }
+                checkedStatus = .unavailable
+            }
+        }
     }
 
     @ViewBuilder private var statusView: some View {
-        switch status {
+        switch status == .used ? .used : (usageChecker.cachedStatus(for: address) ?? checkedStatus ?? status) {
         case .checking: ProgressView().controlSize(.mini)
         case .fresh: Text("Fresh").foregroundStyle(.green)
         case .used: Text("Used").foregroundStyle(.orange)

@@ -60,6 +60,10 @@ struct ActivityView: View {
                 if walletStore.selectedProfile != nil {
                     ToolbarItem(placement: .topBarTrailing) {
                         Menu {
+                            Button("Check Full History") {
+                                Task { await refreshHistory(force: true, fullHistory: true) }
+                            }
+                            .disabled(syncService.isRefreshingTransactionHistory)
                             Button {
                                 Task { await beginCSVExport() }
                             } label: {
@@ -77,6 +81,9 @@ struct ActivityView: View {
             .task(id: walletStore.selectedProfileID) {
                 guard let profileID = walletStore.selectedProfileID else { return }
                 walletStore.reloadCachedTransactions(profileID: profileID)
+                if let profile = walletStore.selectedProfile {
+                    syncService.scheduleCoinbaseClassification(profile: profile, walletStore: walletStore)
+                }
                 if let profile = walletStore.selectedProfile {
                     await syncService.refresh(
                         .init(reason: .historyScreen, work: [.confirmationScore], force: false),
@@ -138,7 +145,8 @@ struct ActivityView: View {
     }
 
     private var transactions: [WalletTransaction] {
-        cachedTransactions
+        let score = [liveSinkBlueScore, syncService.virtualBlueScore].compactMap { $0 }.max()
+        return cachedTransactions.filter { $0.isVisibleInTransactionHistory(currentBlueScore: score) }
     }
 
     private func refreshCachedTransactions() {
@@ -165,7 +173,7 @@ struct ActivityView: View {
             VStack(spacing: 12) {
                 if isShowingTransactionSync {
                     transactionHistorySyncView
-                } else if let error = walletStore.selectedProfileID.flatMap({ walletStore.transactionPersistenceErrors[$0] }) ?? syncService.transactionHistoryError {
+                } else if let error = walletStore.selectedProfileID.flatMap({ walletStore.transactionPersistenceErrors[$0] }) ?? syncService.transactionHistoryError ?? syncService.targetedReconciliationError {
                     transactionHistoryErrorView(error)
                 }
 
@@ -232,17 +240,13 @@ struct ActivityView: View {
                     .font(.headline)
             }
 
-            if let fraction = syncService.transactionHistoryProgress?.fraction {
-                ProgressView(value: fraction)
-                    .tint(Color(red: 0.20, green: 0.62, blue: 0.57))
-            } else {
-                ProgressView()
-                    .tint(Color(red: 0.20, green: 0.62, blue: 0.57))
-            }
+            ProgressView(value: syncService.transactionHistoryProgress?.fraction ?? 0)
+                .progressViewStyle(.linear)
+                .tint(Color(red: 0.20, green: 0.62, blue: 0.57))
 
             Text(
                 syncService.transactionHistoryProgress?.detail
-                    ?? "Finding active wallet addresses…"
+                    ?? "0 transactions loaded"
             )
             .font(.subheadline)
             .foregroundStyle(.secondary)
@@ -305,7 +309,7 @@ struct ActivityView: View {
         historicalUSDPrices = prices ?? []
     }
 
-    private func refreshHistory(force: Bool) async {
+    private func refreshHistory(force: Bool, fullHistory: Bool = false) async {
         guard let profile = walletStore.selectedProfile else { return }
         if profile.requiresInitialHistorySync {
             await onRetryInitialHistory()
@@ -381,7 +385,7 @@ struct ActivityView: View {
 
         await syncService.refresh(
             .init(reason: force ? .manual : .historyScreen, work: [.transactionHistory],
-                  forceTransactionHistory: force),
+                  forceTransactionHistory: force, historyMode: fullHistory ? .full : .incremental),
             profile: profile,
             walletStore: walletStore,
             engine: engine,
@@ -686,26 +690,30 @@ struct ActivityView: View {
         )
 
         let text: String
+        let color: Color
         switch presentation {
-        case .checking: text = "Checking confirmations…"
-        case .count(let count): text = "\(count) confirmations"
-        case .confirmed: text = "Confirmed"
+        case .notAccepted:
+            text = "Not accepted"
+            color = .red
+        case .checking:
+            text = "Checking confirmations…"
+            color = .secondary
+        case .count(let count):
+            text = "\(count) confirmations"
+            color = .primary
+        case .confirmed:
+            text = "Confirmed"
+            color = Color(red: 0.18, green: 0.68, blue: 0.62)
         }
 
         return Text(text)
             .font(
-                presentation == .confirmed
+                presentation == .confirmed || presentation == .notAccepted
                     ? .body.weight(.semibold)
                     : .subheadline.weight(.regular)
             )
             .monospacedDigit()
-            .foregroundStyle(
-                presentation == .confirmed
-                        ? Color(red: 0.18, green: 0.68, blue: 0.62)
-                        : presentation == .checking
-                            ? Color.secondary
-                            : Color.primary
-            )
+            .foregroundStyle(color)
     }
 
     private func beginEditingLabel(for transaction: WalletTransaction) {
@@ -1117,6 +1125,7 @@ private struct TransactionFlowGraphView: View {
     private let accentColor = Color(red: 0.20, green: 0.62, blue: 0.57)
     private let externalRecipientColor = Color.blue
     private let feeColor = Color.yellow
+    private let coinbaseColor = Color.red
     private let unavailableAddressColor = Color.secondary
     private let maximumVisibleNodes = 6
 
@@ -1145,7 +1154,7 @@ private struct TransactionFlowGraphView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Inputs · \(graph.inputs.count)")
+                Text(graph.isCoinbaseReward ? "Source" : "Inputs · \(graph.inputs.count)")
                 Spacer()
                 Text("Outputs · \(graph.outputs.count)")
             }
@@ -1253,6 +1262,10 @@ private struct TransactionFlowGraphView: View {
 
     private var inputColumn: some View {
         VStack(spacing: 0) {
+            if graph.isCoinbaseReward {
+                graphLabel(title: "Coinbase", amount: nil, subtitle: "Block reward", icon: nil,
+                           alignment: .trailing, semanticColor: showsGraphColors ? coinbaseColor : nil)
+            }
             ForEach(visibleInputs) { input in
                 graphAddressLabel(
                     address: input.address,
@@ -1328,6 +1341,7 @@ private struct TransactionFlowGraphView: View {
     private func graphLabel(
         title: String,
         amount: UInt64?,
+        subtitle: String? = nil,
         icon: String?,
         alignment: HorizontalAlignment,
         semanticColor: Color?
@@ -1352,6 +1366,11 @@ private struct TransactionFlowGraphView: View {
                         .foregroundStyle(semanticColor?.opacity(0.82) ?? Color.secondary)
                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                         .minimumScaleFactor(0.75)
+                } else if let subtitle {
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(semanticColor?.opacity(0.82) ?? Color.secondary)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                 }
             }
             .frame(maxWidth: .infinity, alignment: alignment == .leading ? .leading : .trailing)
@@ -1371,9 +1390,6 @@ private struct TransactionFlowGraphView: View {
                     legendItem("Wallet Owned", color: accentColor)
                     legendItem("External Address", color: externalRecipientColor)
                     legendItem("Transaction Fee", color: feeColor)
-                    if hasUnavailableAddresses {
-                        legendItem("Address Unavailable", color: unavailableAddressColor)
-                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else {
@@ -1382,9 +1398,6 @@ private struct TransactionFlowGraphView: View {
                         legendItem("Wallet Owned", color: accentColor)
                         legendItem("External Address", color: externalRecipientColor)
                         legendItem("Transaction Fee", color: feeColor)
-                        if hasUnavailableAddresses {
-                            legendItem("Address Unavailable", color: unavailableAddressColor)
-                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .center)
 
@@ -1393,12 +1406,7 @@ private struct TransactionFlowGraphView: View {
                             legendItem("Wallet Owned", color: accentColor)
                             legendItem("External Address", color: externalRecipientColor)
                         }
-                        HStack(spacing: 14) {
-                            legendItem("Transaction Fee", color: feeColor)
-                            if hasUnavailableAddresses {
-                                legendItem("Address Unavailable", color: unavailableAddressColor)
-                            }
-                        }
+                        legendItem("Transaction Fee", color: feeColor)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .center)
@@ -1451,6 +1459,13 @@ private struct TransactionFlowGraphView: View {
             let outputEndpointX = centerRightX + curveRunway + labelInset
             let lineColor = Color.secondary.opacity(0.48)
             let lineWidth: CGFloat = 1.25
+            if graph.isCoinbaseReward {
+                var path = Path()
+                path.move(to: CGPoint(x: inputEndpointX, y: centerY))
+                path.addLine(to: CGPoint(x: centerLeftX, y: centerY))
+                let color = showsGraphColors ? coinbaseColor.opacity(0.78) : lineColor
+                context.stroke(path, with: .color(color), lineWidth: lineWidth)
+            }
             let inputCenters = rowCenters(count: visibleInputs.count, height: size.height)
             for (index, input) in visibleInputs.enumerated() {
                 let y = inputCenters[index]

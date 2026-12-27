@@ -264,7 +264,35 @@ struct SettingsView: View {
                                 Text("Derive 20 More")
                             }
                         }
-                        .disabled(isDeriving)
+                        .disabled(isDeriving || syncService.isCheckingHistoricalAddresses)
+                        Button {
+                            Task {
+                                await syncService.refresh(
+                                    .init(reason: .manual, work: [.historicalAddresses]),
+                                    profile: profile, walletStore: walletStore,
+                                    engine: engine, preferences: preferences
+                                )
+                            }
+                        } label: {
+                            HStack {
+                                Text("Check Address Coverage")
+                                Spacer()
+                                if syncService.isCheckingHistoricalAddresses {
+                                    ProgressView()
+                                }
+                            }
+                        }
+                        .disabled(isDeriving || syncService.isCheckingHistoricalAddresses
+                                  || profile.requiresInitialDiscovery || profile.requiresInitialHistorySync)
+                        if let checked = profile.lastHistoricalDiscoveryAt {
+                            LabeledContent("Last checked", value: checked.formatted(date: .abbreviated, time: .shortened))
+                                .foregroundStyle(.secondary)
+                        }
+                        if let error = syncService.historicalDiscoveryError {
+                            Text(error)
+                                .font(.footnote)
+                                .foregroundStyle(.orange)
+                        }
                     } header: {
                         Text("Address Derivation")
                     }
