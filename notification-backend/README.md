@@ -46,6 +46,12 @@ pairing URL (`http://hostname.local:<selected-port>`). Updates stop only the new
 `kassigner-notifications` user service before checking its port; unrelated services
 are never stopped. Setup authenticates `/v1/status` and verifies the backend identity
 before printing a QR, so a failed start cannot produce a misleading pairing screen.
+Setup also validates every status field required by the app before printing a
+pairing code. Authentication, wrong-endpoint, malformed-JSON, schema, and startup
+failures report their specific cause and recovery action. App pairing reports
+whether the setup code or backend response failed, including the schema field;
+it never displays decoder payloads or the token. A failed pairing preserves the
+previous connection. Updating the app is required to display these new errors.
 This initial setup is for a trusted LAN; HTTP pairing/configuration traffic is not
 encrypted. Do not expose this listener directly to the internet.
 For remote management, use your own VPN or an HTTPS reverse proxy. Generate a
@@ -61,7 +67,14 @@ verification remains enabled, and authenticated requests do not follow redirects
 The backend token is stored in iOS Keychain; public configuration uses the app's
 protected storage. No seeds, private keys, or extended public keys are sent.
 
-In **Delivery**, set the ntfy server and topic, save, and send a test notification.
+In **Backend**, set the ntfy server and topic and tap **Save** before connecting.
+Pairing requires a valid locally saved topic. Once paired, use **Send Test Notification**.
+An existing backend topic must match before pairing; conflicting settings never
+replace a working connection silently.
+**Message Format** is at the bottom of **Tracked Addresses**.
+**Disconnect Backend** removes the local pairing and backend URL, clears the topic,
+and restores the default ntfy server. Tracked addresses and notification preferences
+are retained. The Pi continues monitoring its last synchronized configuration.
 Subscribe to that same server/topic in the ntfy app. One topic can receive alerts
 for any number of tracked addresses. This first version uses public-topic delivery;
 ntfy access-token configuration and per-group topics are not implemented yet.

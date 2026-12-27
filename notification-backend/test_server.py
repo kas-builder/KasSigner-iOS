@@ -627,6 +627,40 @@ class BackendTests(unittest.TestCase):
         finally:
             http.shutdown(); http.server_close(); thread.join()
 
+    def test_status_validation_matches_required_and_nested_ios_fields(self):
+        valid = self.backend.status()
+        server.validate_status(valid)
+        cases = [('lastCheck', None), ('nextCheck', 'later'), ('enabled', 1),
+                 ('logs', [{'time': 1, 'message': None}]),
+                 ('addresses', [{'id': 'fixture', 'ready': 'yes'}]),
+                 ('delivery', {'server': 'https://fixture.invalid'}), ('features', [1])]
+        for key, value in cases:
+            with self.subTest(key=key):
+                invalid = dict(valid, **{key: value})
+                with self.assertRaisesRegex(ValueError, key):
+                    server.validate_status(invalid)
+        del valid['revision']
+        with self.assertRaisesRegex(ValueError, 'revision'):
+            server.validate_status(valid)
+
+    def test_readiness_identifies_http_json_and_schema_errors_without_payloads(self):
+        import io
+        for code in (401, 404, 302, 503):
+            with self.subTest(code=code), patch('server.build_opener') as make:
+                make.return_value.open.side_effect = HTTPError('http://fixture/', code, 'fixture', {}, io.BytesIO(b'private-payload'))
+                with self.assertRaisesRegex(RuntimeError, f'HTTP {code}') as failure:
+                    server.wait_ready(8766, 'fixture-token', timeout=0.01)
+                self.assertNotIn('private-payload', str(failure.exception))
+                self.assertNotIn('fixture-token', str(failure.exception))
+        for raw, expected in [(b'<html>private-payload</html>', 'invalid JSON'),
+                              (b'{"service":"kassigner-notifications","version":1}', 'revision'),
+                              (b'null', 'root'), (b'x' * 1_000_001, 'size')]:
+            with self.subTest(expected=expected), patch('server.build_opener') as make:
+                make.return_value.open.return_value = io.BytesIO(raw)
+                with self.assertRaisesRegex(RuntimeError, expected) as failure:
+                    server.wait_ready(8766, 'fixture-token', timeout=0.1)
+                self.assertNotIn('private-payload', str(failure.exception))
+
     def test_shared_message_format_cases(self):
         cases = json.loads(Path(__file__).with_name('test_message_formats.json').read_text())
         for case in cases:

@@ -72,6 +72,13 @@ struct NotificationConfiguration: Codable, Equatable {
     var individualAddressTracking: Bool? = true
     var messageFormat: NotificationMessageFormat?
 
+    var hasValidDelivery: Bool {
+        guard let url = URL(string: ntfyServer), url.scheme == "https", url.host != nil,
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              topic.range(of: "^[A-Za-z0-9_-]{1,64}$", options: .regularExpression) != nil else { return false }
+        return true
+    }
+
     var effectiveMessageFormat: NotificationMessageFormat { messageFormat ?? NotificationMessageFormat() }
 
     func walletNotificationName(for address: NotificationAddress) -> String? {
@@ -413,16 +420,23 @@ final class NotificationBackendClient: ObservableObject {
 
     @discardableResult
     func disconnect(settings: NotificationSettings) -> Bool {
-        let previousURL = settings.configuration.backendURL
-        settings.update { $0.backendURL = "" }
+        let previous = settings.configuration
+        settings.update {
+            $0.backendURL = ""
+            $0.ntfyServer = NotificationConfiguration().ntfyServer
+            $0.topic = ""
+        }
         guard settings.storageError == nil else {
-            error = settings.storageError
+            let failure = settings.storageError
+            // A verified write can fail after writing bytes; retain the old setup.
+            settings.update(forceSave: true) { $0 = previous }
+            error = settings.storageError ?? failure
             return false
         }
         do {
             try credentials.remove()
         } catch {
-            settings.update { $0.backendURL = previousURL }
+            settings.update(forceSave: true) { $0 = previous }
             self.error = Self.message(error)
             return false
         }
@@ -453,9 +467,18 @@ final class NotificationBackendClient: ObservableObject {
     }
 
     static func decodePairingCode(_ code: String) throws -> NotificationBackendPairingCode {
-        let pairing = try JSONDecoder().decode(NotificationBackendPairingCode.self, from: Data(code.utf8))
-        guard pairing.service == "kassigner-notifications", pairing.token.count >= 32,
-              pairing.token.count <= 256 else { throw failure("Invalid setup code.") }
+        let pairing: NotificationBackendPairingCode
+        do {
+            pairing = try JSONDecoder().decode(NotificationBackendPairingCode.self, from: Data(code.utf8))
+        } catch let error as DecodingError {
+            throw decodingFailure(error, source: "Setup code")
+        }
+        guard pairing.service == "kassigner-notifications" else {
+            throw failure("Setup code is for a different service. Copy the complete code printed by KasSigner backend setup.")
+        }
+        guard (32...256).contains(pairing.token.count) else {
+            throw failure("Setup code has an invalid token. Copy the complete code printed below the backend QR.")
+        }
         _ = try validatedURL(pairing.url)
         return pairing
     }
@@ -487,16 +510,33 @@ final class NotificationBackendClient: ObservableObject {
 
     func pair(code: String, settings: NotificationSettings) async {
         guard !busy else { return }
+        guard settings.configuration.hasValidDelivery else {
+            error = "Save an ntfy server and topic before connecting the backend."
+            return
+        }
         busy = true
         let generation = connectionGeneration
         defer { if generation == connectionGeneration { busy = false } }
         do {
             let pairing = try Self.decodePairingCode(code)
+            let intendedDelivery = NotificationDeliveryDestination(
+                server: settings.configuration.ntfyServer.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
+                topic: settings.configuration.topic)
             // Verify before replacing a working pairing.
             let checked: NotificationBackendStatus = try await request("v1/status", method: "GET",
                 configuration: { var c = settings.configuration; c.backendURL = pairing.url; return c }(),
                 overrideToken: pairing.token)
             guard generation == connectionGeneration else { return }
+            guard settings.configuration.hasValidDelivery,
+                  intendedDelivery == NotificationDeliveryDestination(
+                    server: settings.configuration.ntfyServer.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
+                    topic: settings.configuration.topic) else {
+                throw Self.failure("Ntfy settings changed while connecting. Save the intended topic and connect again.")
+            }
+            if let delivery = checked.delivery, !delivery.topic.isEmpty,
+               delivery != intendedDelivery {
+                throw Self.failure("Ntfy settings do not match this backend. Enter its existing server and topic, save, then connect again.")
+            }
             let previousURL = settings.configuration.backendURL
             // A saved URL can outlive its device-only credential after restore.
             let previousToken = try? credentials.read()
@@ -597,7 +637,7 @@ final class NotificationBackendClient: ObservableObject {
             }
             if let delivery = response.delivery,
                delivery.topic != config.topic || delivery.server != config.ntfyServer.trimmingCharacters(in: CharacterSet(charactersIn: "/")) {
-                throw Self.failure("Backend delivery settings do not match. Open Delivery and save the intended topic again.")
+                throw Self.failure("Backend delivery settings do not match. Open Backend and save the intended topic again.")
             }
             error = nil
             if isSync {
@@ -623,15 +663,61 @@ final class NotificationBackendClient: ObservableObject {
             throw Self.failure("Invalid backend response.")
         }
         guard http.statusCode == 200 else {
-            throw Self.failure((try? JSONDecoder().decode(NotificationBackendFailure.self, from: data).error)
-                ?? "Backend returned HTTP \(http.statusCode).")
+            let recovery: String
+            switch http.statusCode {
+            case 401: recovery = "Backend rejected the pairing token. Generate a current setup code on the server and pair again."
+            case 404: recovery = "Backend endpoint not found (HTTP 404). Use the URL and port from the current setup code."
+            case 300..<400: recovery = "Backend redirected the request (HTTP \(http.statusCode)). Pair using its final URL; authenticated redirects are disabled."
+            default:
+                recovery = "Backend returned HTTP \(http.statusCode). " +
+                    ((try? JSONDecoder().decode(NotificationBackendFailure.self, from: data).error)
+                        .map { $0.replacingOccurrences(of: "Open Delivery", with: "Open Backend") }
+                     ?? "Check the notification service on the server and retry.")
+            }
+            throw Self.failure(recovery)
         }
-        let result = try JSONDecoder().decode(Value.self, from: data)
+        if let type = http.value(forHTTPHeaderField: "Content-Type"),
+           type.lowercased().contains("text/html") {
+            throw Self.failure("Backend returned HTML instead of JSON. Check the server URL and port; rerun backend setup.")
+        }
+        let result: Value
+        do {
+            result = try JSONDecoder().decode(Value.self, from: data)
+        } catch let error as DecodingError {
+            throw Self.decodingFailure(error, source: "Backend response")
+        }
         if let status = result as? NotificationBackendStatus,
            status.service != "kassigner-notifications" || status.version != 1 {
-            throw Self.failure("This backend version is not supported.")
+            throw Self.failure("Unsupported backend service or version. Rerun the current backend setup command on the server.")
         }
         return result
+    }
+
+    private static func decodingFailure(_ error: DecodingError, source: String) -> NSError {
+        let path: [CodingKey]
+        let problem: String
+        switch error {
+        case .keyNotFound(let key, let context): path = context.codingPath + [key]; problem = "is missing"
+        case .typeMismatch(_, let context): path = context.codingPath; problem = "has the wrong type"
+        case .valueNotFound(_, let context): path = context.codingPath; problem = "is null"
+        case .dataCorrupted(let context): path = context.codingPath; problem = "is invalid"
+        @unknown default: path = []; problem = "is invalid"
+        }
+        // Report schema locations only, never payloads or decoder debug descriptions.
+        let known = Set(["service", "url", "token", "version", "revision", "enabled", "lastCheck",
+                         "nextCheck", "error", "pending", "logs", "time", "message", "features",
+                         "addresses", "id", "ready", "deliveryError", "delivery", "server", "topic"])
+        let location = path.map { key in
+            key.intValue.map { "[\($0)]" } ?? (known.contains(key.stringValue) ? key.stringValue : "field")
+        }.joined(separator: ".")
+        let recovery = source == "Setup code"
+            ? "Paste the complete JSON code printed below the QR, from { through }."
+            : "Rerun the current backend setup command on the server."
+        let rootProblem: String
+        if case .dataCorrupted = error { rootProblem = "is not valid JSON" }
+        else { rootProblem = "must be a JSON object with the required fields" }
+        let detail = location.isEmpty ? rootProblem : "field \(location) \(problem)"
+        return failure("\(source) \(detail). \(recovery)")
     }
 
     private static func failure(_ message: String) -> NSError {
@@ -645,7 +731,7 @@ final class NotificationBackendClient: ObservableObject {
             default: return "Connection failed. Check the server URL and Local Network access in iOS Settings."
             }
         }
-        if error is DecodingError { return "Invalid backend response or setup code." }
+        if error is DecodingError { return "Backend data could not be decoded. Rerun backend setup and use its complete setup code." }
         return error.localizedDescription
     }
 }

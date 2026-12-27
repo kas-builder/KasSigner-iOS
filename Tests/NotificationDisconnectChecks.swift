@@ -29,6 +29,8 @@ final class BackendStatusProtocol: URLProtocol, @unchecked Sendable {
     private static var failNext = false
     private static var method = ""
     private static var statusBody: String?
+    private static var httpStatus = 200
+    static func setHTTPStatus(_ code: Int) { lock.lock(); httpStatus = code; lock.unlock() }
     static func setStatusBody(_ body: String?) { lock.lock(); statusBody = body; lock.unlock() }
     static var lastMethod: String { lock.lock(); defer { lock.unlock() }; return method }
     static func failNextRequest() { lock.lock(); failNext = true; lock.unlock() }
@@ -41,13 +43,14 @@ final class BackendStatusProtocol: URLProtocol, @unchecked Sendable {
         let fails = Self.failNext; Self.failNext = false
         Self.method = request.httpMethod ?? "GET"
         let statusBody = Self.statusBody
+        let httpStatus = Self.httpStatus
         Self.lock.unlock()
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.work?.isCancelled == false else { return }
             let body = Data((statusBody ?? """
             {"service":"kassigner-notifications","version":1,"features":["message-format","compact-messages","wallet-names"],"revision":1,"enabled":false,"lastCheck":0,"nextCheck":0,"error":null,"pending":0,"logs":[]}
             """).utf8)
-            let response = HTTPURLResponse(url: self.request.url!, statusCode: fails ? 503 : 200,
+            let response = HTTPURLResponse(url: self.request.url!, statusCode: fails ? 503 : httpStatus,
                 httpVersion: nil, headerFields: ["Content-Type":"application/json"])!
             self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             self.client?.urlProtocol(self, didLoad: body)
@@ -84,7 +87,7 @@ final class PairingFailureFileManager: FileManager, @unchecked Sendable {
             let storage = ProtectedWalletStorage(fileManager: manager, directoryURL: directory)
             let settings = NotificationSettings(storage: storage)
             let previousURL = failure == 3 ? "" : "http://old-fixture.local:8766"
-            settings.update { $0.backendURL = previousURL }
+            settings.update { $0.backendURL = previousURL; $0.topic = "fixture-topic" }
             let credentials = MemoryBackendCredentials()
             if failure == 3 || failure == 4 { credentials.value = nil }
             let previousToken = credentials.value
@@ -109,7 +112,102 @@ final class PairingFailureFileManager: FileManager, @unchecked Sendable {
         print("Passed re-pairing rollback before/after file writes, credential-write failure, first-pair cleanup, missing-credential recovery, relaunch, and retry")
     }
 
+    @MainActor static func precisePairingErrorChecks() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "pairing-errors-\(UUID())")
+        let settings = NotificationSettings(storage: ProtectedWalletStorage(directoryURL: directory))
+        let credentials = MemoryBackendCredentials()
+        let originalToken = credentials.value
+        let session = URLSessionConfiguration.ephemeral
+        session.protocolClasses = [BackendStatusProtocol.self]
+        let client = NotificationBackendClient(credentials: credentials, sessionConfiguration: session)
+        let beforeTopicGate = BackendStatusProtocol.requests
+        await client.pair(code: "{}", settings: settings)
+        precondition(client.error?.contains("Save an ntfy server and topic") == true)
+        precondition(BackendStatusProtocol.requests == beforeTopicGate && credentials.value == originalToken)
+        for (server, topic) in [("http://ntfy.sh", "fixture-topic"), ("https://ntfy.sh", "bad/topic"),
+                                ("https://ntfy.sh", String(repeating: "x", count: 65))] {
+            settings.update { $0.ntfyServer = server; $0.topic = topic }
+            await client.pair(code: "{}", settings: settings)
+            precondition(BackendStatusProtocol.requests == beforeTopicGate && !settings.configuration.hasValidDelivery)
+        }
+        settings.update { $0.ntfyServer = "https://ntfy.sh"; $0.topic = "fixture-topic" }
+        precondition(settings.configuration.hasValidDelivery)
+        let code = "{\"service\":\"kassigner-notifications\",\"url\":\"http://fixture.local:8766\",\"token\":\"" + String(repeating: "x", count: 40) + "\"}"
+        let valid = "{\"service\":\"kassigner-notifications\",\"version\":1,\"revision\":0,\"enabled\":false,\"lastCheck\":0,\"nextCheck\":0,\"pending\":0,\"logs\":[]}"
+        for (input, expected) in [("not-json-private-content", "Setup code is not valid JSON"),
+                                  ("{}", "Setup code field service is missing"),
+                                  ("[]", "Setup code must be a JSON object"),
+                                  ("{\"service\":17}", "Setup code field service has the wrong type")] {
+            let before = BackendStatusProtocol.requests
+            await client.pair(code: input, settings: settings)
+            precondition(client.error?.contains(expected) == true)
+            precondition(BackendStatusProtocol.requests == before)
+            precondition(client.error?.contains("private-content") == false)
+        }
+        for (body, expected) in [("<html>private-content</html>", "Backend response is not valid JSON"),
+                                  ("{}", "Backend response field service is missing"),
+                                  (valid.replacingOccurrences(of: "\"lastCheck\":0", with: "\"lastCheck\":null"), "Backend response field lastCheck is null"),
+                                  (valid.replacingOccurrences(of: "\"pending\":0", with: "\"pending\":\"private-content\""), "Backend response field pending has the wrong type")] {
+            BackendStatusProtocol.setStatusBody(body)
+            await client.pair(code: code, settings: settings)
+            precondition(client.error?.contains(expected) == true)
+            precondition(client.error?.contains("private-content") == false)
+            precondition(credentials.value == originalToken && settings.configuration.backendURL.isEmpty)
+        }
+        for (status, expected) in [(401, "rejected the pairing token"), (404, "endpoint not found"), (302, "redirected the request"), (503, "HTTP 503")] {
+            BackendStatusProtocol.setHTTPStatus(status)
+            await client.pair(code: code, settings: settings)
+            precondition(client.error?.contains(expected) == true)
+        }
+        BackendStatusProtocol.setHTTPStatus(200)
+        let mismatch = String(valid.dropLast()) + ",\"delivery\":{\"server\":\"https://ntfy.sh\",\"topic\":\"other-device-topic\"}}"
+        BackendStatusProtocol.setStatusBody(mismatch)
+        await client.pair(code: code, settings: settings)
+        precondition(client.error?.contains("Ntfy settings do not match") == true)
+        precondition(credentials.value == originalToken && settings.configuration.backendURL.isEmpty)
+        let fresh = String(valid.dropLast()) + ",\"delivery\":{\"server\":\"https://ntfy.sh\",\"topic\":\"\"}}"
+        BackendStatusProtocol.setStatusBody(fresh)
+        await client.pair(code: code, settings: settings)
+        precondition(client.error == nil, "Fresh backend must accept the locally saved topic")
+        let matching = String(valid.dropLast()) + ",\"delivery\":{\"server\":\"https://ntfy.sh\",\"topic\":\"fixture-topic\"}}"
+        BackendStatusProtocol.setStatusBody(matching)
+        await client.pair(code: code, settings: settings)
+        precondition(client.error == nil && settings.configuration.backendURL == "http://fixture.local:8766")
+        BackendStatusProtocol.setStatusBody(nil)
+        print("Passed precise setup/response field errors, HTTP recovery, credential preservation, payload redaction and successful retry")
+    }
+
+    @MainActor static func disconnectWriteFailureChecks() throws {
+        for afterWrite in [false, true] {
+            let manager = PairingFailureFileManager()
+            let directory = FileManager.default.temporaryDirectory.appending(path: "disconnect-rollback-\(UUID())")
+            let storage = ProtectedWalletStorage(fileManager: manager, directoryURL: directory)
+            let settings = NotificationSettings(storage: storage)
+            settings.update {
+                $0.backendURL = "http://fixture.local:8766"
+                $0.ntfyServer = "https://custom-ntfy.example"
+                $0.topic = "saved-topic"
+            }
+            let previous = settings.configuration
+            let credentials = MemoryBackendCredentials()
+            let client = NotificationBackendClient(credentials: credentials)
+            manager.failBeforeWrite = !afterWrite
+            manager.failAfterWriteOnce = afterWrite
+            precondition(!client.disconnect(settings: settings))
+            precondition(settings.configuration == previous && credentials.removalCount == 0)
+            manager.failBeforeWrite = false
+            let restored = NotificationSettings(storage: storage)
+            precondition(restored.configuration == previous, "Failed disconnect must retain setup on disk")
+            precondition(client.disconnect(settings: settings))
+            precondition(settings.configuration.topic.isEmpty && settings.configuration.backendURL.isEmpty)
+            precondition(settings.configuration.ntfyServer == NotificationConfiguration().ntfyServer)
+        }
+        print("Passed complete connection reset, before/after-write rollback and successful retry")
+    }
+
     @MainActor static func main() async throws {
+        try disconnectWriteFailureChecks()
+        try await precisePairingErrorChecks()
         try await pairingFailureChecks()
         let directory = FileManager.default.temporaryDirectory.appending(path: "backend-disconnect-\(UUID())")
         let storage = ProtectedWalletStorage(directoryURL: directory)
@@ -227,21 +325,25 @@ final class PairingFailureFileManager: FileManager, @unchecked Sendable {
         precondition(!client.isPaired && !client.busy && client.status == nil && client.error == nil)
         precondition(client.lastConnectionCheck == nil && client.lastSynchronized == nil && client.synchronizedConfiguration == nil)
         precondition(settings.configuration.backendURL.isEmpty)
-        precondition(settings.configuration.addresses.count == 1 && settings.configuration.topic == "fixture-topic")
+        precondition(settings.configuration.addresses.count == 1 && settings.configuration.topic.isEmpty)
+        precondition(settings.configuration.ntfyServer == NotificationConfiguration().ntfyServer)
         precondition(settings.configuration.intervalSeconds == 300)
         let count = BackendStatusProtocol.requests
         await client.perform("sync", settings: settings)
         await client.perform("status", settings: settings)
         precondition(BackendStatusProtocol.requests == count && client.error == nil)
         let restored = NotificationSettings(storage: storage)
-        precondition(restored.configuration.backendURL.isEmpty)
+        precondition(restored.configuration.backendURL.isEmpty && restored.configuration.topic.isEmpty)
+        precondition(restored.configuration.ntfyServer == NotificationConfiguration().ntfyServer)
         precondition(restored.configuration.addresses == settings.configuration.addresses)
         // Pairing again uses a fresh URLSession after the previous session was invalidated.
         let code = try JSONSerialization.data(withJSONObject: ["service":"kassigner-notifications",
             "url":"http://fixture.local:8766","token":"fixture-new-token-"+String(repeating:"y",count:40)])
+        settings.update { $0.topic = "fixture-topic" }
         await client.pair(code: String(decoding: code, as: UTF8.self), settings: settings)
         precondition(client.error == nil && client.isPaired && client.status != nil)
         precondition(!settings.configuration.backendURL.isEmpty)
+        settings.update { $0.ntfyServer = "https://custom-ntfy.example" }
         credentials.failRemoval = true
         let previous = settings.configuration
         precondition(!client.disconnect(settings: settings))

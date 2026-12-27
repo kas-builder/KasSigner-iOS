@@ -8,13 +8,8 @@ struct NotificationsSettingsView: View {
         List {
             Section {
                 NavigationLink("Backend") { NotificationBackendView() }
-                NavigationLink("Delivery") { NotificationDeliveryView() }
-            }
-            Section {
                 NavigationLink("Tracked Addresses") { NotificationAddressesView() }
                 NavigationLink("Monitoring") { NotificationMonitoringView() }
-            }
-            Section {
                 NavigationLink("Activity") { NotificationActivityView() }
             }
             if let error = settings.storageError {
@@ -33,6 +28,7 @@ private struct NotificationBackendView: View {
     @EnvironmentObject private var settings: NotificationSettings
     @EnvironmentObject private var backend: NotificationBackendClient
     @EnvironmentObject private var copyFeedbackCenter: CopyFeedbackCenter
+    @State private var deliveryReady = false
     @State private var command = ""
     @State private var setupError: String?
     @State private var showingSetup = false
@@ -99,6 +95,10 @@ private struct NotificationBackendView: View {
                                 showingSetup = false
                                 isCheckingConnection = false
                                 setupError = nil
+                                setupCode = ""
+                                showingScanner = false
+                                scanFeedback = .idle
+                                deliveryReady = false
                             }
                         }
                         Button("Cancel", role: .cancel) {}
@@ -127,7 +127,10 @@ private struct NotificationBackendView: View {
             }
             if !isConfigured || showingSetup {
                 setupCommandSection
-                NotificationBackendPairingSection(setupCode: $setupCode) {
+            }
+            NotificationDeliverySections { deliveryReady = $0 }
+            if !isConfigured || showingSetup {
+                NotificationBackendPairingSection(setupCode: $setupCode, deliveryReady: deliveryReady) {
                     scanFeedback = .idle
                     showingScanner = true
                 }
@@ -208,12 +211,13 @@ private struct NotificationBackendPairingSection: View {
     @EnvironmentObject private var settings: NotificationSettings
     @EnvironmentObject private var backend: NotificationBackendClient
     @Binding var setupCode: String
+    let deliveryReady: Bool
     let onScan: () -> Void
 
     var body: some View {
         Section("Pairing") {
             Button("Scan Setup Code", action: onScan)
-            SecureField("Paste Setup Code", text: $setupCode)
+            SecureField("Setup Code", text: $setupCode)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .privacySensitive()
@@ -226,21 +230,28 @@ private struct NotificationBackendPairingSection: View {
                     }
                 }
             }
-            .disabled(setupCode.isEmpty || backend.busy)
+            .disabled(setupCode.isEmpty || !deliveryReady || backend.busy)
         }
     }
 }
 
-private struct NotificationDeliveryView: View {
+private struct NotificationDeliverySections: View {
     @EnvironmentObject private var settings: NotificationSettings
     @State private var server = ""
     @State private var topic = ""
     @EnvironmentObject private var backend: NotificationBackendClient
     @State private var validationError: String?
     @State private var testSent = false
+    @State private var loaded = false
+    let onReadinessChange: (Bool) -> Void
+
+    private var isSaved: Bool {
+        settings.configuration.hasValidDelivery && server == settings.configuration.ntfyServer
+            && topic == settings.configuration.topic
+    }
 
     var body: some View {
-        List {
+        Group {
             Section("ntfy") {
                 TextField("Server", text: $server)
                     .keyboardType(.URL)
@@ -252,19 +263,23 @@ private struct NotificationDeliveryView: View {
                 Button("Save") {
                     let cleaned = server.trimmingCharacters(in: .whitespacesAndNewlines)
                     let cleanedTopic = topic.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard let url = URL(string: cleaned), url.scheme == "https", url.host != nil,
-                          url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
-                          cleanedTopic.range(of: "^[A-Za-z0-9_-]{1,64}$", options: .regularExpression) != nil else {
+                    var candidate = settings.configuration
+                    candidate.ntfyServer = cleaned
+                    candidate.topic = cleanedTopic
+                    guard candidate.hasValidDelivery else {
                         validationError = "Enter an HTTPS server and a topic using letters, numbers, underscores, or hyphens."
                         return
                     }
+                    server = cleaned
+                    topic = cleanedTopic
                     settings.update {
                         $0.ntfyServer = cleaned
                         $0.topic = cleanedTopic
                     }
                     validationError = settings.storageError
                     testSent = false
-                    if settings.storageError == nil {
+                    if settings.storageError == nil, backend.isPaired,
+                       !settings.configuration.backendURL.isEmpty {
                         Task { await backend.perform("saveDelivery", settings: settings) }
                     }
                 }
@@ -279,21 +294,29 @@ private struct NotificationDeliveryView: View {
                 .disabled(!backend.isPaired || backend.busy || settings.configuration.topic.isEmpty
                     || server != settings.configuration.ntfyServer || topic != settings.configuration.topic)
             }
-            Section {
-                NavigationLink("Message Format") { NotificationMessageFormatView() }
-            }
             if testSent { Section { Text("Test notification sent").foregroundStyle(.secondary) } }
-            if let error = validationError ?? backend.error {
-                Section { Text(error).foregroundStyle(.secondary) }
+            if let validationError {
+                Section { Text(validationError).foregroundStyle(.secondary) }
             }
         }
-        .navigationTitle("Delivery")
-        .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            guard !loaded else { return }
+            loaded = true
             server = settings.configuration.ntfyServer
             topic = settings.configuration.topic
+            onReadinessChange(isSaved)
         }
-        .scrollDismissesKeyboard(.interactively)
+        .onChange(of: settings.configuration.backendURL) { _, url in
+            guard url.isEmpty else { return }
+            server = settings.configuration.ntfyServer
+            topic = settings.configuration.topic
+            validationError = nil
+            testSent = false
+            onReadinessChange(false)
+        }
+        .onChange(of: isSaved) { _, ready in onReadinessChange(ready) }
+        .onChange(of: server) { _, _ in testSent = false }
+        .onChange(of: topic) { _, _ in testSent = false }
     }
 }
 
@@ -464,6 +487,9 @@ private struct NotificationAddressesView: View {
                 } header: {
                     Text(title(for: accountID))
                 }
+            }
+            Section {
+                NavigationLink("Message Format") { NotificationMessageFormatView() }
             }
         }
         .navigationTitle("Addresses")

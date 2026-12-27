@@ -290,7 +290,7 @@ class Backend:
                 destination = delivery_destination(current)
                 if ((expected is not None and expected != destination)
                         or (current['topic'] and delivery_destination(config) != destination and expected is None)):
-                    raise DeliveryConflict('Delivery settings changed on the backend. Open Delivery and save the intended topic again.')
+                    raise DeliveryConflict('Delivery settings changed on the backend. Open Backend and save the intended topic again.')
             if config != current:
                 self.db.execute('UPDATE settings SET value=?, revision=revision+1 WHERE id=1', (json.dumps(config),))
                 self.cancel_untracked_alerts(config)
@@ -443,7 +443,7 @@ class Backend:
     def test(self, expected_delivery=None):
         config, _ = self.config()
         if expected_delivery is not None and expected_delivery != delivery_destination(config):
-            raise DeliveryConflict('Delivery settings changed before the test. Open Delivery and save the intended topic again.')
+            raise DeliveryConflict('Delivery settings changed before the test. Open Backend and save the intended topic again.')
         if not config['topic']:
             raise ValueError('Set a delivery topic first.')
         formatting = validated_format(config.get('messageFormat',DEFAULT['messageFormat']))
@@ -619,21 +619,76 @@ def available_port(preferred, attempts=100):
     raise RuntimeError('No available notification backend port found.')
 
 
+def validate_status(data):
+    """Validate the same required/optional fields decoded by the iOS client."""
+    def expect(value, kind, path):
+        if type(value) is not kind:
+            raise ValueError(f'Backend response field {path} must be {kind.__name__}.')
+    def fields(value, required, path=''):
+        expect(value, dict, path or 'root')
+        for key, kind in required.items():
+            name = path + key
+            if key not in value:
+                raise ValueError(f'Backend response is missing field {name}.')
+            expect(value[key], kind, name)
+    fields(data, dict(service=str, version=int, revision=int, enabled=bool,
+                      lastCheck=int, nextCheck=int, pending=int, logs=list))
+    if data['service'] != 'kassigner-notifications' or data['version'] != 1:
+        raise ValueError('The selected port is not a supported KasSigner notification backend.')
+    for key in ('error', 'deliveryError'):
+        if data.get(key) is not None:
+            expect(data[key], str, key)
+    for index, row in enumerate(data['logs']):
+        fields(row, dict(time=int, message=str), f'logs[{index}].')
+    for key, required in [('addresses', dict(id=str, ready=bool)),
+                          ('delivery', dict(server=str, topic=str))]:
+        if data.get(key) is not None:
+            if key == 'addresses':
+                expect(data[key], list, key)
+                for index, row in enumerate(data[key]):
+                    fields(row, required, f'{key}[{index}].')
+            else:
+                fields(data[key], required, key + '.')
+    if data.get('features') is not None:
+        expect(data['features'], list, 'features')
+        for value in data['features']:
+            expect(value, str, 'features[]')
+
+
 def wait_ready(port, token, timeout=15):
     deadline = time.monotonic() + timeout
     opener = build_opener(ProxyHandler({}), NoRedirect)
+    last_error = 'No response received.'
     while time.monotonic() < deadline:
         try:
             req = Request(f'http://127.0.0.1:{port}/v1/status',
                           headers={'Authorization': 'Bearer ' + token})
             with opener.open(req, timeout=2) as response:
-                data = json.load(response)
-            if data.get('service') == 'kassigner-notifications' and data.get('version') == 1:
-                return
-        except (OSError, ValueError, AttributeError):
-            pass
+                raw = response.read(1_000_001)
+                if len(raw) > 1_000_000:
+                    raise RuntimeError('Backend response exceeds the supported size. No pairing code was printed.')
+                try:
+                    data = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    raise RuntimeError('Backend returned invalid JSON. Check the service and selected port; no pairing code was printed.') from None
+            try:
+                validate_status(data)
+            except ValueError as error:
+                raise RuntimeError(str(error) + ' Rerun the current setup command; no pairing code was printed.') from None
+            return
+        except HTTPError as error:
+            code = error.code
+            error.close()
+            if code == 401:
+                raise RuntimeError('Backend rejected its saved pairing token (HTTP 401). Restart kassigner-notifications.service and rerun setup.') from None
+            if code == 404 or 300 <= code < 400:
+                raise RuntimeError(f'Unexpected service or endpoint on port {port} (HTTP {code}). Rerun setup to select an available port.') from None
+            last_error = f'HTTP {code} from /v1/status.'
+        except OSError as error:
+            last_error = f'Connection failed ({type(error).__name__}).'
         time.sleep(0.2)
-    raise RuntimeError(f'Backend is not responding on port {port}. Check kassigner-notifications.service before pairing.')
+    raise RuntimeError(f'Backend is not responding on port {port}. {last_error} '
+                       'Run: systemctl --user status kassigner-notifications.service --no-pager')
 
 
 def rotate_token(directory):
