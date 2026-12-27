@@ -17,6 +17,7 @@ def member(source, marker):
         position += 1
     # RootView is a value type; the reference-type fixture needs explicit captures.
     return (source[start:position].replace("private func", "func")
+            .replace("Task {\n", "Task { [self] in\n")
             .replace("isCurrent: { isRefreshCurrent", "isCurrent: { [self] in isRefreshCurrent")
             .replace("}) { spent in", "}) { [self] spent in")) + "\n"
 coordinator_start = sync.index("/// Live node reads never wait")
@@ -25,7 +26,7 @@ source = "import Foundation\nimport Combine\n" + sync[coordinator_start:coordina
 source += '''
 enum KaspaNetwork: String { case mainnet; case testnet10 = "testnet-10" }
 struct WalletUTXO { let txID: String; var id: String { txID + ":0" } }
-struct Snapshot { let utxos: [WalletUTXO] }
+struct Snapshot { let utxos: [WalletUTXO]; var nodeURL: String { "wss://fixture.invalid" } }
 @MainActor final class AppPreferences { var network: String; init(_ network: String) { self.network = network } }
 @MainActor final class Stall {
  var calls = 0; var blocked = true
@@ -49,6 +50,7 @@ struct Snapshot { let utxos: [WalletUTXO] }
 }
 @MainActor final class ProtectedVaultStore {
  let stall = Stall()
+ func watchedAddresses(for id: UUID) -> [String] { [] }
  func refreshProgrammableUTXOs(profile: WalletProfile, engine: KasSignerEngine,
   preferences: AppPreferences, isCurrent: @escaping () -> Bool) async {
   guard isCurrent() else { return }; await stall.run()
@@ -86,10 +88,16 @@ struct Snapshot { let utxos: [WalletUTXO] }
   profile: WalletProfile, walletStore: WalletStore) async {}
  func reconcileTransactionsObservedByOtherWallets(profile: WalletProfile, walletStore: WalletStore) async {}
 }
+@MainActor final class LiveRPCFixture {
+ var pools: [[String]] = []
+ func configure(profile: WalletProfile, nodeURL: String, engine: KasSignerEngine,
+  additionalAddresses: [String]) async { pools.append(profile.receiveAddresses + profile.changeAddresses) }
+}
 @MainActor final class LiveRefreshHarness {
  enum Phase { case active, inactive }
  var scenePhase = Phase.active
  let preferences: AppPreferences; let walletStore: WalletStore; let engine = KasSignerEngine()
+ let liveRPCService = LiveRPCFixture()
  let protectedVaultStore = ProtectedVaultStore(); let syncService: WalletSyncService
  var notificationRefreshTask: Task<Void, Never>?
  var notificationRefreshReasons = Set<WalletSyncService.RefreshReason>()
@@ -100,7 +108,7 @@ struct Snapshot { let utxos: [WalletUTXO] }
  }
  func refreshConfirmationScoreIfNeeded() async {}
 '''
-for marker in ["    private func isRefreshCurrent(", "    private func cancelNotificationRefresh(",
+for marker in ["    private func refreshKnownAddressPools(", "    private func isRefreshCurrent(", "    private func cancelNotificationRefresh(",
                "    private func scheduleNotificationRefresh(", "    private func performNotificationRefresh(",
                "    private func refreshVaults(", "    private func scheduleNotificationFollowUp("]:
     source += member(view, marker)

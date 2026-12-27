@@ -1556,6 +1556,8 @@ final class TestnetFullHistoryTests: XCTestCase {
             destination: "kaspatest:external", amountSompi: 5, feeSompi: 1, committedChangeIndices: []))
         let client = TransactionHistoryClient(session: session, pause: { _ in })
         let sync = WalletSyncService(defaults: defaults, networkAvailability: { true }, historyClient: client)
+        // Stop saved continuations before the fixture invalidates its session.
+        defer { sync.reset() }
         sync.preload(profile: restored)
         TestnetActivityFixtureProtocol.install { request in
             if request.url!.path == "/addresses/active" { return (200, try Self.activity(request)) }
@@ -2047,6 +2049,9 @@ final class FinalCompatibilityFixTests: XCTestCase {
                         return (200, try JSONSerialization.data(withJSONObject: json))
                     }
                     await service.reconcilePendingTransactions(profile: profile, walletStore: restarted)
+                    XCTAssertNil(restarted.transactions.first?.acceptingBlockBlueScore,
+                        "Routine refresh must preserve the negative-verification cooldown")
+                    await service.reconcilePendingTransactions(profile: profile, walletStore: restarted, force: true)
                     XCTAssertEqual(restarted.transactions.first?.acceptingBlockBlueScore, 200)
                 } else {
                     XCTAssertEqual(result.acceptingBlockBlueScore, 100)

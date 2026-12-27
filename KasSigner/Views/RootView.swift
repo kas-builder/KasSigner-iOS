@@ -480,7 +480,7 @@ struct RootView: View {
     }
 
     var body: some View {
-        presentedTabs
+        addressAwareTabs
         .onAppear {
             preferences.migrateExistingWallets(walletStore.profiles)
             if walletStore.walletStorageAlert == nil, !walletStore.prepareTestnetHistoryUpgrade() {
@@ -628,6 +628,39 @@ struct RootView: View {
         .onDisappear {
             cancelNotificationRefresh()
             lifecycleRefresh.cancel()
+        }
+    }
+
+    private var knownAddressPools: [[String]] {
+        [walletStore.selectedProfile?.receiveAddresses ?? [],
+         walletStore.selectedProfile?.changeAddresses ?? []]
+    }
+
+    private var addressAwareTabs: some View {
+        presentedTabs.onChange(of: knownAddressPools) { _, _ in
+            refreshKnownAddressPools()
+        }
+    }
+
+    private func refreshKnownAddressPools() {
+        guard let profile = walletStore.selectedProfile,
+              let snapshot = syncService.snapshot,
+              !profile.requiresInitialDiscovery,
+              let context = syncService.refreshContext(profile: profile, preferences: preferences),
+              isRefreshCurrent(context) else { return }
+        // Pool growth uses the same coalesced node lane as incoming events.
+        // Subscription acknowledgement also requests a catch-up snapshot.
+        scheduleNotificationRefresh()
+        Task {
+            guard isRefreshCurrent(context),
+                  walletStore.selectedProfile?.receiveAddresses == profile.receiveAddresses,
+                  walletStore.selectedProfile?.changeAddresses == profile.changeAddresses else { return }
+            await liveRPCService.configure(
+                profile: profile,
+                nodeURL: snapshot.nodeURL,
+                engine: engine,
+                additionalAddresses: protectedVaultStore.watchedAddresses(for: profile.id)
+            )
         }
     }
 

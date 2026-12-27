@@ -9,6 +9,25 @@ import Foundation
     @MainActor static func main() async throws {
         for network in ["mainnet", "testnet-10"] {
             let profile = WalletProfile(name: "Isolation", kpub: "public-fixture", network: network)
+            let poolRoot = LiveRefreshHarness(profile, initial: snapshot([]))
+            poolRoot.syncService.pendingStall.release()
+            poolRoot.protectedVaultStore.stall.release()
+            var expanded = profile
+            expanded.receiveAddresses.append("new-receive")
+            poolRoot.walletStore.profiles = [expanded]
+            poolRoot.refreshKnownAddressPools()
+            expanded.changeAddresses.append("new-change")
+            poolRoot.walletStore.profiles = [expanded]
+            poolRoot.refreshKnownAddressPools()
+            try await wait { poolRoot.syncService.reads == 1 && poolRoot.liveRPCService.pools.count == 1 }
+            precondition(poolRoot.liveRPCService.pools == [["new-receive", "new-change"]],
+                "Only the latest address pools should replace the subscription")
+            poolRoot.scenePhase = .inactive
+            poolRoot.refreshKnownAddressPools()
+            try await Task.sleep(for: .milliseconds(30))
+            precondition(poolRoot.syncService.reads == 1 && poolRoot.liveRPCService.pools.count == 1)
+            poolRoot.cancelNotificationRefresh()
+            print("PASS \(network): receive/change pool growth updates subscriptions and coalesces lightweight reads; stale pools and background work are ignored")
             let root = LiveRefreshHarness(profile, initial: snapshot(["a"]))
             root.syncService.next = snapshot(["a", "b"])
             root.scheduleNotificationRefresh()

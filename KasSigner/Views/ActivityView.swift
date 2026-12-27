@@ -351,20 +351,30 @@ struct ActivityView: View {
             }
             let currentProfile = walletStore.profiles.first(where: { $0.id == profileID })
                 ?? profile
+            // Persist the node delta before any cancellable indexer/hint lookup.
+            syncService.saveTargetedReconciliation(
+                ids: addedUTXOs.map(\.txID), outpoints: removedOutpoints,
+                profile: currentProfile, walletStore: walletStore
+            )
+            let context = syncService.refreshContext(profile: currentProfile, preferences: preferences)
             await syncService.reconcilePendingTransactions(
                 profile: currentProfile,
-                walletStore: walletStore
+                walletStore: walletStore,
+                force: force
             )
+            guard let context,
+                  syncService.isCurrent(context, walletStore: walletStore, preferences: preferences) else { return }
             await syncService.reconcileTransactionIDs(
                 addedUTXOs.map(\.txID),
                 profile: currentProfile,
                 walletStore: walletStore
             )
-            if !removedOutpoints.isEmpty,
-               let spentAddresses = try? await engine.addressesOwningUTXOs(
-                   previousUTXOs.filter { removedOutpoints.contains($0.id) },
-                   profile: currentProfile
-               ) {
+            if !removedOutpoints.isEmpty {
+                let spentAddresses = (try? await engine.addressesOwningUTXOs(
+                    previousUTXOs.filter { removedOutpoints.contains($0.id) },
+                    profile: currentProfile
+                )) ?? []
+                guard syncService.isCurrent(context, walletStore: walletStore, preferences: preferences) else { return }
                 await syncService.reconcileRecentOutgoingTransactions(
                     removedOutpointIDs: removedOutpoints,
                     addresses: spentAddresses,
