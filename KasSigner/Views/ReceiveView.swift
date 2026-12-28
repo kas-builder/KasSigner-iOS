@@ -12,14 +12,6 @@ enum AddressQRCodeRendering {
     }
 }
 
-enum AddressQRSwipe {
-    static func destination(from index: Int, count: Int, horizontal: CGFloat, vertical: CGFloat) -> Int? {
-        guard count > 0, abs(horizontal) >= 40, abs(horizontal) > abs(vertical) * 1.3 else { return nil }
-        let target = index + (horizontal < 0 ? 1 : -1)
-        return (0..<count).contains(target) ? target : nil
-    }
-}
-
 enum AddressDetailsData {
     struct Decoded {
         let type: String
@@ -450,19 +442,11 @@ struct ReceiveView: View {
                                 .id(currentAddress)
                                 .transition(.opacity)
                                 .contentShape(Rectangle())
-                                .simultaneousGesture(
-                                    DragGesture(minimumDistance: 20)
-                                        .onEnded { value in
-                                            if let target = AddressQRSwipe.destination(
-                                                from: selectedAddressIndex, count: currentAddresses.count,
-                                                horizontal: value.translation.width, vertical: value.translation.height
-                                            ) {
-                                                selectAddress(at: target)
-                                            }
-                                        }
-                                )
+                                .onTapGesture {
+                                    copyCurrentAddress()
+                                }
                                 .accessibilityLabel("\(addressChain.rawValue) address QR code")
-                                .accessibilityHint("Swipe left or right to change address")
+                                .accessibilityHint("Copies the full address")
                         }
 
                         Button {
@@ -533,7 +517,6 @@ struct ReceiveView: View {
             }
             .padding()
         }
-        .scrollDisabled(true)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -624,7 +607,6 @@ struct ReceiveView: View {
                 persistSelectedAddressIndex()
             }
             .environmentObject(walletStore)
-            .scrollDisabled(false)
         }
         .alert(
             addressErrorTitle,

@@ -42,13 +42,6 @@ import Vision
             }
         }
         precondition(AddressQRCodeRendering.image(for: "") == nil)
-        precondition(AddressQRSwipe.destination(from: 1, count: 3, horizontal: -70, vertical: 5) == 2)
-        precondition(AddressQRSwipe.destination(from: 1, count: 3, horizontal: 70, vertical: 5) == 0)
-        precondition(AddressQRSwipe.destination(from: 0, count: 3, horizontal: 70, vertical: 0) == nil)
-        precondition(AddressQRSwipe.destination(from: 2, count: 3, horizontal: -70, vertical: 0) == nil)
-        precondition(AddressQRSwipe.destination(from: 1, count: 3, horizontal: 20, vertical: 0) == nil)
-        precondition(AddressQRSwipe.destination(from: 1, count: 3, horizontal: 50, vertical: 90) == nil)
-        precondition(AddressQRSwipe.destination(from: 0, count: 0, horizontal: -70, vertical: 0) == nil)
-        print("Passed \(count) exact QR decodes across both networks, receive/change fixtures, P2PK/ECDSA/P2SH, three sizes and color/grayscale; swipe directions, thresholds and boundaries passed")
+        print("Passed \(count) exact QR decodes across both networks, receive/change fixtures, P2PK/ECDSA/P2SH, three sizes and color/grayscale passed")
     }
 }
