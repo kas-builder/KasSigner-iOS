@@ -362,6 +362,15 @@ struct WalletTransaction: Identifiable, Codable, Equatable {
         acceptingBlockBlueScore == nil || reportedAcceptance == false
     }
 
+    func applyingConfirmationMetadata(from evidence: WalletTransaction) -> WalletTransaction {
+        WalletTransaction(id: id, profileID: profileID, transactionID: transactionID,
+            destination: destination, amountSompi: amountSompi, feeSompi: feeSompi,
+            broadcastAt: broadcastAt, direction: direction, kind: kind,
+            status: evidence.status, acceptingBlockBlueScore: evidence.acceptingBlockBlueScore,
+            isLocallyBroadcast: isLocallyBroadcast, reportedAcceptance: evidence.reportedAcceptance,
+            acceptanceVerification: evidence.acceptanceVerification, isCoinbase: isCoinbase || evidence.isCoinbase)
+    }
+
     func verifyingAcceptance(_ accepted: Bool, at date: Date = Date(), isCoinbase: Bool? = nil) -> WalletTransaction {
         WalletTransaction(id: id, profileID: profileID, transactionID: transactionID,
             destination: destination, amountSompi: amountSompi, feeSompi: feeSompi,
@@ -1362,7 +1371,8 @@ final class WalletStore: ObservableObject {
     func mergeResolvedTransactions(
         _ resolvedTransactions: [WalletTransaction],
         profileID: UUID,
-        acceptanceInvalidationBaselines: [String: WalletTransaction] = [:]
+        acceptanceInvalidationBaselines: [String: WalletTransaction] = [:],
+        confirmationMetadataOnly: Bool = false
     ) -> Bool {
         guard !resolvedTransactions.isEmpty else { return true }
         var updated = transactions
@@ -1378,8 +1388,10 @@ final class WalletStore: ObservableObject {
                 $0.profileID == profileID
                     && $0.transactionID.caseInsensitiveCompare(transaction.transactionID) == .orderedSame
             }) {
-                updated[index] = transaction.preservingAcceptance(from: updated[index])
-            } else {
+                let existing = updated[index]
+                let incoming = confirmationMetadataOnly ? existing.applyingConfirmationMetadata(from: transaction) : transaction
+                updated[index] = incoming.preservingAcceptance(from: existing)
+            } else if !confirmationMetadataOnly {
                 updated.append(transaction)
             }
         }

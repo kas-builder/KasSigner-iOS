@@ -5175,6 +5175,30 @@ final class ExternalVaultDiscoveryTests: XCTestCase {
         }
     }
 
+    func testProtectedVaultMaturityPresentationUsesVerifiedScoreAndOutput() throws {
+        let tx = String(repeating: "a", count: 64)
+        let pending = ProtectedVault.PendingWithdrawal(destinationAddress: "destination", pendingAddress: "pending",
+            transactionID: tx, outputIndex: 0, pendingBlockDAAScore: 1000)
+        let vault = ProtectedVault(profileID: UUID(), amount: 1, approvedAddresses: ["approved"],
+            delayDays: 0, delayHours: 0, delayMinutes: 1, status: .pendingWithdrawal,
+            pendingWithdrawals: [pending])
+        for network in [KaspaNetwork.mainnet.title, KaspaNetwork.testnet10.title] {
+            var info = ProtectedVaultRefreshInfo(checkedAt: .now, network: network, nodeLabel: "automatic",
+                                                 currentDAAScore: 1599)
+            XCTAssertFalse(ProtectedVaultMaturityPresentation.isMature(vault, info: info, network: network, nodeLabel: "automatic"))
+            info.currentDAAScore = 1600
+            XCTAssertTrue(ProtectedVaultMaturityPresentation.isMature(vault, info: info, network: network, nodeLabel: "automatic"))
+            XCTAssertFalse(ProtectedVaultMaturityPresentation.isMature(vault, info: info, network: network, nodeLabel: "other"))
+            XCTAssertFalse(ProtectedVaultMaturityPresentation.hasReview(pending, info: info))
+            info.matureReviewOutpoints = [tx + ":0": 1000]
+            let restored = try JSONDecoder().decode(ProtectedVaultRefreshInfo.self, from: JSONEncoder().encode(info))
+            XCTAssertTrue(ProtectedVaultMaturityPresentation.hasReview(pending, info: restored))
+            let different = ProtectedVault.PendingWithdrawal(destinationAddress: "destination", pendingAddress: "pending",
+                transactionID: String(repeating: "b", count: 64), outputIndex: 0, pendingBlockDAAScore: 1000)
+            XCTAssertFalse(ProtectedVaultMaturityPresentation.hasReview(different, info: restored))
+        }
+    }
+
     func testCovenantNetworkActivationKeepsMainnetHardwareOnly() {
         XCTAssertTrue(CovenantNetworkPolicy.supports(.mainnet))
         XCTAssertTrue(CovenantNetworkPolicy.supports(.testnet10))

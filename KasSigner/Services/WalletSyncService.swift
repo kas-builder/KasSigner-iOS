@@ -918,7 +918,8 @@ struct TransactionHistoryClient: Sendable {
         id: String,
         for profile: WalletProfile,
         bypassCache: Bool = false,
-        maximumAttempts: Int = 6
+        maximumAttempts: Int = 6,
+        knownTransaction: WalletTransaction? = nil
     ) async throws -> WalletTransaction? {
         guard let network = KaspaNetwork(rawValue: profile.network.lowercased()) else { return nil }
         let normalizedID = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -933,6 +934,20 @@ struct TransactionHistoryClient: Sendable {
         let decoded = try JSONDecoder().decode(IndexedTransaction.self, from: data)
         guard decoded.transactionID?.lowercased() == normalizedID else { throw TransactionHistoryError.invalidResponse }
         let indexed = try await resolvingMissingAcceptanceMetadata(decoded, network: network, maximumAttempts: maximumAttempts)
+        if let knownTransaction {
+            guard knownTransaction.profileID == profile.id,
+                  knownTransaction.transactionID.lowercased() == normalizedID else {
+                throw TransactionHistoryError.invalidResponse
+            }
+            let score = indexed.isAccepted == false ? nil : indexed.acceptingBlockBlueScore
+            return WalletTransaction(id: knownTransaction.id, profileID: profile.id, transactionID: normalizedID,
+                destination: knownTransaction.destination, amountSompi: knownTransaction.amountSompi,
+                feeSompi: knownTransaction.feeSompi, broadcastAt: knownTransaction.broadcastAt,
+                direction: knownTransaction.direction, kind: knownTransaction.kind,
+                status: indexed.isAccepted == true || score != nil ? .confirmed : .checking,
+                acceptingBlockBlueScore: score, isLocallyBroadcast: knownTransaction.isLocallyBroadcast,
+                reportedAcceptance: indexed.isAccepted, isCoinbase: indexed.isCoinbase || knownTransaction.isCoinbase)
+        }
         return mapTransactions(
             [indexed],
             profileID: profile.id,
@@ -3983,7 +3998,7 @@ final class WalletSyncService: ObservableObject {
             guard incrementalHistoryIsCurrent(profile.id, generation: generation, walletStore: walletStore) else { return }
             do {
                 if let indexed = try await transactionHistoryClient.transaction(id: transaction.transactionID, for: profile,
-                                                                               bypassCache: true, maximumAttempts: 1) {
+                                                                               bypassCache: true, maximumAttempts: 1, knownTransaction: transaction) {
                     guard incrementalHistoryIsCurrent(profile.id, generation: generation, walletStore: walletStore) else { return }
                     let existing = walletStore.transactions.first {
                         $0.profileID == profile.id && $0.transactionID.lowercased() == indexed.transactionID.lowercased()
@@ -3994,7 +4009,7 @@ final class WalletSyncService: ObservableObject {
                         // Corroborate an explicit negative with a second fresh
                         // per-transaction read. Missing/error responses never revoke.
                         if let verified = try await transactionHistoryClient.transaction(id: indexed.transactionID, for: profile,
-                                                                                         bypassCache: true, maximumAttempts: 1),
+                                                                                         bypassCache: true, maximumAttempts: 1, knownTransaction: transaction),
                            let accepted = verified.reportedAcceptance {
                             if !accepted, let existing {
                                 invalidationBaselines[indexed.transactionID.lowercased()] = existing
@@ -4016,7 +4031,8 @@ final class WalletSyncService: ObservableObject {
             guard incrementalHistoryIsCurrent(profile.id, generation: generation, walletStore: walletStore) else { return }
             // Publish this result before a later lookup can stall the batch.
             walletStore.mergeResolvedTransactions(resolved, profileID: profile.id,
-                                                 acceptanceInvalidationBaselines: invalidationBaselines)
+                                                 acceptanceInvalidationBaselines: invalidationBaselines,
+                                                 confirmationMetadataOnly: true)
             let latest = walletStore.transactions.first {
                 $0.profileID == profile.id && $0.transactionID.lowercased() == transaction.transactionID.lowercased()
             } ?? transaction

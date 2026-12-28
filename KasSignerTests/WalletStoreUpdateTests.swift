@@ -2899,6 +2899,36 @@ final class RefreshCoalescingTests: XCTestCase {
 }
 
 extension RefreshCoalescingTests {
+    func testRecordedSendConfirmsWithoutMatchingWalletAddressesOnBothNetworks() async throws {
+        defer { TestnetActivityFixtureProtocol.install(nil) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [TestnetActivityFixtureProtocol.self]
+        let client = TransactionHistoryClient(session: URLSession(configuration: configuration))
+        let id = String(repeating: "a", count: 64)
+        for network in KaspaNetwork.allCases {
+            let wallet = profile(network)
+            let row = try JSONSerialization.data(withJSONObject: [
+                "transaction_id": id, "is_accepted": true, "accepting_block_blue_score": 1000
+            ])
+            TestnetActivityFixtureProtocol.install { request in
+                XCTAssertEqual(request.url?.host, network == .testnet10 ? "api-tn10.kaspa.org" : "api.kaspa.org")
+                return (200, row)
+            }
+            let recorded = WalletTransaction(profileID: wallet.id, transactionID: id,
+                destination: "Recorded destination", amountSompi: 900, feeSompi: 100,
+                broadcastAt: Date(), direction: .sent, status: .pending, isLocallyBroadcast: true)
+            let discovered = try await client.transaction(id: id, for: wallet)
+            XCTAssertNil(discovered)
+            let result = try await client.transaction(id: id, for: wallet, knownTransaction: recorded)
+            let evidence = try XCTUnwrap(result)
+            XCTAssertEqual(evidence.confirmationPresentation(currentBlueScore: 1250), .confirmed)
+            XCTAssertEqual(evidence.amountSompi, recorded.amountSompi)
+            XCTAssertEqual(evidence.feeSompi, recorded.feeSompi)
+            XCTAssertEqual(evidence.destination, recorded.destination)
+            XCTAssertEqual(evidence.broadcastAt, recorded.broadcastAt)
+        }
+    }
+
     func testReturningToWalletFetchesThreeMissingOutgoingTransactionsOnBothNetworks() async throws {
         defer { TestnetActivityFixtureProtocol.install(nil) }
         for network in KaspaNetwork.allCases {

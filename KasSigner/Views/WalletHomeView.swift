@@ -205,6 +205,17 @@ struct ProtectedVaultSecurityCheck: Identifiable {
     var id: String { title }
 }
 
+private func matureProtectedVaultChecks() -> [ProtectedVaultSecurityCheck] {
+    [
+        .init(title: "Vault input is verified and unspent", passed: true),
+        .init(title: "Destination matches the selected withdrawal path", passed: true),
+        .init(title: "Amount and fee match the decoded transaction", passed: true),
+        .init(title: "Covenant matches saved vault rules", passed: true),
+        .init(title: "Covenant and fee policy verified", passed: true),
+        .init(title: "Security delay has matured", passed: true)
+    ]
+}
+
 struct ProtectedVaultSecurityChecksCard: View {
     let checks: [ProtectedVaultSecurityCheck]
     var showsTitle = true
@@ -1541,10 +1552,13 @@ struct WalletHomeView: View {
     private func activeVaultCard(_ vault: ProtectedVault) -> some View {
         let refresh = protectedVaultStore.refreshState(for: vault.id)
         let pendingTitle = vault.status == .fundingBroadcast ? vault.fundingAttempt.map { $0.acknowledged ? "Awaiting Confirmation" : "Funding Unconfirmed" } : nil
-        let title = pendingTitle ?? refresh.statusTitle(lastKnown: vault.status == .active ? "Active" : vault.status.title)
+        let mature = ProtectedVaultMaturityPresentation.isMature(vault, info: refresh.lastSuccessfulInfo,
+            network: preferences.network.title, nodeLabel: ProtectedVaultNodeLabel.make(preferences: preferences))
+        let title = pendingTitle ?? refresh.statusTitle(lastKnown: vault.status == .active || mature ? "Active" : vault.status.title)
         let statusColor: Color = switch vault.status {
         case .active: .green
-        case .pendingWithdrawal, .incompatibleFunding: .red
+        case .pendingWithdrawal: mature ? .green : .red
+        case .incompatibleFunding: .red
         case .fundingBroadcast, .localDraft: .orange
         case .spent: .green
         }
@@ -2825,7 +2839,7 @@ private struct TimeLockedVaultStatusView: View {
         if let signedPSKB {
             signed = signedPSKB
         } else {
-            guard CovenantNetworkPolicy.permitsLocalSigning(preferences.network) else {
+            guard CovenantNetworkPolicy.permitsLocalSigning(preferences.network), profile.isLocalTestnetWallet else {
                 throw KasSignerEngine.EngineError.javascript("Sign this transaction with M5.")
             }
             let mnemonic = try TestnetSeedStore.load(for: profile.id)
@@ -2895,9 +2909,11 @@ private struct TimeLockedClaimReviewView: View {
             VStack(spacing: 12) {
                 VerifiedTransactionSummaryCards(review: session.review)
                 ProtectedVaultSecurityChecksCard(checks: checks)
-                Button("Sign Transaction") { showingSigning = true }
-                    .modifier(ProtectedVaultActionButtonModifier(isProtectedVault: true))
-                    .disabled(isSigningLocally || checks.isEmpty || !checks.allSatisfy { $0.passed == true })
+                if !permitsLocalSigning {
+                    Button("Sign Transaction") { showingSigning = true }
+                        .modifier(ProtectedVaultActionButtonModifier(isProtectedVault: true))
+                        .disabled(isSigningLocally || checks.isEmpty || !checks.allSatisfy { $0.passed == true })
+                }
                 if permitsLocalSigning {
                     Button {
                         Task {
@@ -2910,7 +2926,7 @@ private struct TimeLockedClaimReviewView: View {
                         else { BroadcastTransactionLabel() }
                     }
                     .modifier(ProtectedVaultActionButtonModifier(isProtectedVault: true))
-                    .disabled(isSigningLocally)
+                    .disabled(isSigningLocally || checks.isEmpty || !checks.allSatisfy { $0.passed == true })
                 }
                 if let errorMessage {
                     Text(errorMessage)
@@ -3522,6 +3538,10 @@ private struct TimeLockedRuleReviewView: View {
     @State private var fundingTransactionID: String?
     @State private var fundingError: String?
 
+    private var usesLocalCovenantSigning: Bool {
+        preferences.network == .testnet10 && profile.isLocalTestnetWallet
+    }
+
     private var allChecksPassed: Bool {
         !checks.isEmpty && checks.allSatisfy { $0.passed == true }
     }
@@ -3625,7 +3645,7 @@ private struct TimeLockedRuleReviewView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                 } else {
-                    Text(allChecksPassed ? "Sign Transaction" : "Recheck Security")
+                    Text(allChecksPassed ? (usesLocalCovenantSigning ? "Broadcast Transaction" : "Sign Transaction") : "Recheck Security")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
@@ -3720,10 +3740,36 @@ private struct TimeLockedRuleReviewView: View {
             fundingSummary = summary
             fundingCovenantID = covenantID
             fundingOutputIndex = UInt32(vaultOutput.offset)
-            prepareHardwareFunding()
+            if usesLocalCovenantSigning {
+                try await signAndBroadcastLocalFunding(pskb)
+            } else {
+                prepareHardwareFunding()
+            }
         } catch {
             fundingError = error.localizedDescription
         }
+    }
+
+    @MainActor
+    private func signAndBroadcastLocalFunding(_ wire: String) async throws {
+        guard usesLocalCovenantSigning,
+              let current = walletStore.profiles.first(where: { $0.id == profile.id }),
+              current.isLocalTestnetWallet, current.kpub == profile.kpub else {
+            throw ExternalVaultDiscoveryError.changedDuringRefresh
+        }
+        guard await appLockService.authorizeProtectedVaultFunding() else {
+            fundingError = appLockService.authenticationError.map { "Authentication failed: \($0)" }
+                ?? "Authentication is required to broadcast this transaction."
+            return
+        }
+        guard usesLocalCovenantSigning, fundingPSKB == wire else {
+            throw ExternalVaultDiscoveryError.changedDuringRefresh
+        }
+        let mnemonic = try TestnetSeedStore.load(for: profile.id)
+        let signed = try await engine.signTestnet10FundingPSKB(wire, mnemonic: mnemonic)
+        _ = try await verifySignedFundingReview(signed)
+        let txid = try await broadcastFunding(signed: signed)
+        onFundingComplete(draftID, profile.id, txid, fundingWarning)
     }
 
     private func prepareHardwareFunding() {
@@ -5424,6 +5470,11 @@ private struct ProtectedVaultDetailView: View {
         let refreshState = protectedVaultStore.refreshState(for: vault.id)
         let verifyingBroadcast = protectedVaultStore.postBroadcastVerificationTokens[vault.id] != nil
         let balance = vault.status == .spent ? Decimal.zero : (vault.lockedAmount ?? vault.amount)
+        let mature = ProtectedVaultMaturityPresentation.isMature(vault, info: refreshState.lastSuccessfulInfo,
+            network: preferences.network.title, nodeLabel: ProtectedVaultNodeLabel.make(preferences: preferences))
+        let hasMatureReview = mature && vault.pendingWithdrawals.filter(\.isActive).allSatisfy {
+            ProtectedVaultMaturityPresentation.hasReview($0, info: refreshState.lastSuccessfulInfo)
+        }
         Form {
             if let storageError = protectedVaultStore.storageError {
                 Section {
@@ -5444,10 +5495,10 @@ private struct ProtectedVaultDetailView: View {
                     } else if refreshState.statusTitle(lastKnown: vault.status.title) == "Unavailable" {
                         Label("Unavailable", systemImage: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
-                    } else if vault.status == .spent || vault.status == .active {
+                    } else if vault.status == .spent || vault.status == .active || mature {
                         HStack(spacing: 6) {
                             Image(systemName: "checkmark.circle.fill")
-                            Text(vault.status == .spent ? "Spent" : "Secured")
+                            Text(vault.status == .spent ? "Spent" : (mature ? "Active" : "Secured"))
                         }
                         .fixedSize()
                         .foregroundStyle(.green)
@@ -5613,7 +5664,14 @@ private struct ProtectedVaultDetailView: View {
                 }
             }
 
-            if let pending = vault.pendingWithdrawals.last(where: { $0.isActive }) {
+            if hasMatureReview {
+                Section {
+                    ProtectedVaultSecurityChecksCard(checks: matureProtectedVaultChecks())
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                }
+            }
+            if !mature, let pending = vault.pendingWithdrawals.last(where: { $0.isActive }) {
                 Section("Security Delay in Progress") {
                     Text("Waiting for the configured delay to finish.")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -6242,7 +6300,7 @@ private struct TestnetProtectedVaultSpendView: View {
                     }
                     // The completion path is progress-only until it can enter preparation.
                     // Recovery remains a signable transaction during the countdown.
-                    if path != .mature || canPrepareReview {
+                    if path != .mature || hasVerifiedMaturity {
                         Section {
                             Group {
                                 if needsWithdrawalDestination {
@@ -6277,21 +6335,13 @@ private struct TestnetProtectedVaultSpendView: View {
                                 TimelineView(.periodic(from: .now, by: 1)) { clock in
                                     let ready = pending.pendingBlockDAAScore != nil && pendingCurrentDAA != nil
                                         && remainingDelaySeconds(for: pending, delayDAA: delayDAA(for: vault), at: clock.date) <= 0
-                                    signTransactionButton
+                                    spendActionButton
                                         .disabled(!ready)
                                         .task(id: ready) {
                                             if ready { requestReviewPreparation() }
                                         }
                                 }
-                            } else { signTransactionButton }
-                            if let preparedSpend, CovenantNetworkPolicy.permitsLocalSigning(preferences.network),
-                               TestnetSeedStore.isStored(for: preparedSpend.signingProfileID) {
-                                Button { Task { await broadcastPreparedSpend() } } label: {
-                                    BroadcastTransactionLabel(isBusy: isWorking)
-                                }
-                                .buttonStyle(.bordered).tint(.secondary)
-                                .disabled(isWorking || reviewCoordinator.isPreparing)
-                            }
+                            } else { spendActionButton }
                             if canRetryReview {
                                 Button("Retry") { retryReview() }
                                     .buttonStyle(.bordered).tint(.secondary)
@@ -6398,10 +6448,30 @@ private struct TestnetProtectedVaultSpendView: View {
         path == .beginDelay && otherAddress.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var hasVerifiedMaturity: Bool {
+        guard let vault else { return false }
+        if let pending = selectedPending, let score = pendingCurrentDAA,
+           let block = pending.pendingBlockDAAScore,
+           CovenantDAAMaturity.pendingIsSpendable(currentDAA: score, blockDAA: block,
+                                                 delayDAA: delayDAA(for: vault)) { return true }
+        return ProtectedVaultMaturityPresentation.isMature(vault,
+            info: protectedVaultStore.refreshState(for: vault.id).lastSuccessfulInfo,
+            network: preferences.network.title, nodeLabel: ProtectedVaultNodeLabel.make(preferences: preferences))
+    }
+
     private var withdrawalReviewChecks: [ProtectedVaultSecurityCheck] {
         let passed: Bool? = preparedSpend.map {
             $0.selection == reviewSelection && reviewCoordinator.isCurrent($0.generation)
         } ?? (errorMessage == nil ? nil : false)
+        if path == .mature, passed == nil, let pending = selectedPending,
+           let vault {
+            let info = protectedVaultStore.refreshState(for: vault.id).lastSuccessfulInfo
+            if ProtectedVaultMaturityPresentation.isMature(vault, info: info,
+                network: preferences.network.title, nodeLabel: ProtectedVaultNodeLabel.make(preferences: preferences)),
+               ProtectedVaultMaturityPresentation.hasReview(pending, info: info) {
+                return matureProtectedVaultChecks()
+            }
+        }
         return withdrawalChecks(signed: false, passed: passed)
     }
 
@@ -6544,16 +6614,42 @@ private struct TestnetProtectedVaultSpendView: View {
         return true
     }
 
-    private var signTransactionButton: some View {
-        Button { Task { await prepareHardwareSigning() } } label: {
-            Group {
-                if isWorking || reviewCoordinator.isPreparing { ProgressView() }
-                else { Text("Sign Transaction") }
+    private var usesLocalCovenantSigning: Bool {
+        guard preferences.network == .testnet10, let preparedSpend,
+              let signer = walletStore.profiles.first(where: { $0.id == preparedSpend.signingProfileID }),
+              signer.isLocalTestnetWallet,
+              let selected = walletStore.selectedProfile else { return false }
+        return selected.isLocalTestnetWallet
+    }
+
+    private var showsLocalBroadcastAction: Bool {
+        guard preferences.network == .testnet10,
+              let vault, walletStore.selectedProfileID == vault.profileID,
+              walletStore.selectedProfile?.isLocalTestnetWallet == true else { return false }
+        if preparedSpend != nil { return usesLocalCovenantSigning }
+        // Recovery can use a different account. Wait for its signer to be resolved.
+        return path != .emergency && path != .cancel
+    }
+
+    @ViewBuilder
+    private var spendActionButton: some View {
+        if showsLocalBroadcastAction {
+            Button { Task { await broadcastPreparedSpend() } } label: {
+                BroadcastTransactionLabel(isBusy: isWorking)
             }
-            .frame(maxWidth: .infinity)
+            .modifier(ProtectedVaultActionButtonModifier(isProtectedVault: true))
+            .disabled(!usesLocalCovenantSigning || !canPrepareReview || isWorking || reviewCoordinator.isPreparing)
+        } else {
+            Button { Task { await prepareHardwareSigning() } } label: {
+                Group {
+                    if isWorking || reviewCoordinator.isPreparing { ProgressView() }
+                    else { Text("Sign Transaction") }
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .modifier(ProtectedVaultActionButtonModifier(isProtectedVault: true))
+            .disabled(preparedSpend == nil || !canPrepareReview || isWorking || reviewCoordinator.isPreparing)
         }
-        .modifier(ProtectedVaultActionButtonModifier(isProtectedVault: true))
-        .disabled(preparedSpend == nil || !canPrepareReview || isWorking || reviewCoordinator.isPreparing)
     }
 
     @MainActor private func invalidateReview() {
@@ -6902,6 +6998,10 @@ private struct TestnetProtectedVaultSpendView: View {
                 sourceAddress: sourceAddress, sourceOutpoint: utxo.id, sourceUTXO: utxo, network: network,
                 pendingDescriptor: pendingDescriptor, pendingID: pending?.id
             )
+            if path == .mature, let pending, let score = pendingCurrentDAA {
+                protectedVaultStore.recordMatureReview(vaultID: vault.id, pendingID: pending.id,
+                    output: utxo, currentDAA: score, preferences: preferences)
+            }
         } catch {
             if !(error is CancellationError), reviewCoordinator.isCurrent(generation), reviewSelection == selection {
                 errorMessage = error.localizedDescription
@@ -7008,7 +7108,7 @@ private struct TestnetProtectedVaultSpendView: View {
                 }
                 signed = hardwareSignedSpend.signed
             } else {
-                guard CovenantNetworkPolicy.permitsLocalSigning(preferences.network) else {
+                guard usesLocalCovenantSigning else {
                     throw KasSignerEngine.EngineError.javascript("Sign this transaction with M5.")
                 }
                 let mnemonic = try TestnetSeedStore.load(for: preparedSpend.signingProfileID)
@@ -8237,9 +8337,11 @@ private struct VerifiedVaultFundingReviewView: View {
 
             Section {
                 VStack(spacing: 12) {
-                    Button("Sign Transaction") { showingM5Signing = true }
-                        .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 12)
-                    if CovenantNetworkPolicy.permitsLocalSigning(preferences.network), TestnetSeedStore.isStored(for: review.profileID) {
+                    if !usesLocalCovenantSigning {
+                        Button("Sign Transaction") { showingM5Signing = true }
+                            .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 12)
+                    }
+                    if usesLocalCovenantSigning {
                         Button {
                             Task { await authorizeAndContinueFunding() }
                         } label: {
@@ -8390,9 +8492,14 @@ private struct VerifiedVaultFundingReviewView: View {
         return txid
     }
 
+    private var usesLocalCovenantSigning: Bool {
+        preferences.network == .testnet10
+            && walletStore.profiles.first(where: { $0.id == review.profileID })?.isLocalTestnetWallet == true
+    }
+
     @MainActor
     private func signAndBroadcastVerifiedFunding() async {
-        guard !isBroadcastingTestnet, CovenantNetworkPolicy.permitsLocalSigning(preferences.network) else { return }
+        guard !isBroadcastingTestnet, usesLocalCovenantSigning else { return }
         isBroadcastingTestnet = true
         fundingError = nil
         defer { isBroadcastingTestnet = false }
@@ -8420,7 +8527,7 @@ private struct VerifiedVaultFundingReviewView: View {
             return
         }
 
-        if CovenantNetworkPolicy.supports(preferences.network) {
+        if usesLocalCovenantSigning {
             await signAndBroadcastVerifiedFunding()
         } else {
             showingM5Signing = true
@@ -8483,7 +8590,7 @@ struct SendTransactionTypeSelectionView: View {
                     transactionTypeCard(
                         .standard,
                         title: "Standard",
-                        subtitle: "1–4 recipients • 0–1 change output",
+                        subtitle: "1–4 recipients • 0–1 change outputs",
                         detail: "The simplest option with the lowest transaction fee.",
                         systemImage: "arrow.up.right"
                     )

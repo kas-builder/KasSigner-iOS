@@ -27,6 +27,9 @@
 		ABCD00000000000000000006 /* KasSigner/Models/TangemProofCodec.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABCD00000000000000000007 /* KasSigner/Models/TangemProofCodec.swift */; };
 		ABCD00000000000000000008 /* KasSignerTests/TangemProofTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABCD00000000000000000009 /* KasSignerTests/TangemProofTests.swift */; };
 		ABCD00000000000000000010 /* KasSigner/Models/TangemFundedTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABCD00000000000000000011 /* KasSigner/Models/TangemFundedTest.swift */; };
+		AE1000000000000000000001 /* KasSigner/Notifications/NotificationSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2000000000000000000001 /* KasSigner/Notifications/NotificationSettings.swift */; };
+		AE1000000000000000000002 /* KasSigner/Notifications/NotificationsSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2000000000000000000002 /* KasSigner/Notifications/NotificationsSettingsView.swift */; };
+		AE3000000000000000000001 /* notification-backend in Resources */ = {isa = PBXBuildFile; fileRef = AE4000000000000000000001 /* notification-backend */; };
 		C20000000000000000000001 /* KasSigner/Views/SendDestinationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000002 /* KasSigner/Views/SendDestinationView.swift */; };
 		C35D9E1F30415263748596A8 /* KasSigner/Models/WalletImportResult.swift in Sources */ = {isa = PBXBuildFile; fileRef = D46E0F2131425364758697B9 /* KasSigner/Models/WalletImportResult.swift */; };
 		C70000000000000000000001 /* KasSigner/Services/AppLockService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C70000000000000000000003 /* KasSigner/Services/AppLockService.swift */; };
@@ -47,9 +50,6 @@
 		F50000000000000000000002 /* KasSigner/Resources/PriceHistory/KaspaDailyUSD.csv in Resources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000004 /* KasSigner/Resources/PriceHistory/KaspaDailyUSD.csv */; };
 		F60000000000000000000001 /* KasSigner/Models/PortfolioCSVImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F60000000000000000000002 /* KasSigner/Models/PortfolioCSVImporter.swift */; };
 		F70000000000000000000001 /* KasSignerTests/WalletStoreUpdateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F70000000000000000000002 /* KasSignerTests/WalletStoreUpdateTests.swift */; };
-		AE1000000000000000000001 /* KasSigner/Notifications/NotificationSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2000000000000000000001 /* KasSigner/Notifications/NotificationSettings.swift */; };
-		AE1000000000000000000002 /* KasSigner/Notifications/NotificationsSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2000000000000000000002 /* KasSigner/Notifications/NotificationsSettingsView.swift */; };
-		AE3000000000000000000001 /* notification-backend in Resources */ = {isa = PBXBuildFile; fileRef = AE4000000000000000000001 /* notification-backend */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -75,6 +75,9 @@
 		ABCD00000000000000000007 /* KasSigner/Models/TangemProofCodec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KasSigner/Models/TangemProofCodec.swift; sourceTree = "<group>"; };
 		ABCD00000000000000000009 /* KasSignerTests/TangemProofTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KasSignerTests/TangemProofTests.swift; sourceTree = "<group>"; };
 		ABCD00000000000000000011 /* KasSigner/Models/TangemFundedTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KasSigner/Models/TangemFundedTest.swift; sourceTree = "<group>"; };
+		AE2000000000000000000001 /* KasSigner/Notifications/NotificationSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KasSigner/Notifications/NotificationSettings.swift; sourceTree = "<group>"; };
+		AE2000000000000000000002 /* KasSigner/Notifications/NotificationsSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KasSigner/Notifications/NotificationsSettingsView.swift; sourceTree = "<group>"; };
+		AE4000000000000000000001 /* notification-backend */ = {isa = PBXFileReference; lastKnownFileType = folder; path = "notification-backend"; sourceTree = "<group>"; };
 		B10000000000000000000001 /* KasSigner/Models/WalletSyncModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KasSigner/Models/WalletSyncModels.swift; sourceTree = "<group>"; };
 		B10000000000000000000002 /* KasSigner/Models/AppPreferences.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KasSigner/Models/AppPreferences.swift; sourceTree = "<group>"; };
 		B10000000000000000000003 /* KasSigner/Services/WalletSyncService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KasSigner/Services/WalletSyncService.swift; sourceTree = "<group>"; };
@@ -104,9 +107,6 @@
 		F50000000000000000000004 /* KasSigner/Resources/PriceHistory/KaspaDailyUSD.csv */ = {isa = PBXFileReference; lastKnownFileType = text; path = KasSigner/Resources/PriceHistory/KaspaDailyUSD.csv; sourceTree = "<group>"; };
 		F60000000000000000000002 /* KasSigner/Models/PortfolioCSVImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KasSigner/Models/PortfolioCSVImporter.swift; sourceTree = "<group>"; };
 		F70000000000000000000002 /* KasSignerTests/WalletStoreUpdateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KasSignerTests/WalletStoreUpdateTests.swift; sourceTree = "<group>"; };
-		AE2000000000000000000001 /* KasSigner/Notifications/NotificationSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KasSigner/Notifications/NotificationSettings.swift; sourceTree = "<group>"; };
-		AE2000000000000000000002 /* KasSigner/Notifications/NotificationsSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KasSigner/Notifications/NotificationsSettingsView.swift; sourceTree = "<group>"; };
-		AE4000000000000000000001 /* notification-backend */ = {isa = PBXFileReference; lastKnownFileType = folder; path = "notification-backend"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -402,7 +402,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 8.1;
+				MARKETING_VERSION = 9.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.baileytripp.kassigner.tangemexperiment;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -477,7 +477,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 8.1;
+				MARKETING_VERSION = 9.0;
 				PRODUCT_BUNDLE_IDENTIFIER = org.kassigner.KasSigner;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;

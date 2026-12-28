@@ -367,6 +367,8 @@ struct ProtectedVaultRefreshInfo: Codable, Equatable {
     let network: String
     let nodeLabel: String
     var currentDAAScore: UInt64? = nil
+    // Outpoint -> block DAA score for completed, verified maturity reviews.
+    var matureReviewOutpoints: [String: UInt64]? = nil
 }
 
 struct ProtectedVaultRefreshState: Codable, Equatable {
@@ -397,6 +399,10 @@ struct ProtectedVaultRefreshState: Codable, Equatable {
         attemptedNetwork = info.network
         attemptedNodeLabel = info.nodeLabel
         errorMessage = nil
+    }
+
+    mutating func updateCachedInfo(_ info: ProtectedVaultRefreshInfo) {
+        lastSuccessfulInfo = info
     }
 
     mutating func fail(message: String) {
@@ -479,6 +485,28 @@ enum CovenantDAAMaturity {
     static func pendingIsSpendable(currentDAA: UInt64, blockDAA: UInt64, delayDAA: UInt64) -> Bool {
         guard let threshold = pendingThreshold(blockDAA: blockDAA, delayDAA: delayDAA) else { return false }
         return currentDAA >= threshold
+    }
+}
+
+enum ProtectedVaultMaturityPresentation {
+    static func isMature(_ vault: ProtectedVault, info: ProtectedVaultRefreshInfo?,
+                         network: String, nodeLabel: String) -> Bool {
+        guard vault.status == .pendingWithdrawal, let info,
+              info.network == network, info.nodeLabel == nodeLabel,
+              let score = info.currentDAAScore else { return false }
+        let pending = vault.pendingWithdrawals.filter(\.isActive)
+        let minutes = vault.delayDays * 1440 + vault.delayHours * 60 + vault.delayMinutes
+        guard minutes > 0, !pending.isEmpty else { return false }
+        let delay = UInt64(minutes) * 600
+        return pending.allSatisfy { item in
+            guard item.pendingOutpoint != nil, let block = item.pendingBlockDAAScore else { return false }
+            return CovenantDAAMaturity.pendingIsSpendable(currentDAA: score, blockDAA: block, delayDAA: delay)
+        }
+    }
+
+    static func hasReview(_ pending: ProtectedVault.PendingWithdrawal, info: ProtectedVaultRefreshInfo?) -> Bool {
+        guard let outpoint = pending.pendingOutpoint, let block = pending.pendingBlockDAAScore else { return false }
+        return info?.matureReviewOutpoints?[outpoint] == block
     }
 }
 
@@ -2497,6 +2525,28 @@ final class ProtectedVaultStore: ObservableObject {
         lastOpenedAtByItemKey[lastOpenedItemKey(id: id, profileID: profileID)]
     }
 
+    func recordMatureReview(vaultID: UUID, pendingID: UUID, output: WalletUTXO, currentDAA: UInt64,
+                            preferences: AppPreferences) {
+        guard let vault = vaults.first(where: { $0.id == vaultID }),
+              let pending = vault.pendingWithdrawals.first(where: { $0.id == pendingID && $0.isActive }),
+              pending.matches(output), let block = pending.pendingBlockDAAScore, block > 0 else { return }
+        let minutes = vault.delayDays * 1440 + vault.delayHours * 60 + vault.delayMinutes
+        guard minutes > 0, CovenantDAAMaturity.pendingIsSpendable(
+            currentDAA: currentDAA, blockDAA: block, delayDAA: UInt64(minutes) * 600) else { return }
+        var state = refreshState(for: vaultID)
+        guard !state.isStale,
+              var info = state.lastSuccessfulInfo, info.network == preferences.network.title,
+              info.nodeLabel == ProtectedVaultNodeLabel.make(preferences: preferences) else { return }
+        var reviews = info.matureReviewOutpoints ?? [:]
+        let outpoint = output.id.lowercased()
+        guard reviews[outpoint] != block else { return }
+        reviews[outpoint] = block
+        info.matureReviewOutpoints = reviews
+        info.currentDAAScore = currentDAA
+        state.updateCachedInfo(info)
+        setRefreshState(state, for: vaultID)
+    }
+
     func refreshState(for vaultID: UUID) -> ProtectedVaultRefreshState {
         refreshStates[vaultID] ?? refreshStatesByVaultID[vaultID.uuidString] ?? ProtectedVaultRefreshState()
     }
@@ -2971,7 +3021,18 @@ final class ProtectedVaultStore: ObservableObject {
                 throw ExternalVaultDiscoveryError.changedDuringRefresh
             }
             try Task.checkCancellation()
-            let info = ProtectedVaultRefreshInfo(checkedAt: Date(), network: network, nodeLabel: nodeLabel)
+            var info = ProtectedVaultRefreshInfo(checkedAt: Date(), network: network, nodeLabel: nodeLabel)
+            if vault.pendingWithdrawals.contains(where: \.isActive),
+               vault.pendingWithdrawals.filter(\.isActive).allSatisfy({ item in
+                   pendingUTXOs.contains { item.matches($0) && $0.blockDAAScore > 0 }
+               }) {
+                info.currentDAAScore = try? await engine.getTestnet10DAAScore(nodeConfiguration: nodeConfiguration)
+                try Task.checkCancellation()
+                guard isCurrent(), preferences.network == selectedNetwork,
+                      NSDictionary(dictionary: preferences.nodeConfiguration).isEqual(to: nodeConfiguration) else {
+                    throw ExternalVaultDiscoveryError.changedDuringRefresh
+                }
+            }
             guard try applyVerifiedRefresh(snapshot: vault, roots: result.utxos, pendingUTXOs: pendingUTXOs,
                                            discovered: discovered, completions: completions, rootCompletions: rootCompletions,
                                            completedLifecycles: completedLifecycles, revertedStarts: revertedStarts,
@@ -3199,7 +3260,23 @@ final class ProtectedVaultStore: ObservableObject {
         else if !completions.isEmpty || !rootCompletions.isEmpty || !completedLifecycles.isEmpty { status = .spent }
         else { status = snapshot.fundingTransactionID == nil ? .localDraft : .fundingBroadcast }
         var refreshed = refreshState(for: snapshot.id)
-        if completeHistory { refreshed.succeed(with: info) }
+        if completeHistory {
+            var updatedInfo = info
+            if let previous = refreshed.lastSuccessfulInfo, previous.network == info.network,
+               previous.nodeLabel == info.nodeLabel, let reviews = previous.matureReviewOutpoints {
+                let retained = reviews.filter { outpoint, block in
+                    pending.contains { item in
+                        item.isActive && item.pendingOutpoint == outpoint && item.pendingBlockDAAScore == block
+                            && pendingUTXOs.contains { item.matches($0) }
+                    }
+                }
+                updatedInfo.matureReviewOutpoints = retained.isEmpty ? nil : retained
+                if !retained.isEmpty && updatedInfo.currentDAAScore == nil {
+                    updatedInfo.currentDAAScore = previous.currentDAAScore
+                }
+            }
+            refreshed.succeed(with: updatedInfo)
+        }
         let trackedSources = completeHistory ? roots.map(\.id)
             : Array(Set(snapshot.fundingOutpoints + roots.map(\.id))).sorted()
         let saved = commit {
