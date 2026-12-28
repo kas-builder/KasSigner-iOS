@@ -65,6 +65,7 @@ final class KaspaLiveRPCService: ObservableObject {
         let profileID: UUID
         let nodeURL: URL
         let addresses: [String]
+        let usesKip22Subscriptions: Bool
         let usesTangemSubscriptions: Bool
     }
 
@@ -122,6 +123,7 @@ final class KaspaLiveRPCService: ObservableObject {
             profileID: profile.id,
             nodeURL: url,
             addresses: addresses,
+            usesKip22Subscriptions: profile.isKip22Wallet,
             usesTangemSubscriptions: profile.isTangemWallet
         )
 
@@ -193,7 +195,7 @@ final class KaspaLiveRPCService: ObservableObject {
                 if let subscriptionRequest {
                     request = try await subscriptionRequest(address, UInt64(offset + 1))
                 } else {
-                    request = try await engine.buildUTXOSubscriptionRequest(address: address, requestID: UInt64(offset + 1), tangem: configuration.usesTangemSubscriptions)
+                    request = try await engine.buildUTXOSubscriptionRequest(address: address, requestID: UInt64(offset + 1), tangem: configuration.usesTangemSubscriptions, kip22: configuration.usesKip22Subscriptions)
                 }
                 try Task.checkCancellation()
                 guard generation == connectionGeneration else { return }

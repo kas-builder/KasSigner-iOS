@@ -7,6 +7,13 @@ enum WalletSigningMode: String, Codable {
     case tangem
 }
 
+enum WalletAddressFormat: String, Codable, CaseIterable, Identifiable {
+    case standard
+    case kip22
+    var id: String { rawValue }
+    var title: String { self == .standard ? "Standard" : "KIP-22 (Experimental)" }
+}
+
 struct TangemAccountDescriptor: Codable, Equatable {
     let cardID: String
     let accountPath: String
@@ -17,6 +24,8 @@ struct WalletProfile: Identifiable, Codable, Equatable {
     var name: String
     let kpub: String
     let network: String
+    let addressFormat: WalletAddressFormat
+    var isKip22Wallet: Bool { addressFormat == .kip22 }
     let signingMode: WalletSigningMode
     var tangem: TangemAccountDescriptor?
 
@@ -40,7 +49,7 @@ struct WalletProfile: Identifiable, Codable, Equatable {
     /// existing protected-vault fingerprints; kpubs are case-sensitive.
     /// This identifies an account, but does not authenticate ownership.
     var stableIdentity: String {
-        let identity = "\(network.lowercased()):\(kpub)"
+        let identity = (isKip22Wallet ? "kip22:" : "") + "\(network.lowercased()):\(kpub)"
         return SHA256.hash(data: Data(identity.utf8))
             .map { String(format: "%02x", $0) }.joined()
     }
@@ -61,8 +70,10 @@ struct WalletProfile: Identifiable, Codable, Equatable {
         requiresInitialHistorySync: Bool = false,
         requiresTestnetVaultRecovery: Bool = false,
         signingMode: WalletSigningMode? = nil,
-        tangem: TangemAccountDescriptor? = nil
+        tangem: TangemAccountDescriptor? = nil,
+        addressFormat: WalletAddressFormat = .standard
     ) {
+        self.addressFormat = addressFormat
         self.id = id
         self.tangem = tangem
         self.name = name
@@ -86,6 +97,7 @@ struct WalletProfile: Identifiable, Codable, Equatable {
         case name
         case kpub
         case network
+        case addressFormat
         case signingMode
         case tangem
         case importedAt
@@ -108,6 +120,10 @@ struct WalletProfile: Identifiable, Codable, Equatable {
         network = try container.decode(String.self, forKey: .network)
         signingMode = try container.decodeIfPresent(WalletSigningMode.self, forKey: .signingMode)
             ?? (network == KaspaNetwork.testnet10.rawValue ? .localTestnet : .external)
+        addressFormat = try container.decodeIfPresent(WalletAddressFormat.self, forKey: .addressFormat) ?? .standard
+        guard addressFormat == .standard || (network == "testnet-10" && signingMode == .localTestnet) else {
+            throw DecodingError.dataCorruptedError(forKey: .addressFormat, in: container, debugDescription: "Unsupported KIP-22 signing configuration")
+        }
         tangem = try container.decodeIfPresent(TangemAccountDescriptor.self, forKey: .tangem)
         importedAt = try container.decode(Date.self, forKey: .importedAt)
         receiveAddresses = try container.decode([String].self, forKey: .receiveAddresses)

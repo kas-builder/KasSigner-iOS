@@ -220,6 +220,21 @@ fn standard_relay_mass(input_count: usize, output_script_lengths: &[usize]) -> R
     Ok(compute_mass.max(normalized_transient))
 }
 
+// Ordinary single-key P2SH spends carry a 34-byte redeem script and its push.
+fn p2sh_input_overhead(inputs: &[crate::rpc::UtxoEntry]) -> u64 {
+    inputs.iter().filter(|i| i.covenant_id.is_none() && i.script_public_key.len() == 35
+        && i.script_public_key[0..2] == [0xaa,0x20] && i.script_public_key[34] == 0x87).count() as u64 * 35
+}
+fn compute_mass_for_inputs(inputs: &[crate::rpc::UtxoEntry], lengths: &[usize]) -> Result<u64,String> {
+    Ok(standard_compute_mass(inputs.len(), lengths)? + p2sh_input_overhead(inputs))
+}
+fn relay_mass_for_inputs(inputs: &[crate::rpc::UtxoEntry], lengths: &[usize]) -> Result<u64,String> {
+    let overhead = p2sh_input_overhead(inputs);
+    let compute = compute_mass_for_inputs(inputs, lengths)?;
+    let bytes = 94 + 118 * inputs.len() as u64 + lengths.iter().map(|n| 18 + *n as u64).sum::<u64>() + overhead;
+    Ok(compute.max(2 * bytes))
+}
+
 fn minimum_relay_fee(relay_mass: u64) -> u64 {
     let fee = relay_mass.saturating_mul(MINIMUM_RELAY_TRANSACTION_FEE) / 1000;
     if fee == 0 {
@@ -327,7 +342,7 @@ pub fn plan_explicit_change_fee(
     let mut script_lengths = Vec::with_capacity(recipient_scripts.len() + change_scripts.len());
     script_lengths.extend(recipient_scripts.iter().map(Vec::len));
     script_lengths.extend(change_scripts.iter().map(Vec::len));
-    let compute_mass = standard_compute_mass(selected.len(), &script_lengths)?;
+    let compute_mass = compute_mass_for_inputs(&selected, &script_lengths)?;
     let inputs: Vec<(u64, u64)> = selected.iter().map(|utxo| (utxo.amount, if utxo.covenant_id.is_some() { 2 } else { 1 })).collect();
 
     for _ in 0..64 {
@@ -346,7 +361,7 @@ pub fn plan_explicit_change_fee(
             ));
         }
         let fee = if exact_fee_sompi > 0 {
-            let minimum_fee = minimum_relay_fee(standard_relay_mass(selected.len(), &script_lengths)?);
+            let minimum_fee = minimum_relay_fee(relay_mass_for_inputs(&selected, &script_lengths)?);
             if exact_fee_sompi < minimum_fee {
                 return Err(format!(
                     "Custom fee is below the minimum relay fee of {} sompi",
@@ -355,7 +370,7 @@ pub fn plan_explicit_change_fee(
             }
             exact_fee_sompi
         } else {
-            fee_for_mass(standard_relay_mass(selected.len(), &script_lengths)?, mass, fee_rate_sompi_per_gram)?
+            fee_for_mass(relay_mass_for_inputs(&selected, &script_lengths)?, mass, fee_rate_sompi_per_gram)?
         };
         let available_change = selected_total
             .checked_sub(recipient_total)
@@ -457,9 +472,9 @@ fn standard_send_plan(
             .ok_or_else(|| "Selected UTXO total overflow".to_string())
     })?;
     let inputs: Vec<(u64, u64)> = selected.iter().map(|u| (u.amount, if u.covenant_id.is_some() { 2 } else { 1 })).collect();
-    let compute_no_change = standard_compute_mass(selected.len(), &[destination_script_len])?;
+    let compute_no_change = compute_mass_for_inputs(&selected, &[destination_script_len])?;
     let compute_with_change =
-        standard_compute_mass(selected.len(), &[destination_script_len, change_script_len])?;
+        compute_mass_for_inputs(&selected, &[destination_script_len, change_script_len])?;
 
     let policy_fee = |compute_mass: u64, transaction_mass: u64| -> Result<u64, String> {
         let script_lengths = if compute_mass == compute_no_change {
@@ -467,7 +482,7 @@ fn standard_send_plan(
         } else {
             vec![destination_script_len, change_script_len]
         };
-        let minimum = minimum_relay_fee(standard_relay_mass(selected.len(), &script_lengths)?);
+        let minimum = minimum_relay_fee(relay_mass_for_inputs(&selected, &script_lengths)?);
         if exact_fee > 0 {
             if exact_fee < minimum {
                 return Err(format!(
@@ -477,7 +492,7 @@ fn standard_send_plan(
             }
             Ok(exact_fee)
         } else {
-            fee_for_mass(standard_relay_mass(selected.len(), &script_lengths)?, transaction_mass, fee_rate)
+            fee_for_mass(relay_mass_for_inputs(&selected, &script_lengths)?, transaction_mass, fee_rate)
         }
     };
 
@@ -1710,7 +1725,7 @@ pub async fn create_send_pskb_with_utxos(
             Vec::with_capacity(recipient_scripts.len() + explicit_change_scripts.len());
         script_lengths.extend(recipient_scripts.iter().map(Vec::len));
         script_lengths.extend(explicit_change_scripts.iter().map(Vec::len));
-        let compute_mass = standard_compute_mass(selected.len(), &script_lengths)?;
+        let compute_mass = compute_mass_for_inputs(&selected, &script_lengths)?;
         let inputs: Vec<(u64, u64)> = selected.iter().map(|utxo| (utxo.amount, if utxo.covenant_id.is_some() { 2 } else { 1 })).collect();
         let mut storage_outputs = Vec::with_capacity(recipients.len() + change_outputs.len());
         storage_outputs.extend(
@@ -1726,7 +1741,7 @@ pub async fn create_send_pskb_with_utxos(
                 mass, MAX_STANDARD_MASS
             ));
         }
-        let minimum_fee = minimum_relay_fee(standard_relay_mass(selected.len(), &script_lengths)?);
+        let minimum_fee = minimum_relay_fee(relay_mass_for_inputs(&selected, &script_lengths)?);
         if exact_fee_sompi > 0 {
             if actual_fee != exact_fee_sompi {
                 return Err("Change amounts do not preserve the exact custom fee".into());
@@ -1738,7 +1753,7 @@ pub async fn create_send_pskb_with_utxos(
                 ));
             }
         } else {
-            let required_fee = fee_for_mass(standard_relay_mass(selected.len(), &script_lengths)?, mass, fee_rate_sompi_per_gram)?;
+            let required_fee = fee_for_mass(relay_mass_for_inputs(&selected, &script_lengths)?, mass, fee_rate_sompi_per_gram)?;
             if actual_fee < required_fee {
                 return Err(format!(
                     "The selected fee requires at least {} sompi for these outputs",

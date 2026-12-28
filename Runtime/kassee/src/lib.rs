@@ -48,6 +48,7 @@ mod rpc;
 mod stealth;
 mod stealth_api;
 mod testnet_hot_wallet;
+pub mod kip22;
 pub mod tangem_test;
 pub mod tangem_send;
 mod vault_api;

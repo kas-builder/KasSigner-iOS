@@ -340,6 +340,9 @@ pub fn parse_summary(wire_hex: &str, network_prefix: &str) -> Result<PsktSummary
 /// This is intentionally narrow: Protected Vault initial funding has ordinary
 /// wallet P2PK inputs and no covenant-bound outputs. Anything else fails closed.
 pub fn verify_standard_p2pk_signatures(wire_hex: &str) -> Result<(), String> {
+    if crate::vault_policy::decode(wire_hex)?["global"]["proprietaries"].get("kip22").is_some() {
+        return crate::kip22::verify(wire_hex);
+    }
     verify_pskb_signatures(wire_hex, false)
 }
 
@@ -2852,7 +2855,10 @@ pub(crate) fn build_consensus_input(
             .get("proprietaries")
             .and_then(|v| v.get("protectedVaultV2Path"))
             .and_then(Value::as_str);
-        if let Some(path) = protected_vault_v2_path {
+        if crate::kip22::is_redeem(rs) {
+            if crate::kspt::protected_vault_p2sh_script(rs) != spk_script { return Err("KIP-22 redeem commitment mismatch".into()); }
+            crate::kip22::signature_script(rs, &partial_map)?
+        } else if let Some(path) = protected_vault_v2_path {
             build_protected_vault_v2_sig_script(
                 rs,
                 &partial_map,

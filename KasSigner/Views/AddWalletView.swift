@@ -171,6 +171,7 @@ struct AddWalletView: View {
         case local = "Hot Wallet"
         case tangem = "Tangem"
     }
+    @State private var addressFormat: WalletAddressFormat = .standard
     @State private var testnetAccountType: TestnetAccountType = .external
     @State private var walletName = ""
     @State private var kpub = ""
@@ -204,6 +205,17 @@ struct AddWalletView: View {
                         }
                     }
                     .disabled(isImporting)
+                }
+                if preferences.network == .testnet10 && testnetAccountType != .tangem {
+                    Section {
+                        Picker("Address Format", selection: $addressFormat) {
+                            Text(WalletAddressFormat.standard.title).tag(WalletAddressFormat.standard)
+                            if testnetAccountType == .local {
+                                Text(WalletAddressFormat.kip22.title).tag(WalletAddressFormat.kip22)
+                            }
+                        }
+                        .disabled(isImporting)
+                    }
                 }
                 if preferences.network == .testnet10 && testnetAccountType == .local {
                     Section("Testnet 10 Account") {
@@ -396,6 +408,7 @@ struct AddWalletView: View {
             }
         }
         .interactiveDismissDisabled((preferences.network == .testnet10 || usesTangemImport) && (isImporting || testnetImport.isRunning))
+        .onChange(of: testnetAccountType) { _, _ in addressFormat = .standard }
         .tint(teal)
     }
 
@@ -425,7 +438,7 @@ struct AddWalletView: View {
         errorMessage = nil
         defer { isImporting = false }
         do {
-            let result = try await engine.testnetHotWallet(mnemonic: restore ? recoveryWords : nil)
+            let result = try await engine.testnetHotWallet(mnemonic: restore ? recoveryWords : nil, addressFormat: addressFormat)
             if let existing = walletStore.profiles.first(where: {
                 $0.network == KaspaNetwork.testnet10.rawValue && $0.kpub == result.wallet.kpub
             }) {

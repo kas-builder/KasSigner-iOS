@@ -250,7 +250,7 @@ struct SendDestinationView: View {
         }
         while lengths.count < recipientCount + changeCount { lengths.append(34) }
         return StandardSendFee.estimate(inputCount: selectedUTXOs.count,
-            outputScriptLengths: lengths, rate: rate)
+            outputScriptLengths: lengths, rate: rate, kip22Inputs: profile.isKip22Wallet)
     }
 
     private var provisionalFeeSompi: UInt64? {
@@ -927,7 +927,7 @@ struct SendDestinationView: View {
 
             let summary = try await engine.summarizePSKB(pskb, network: preferences.network)
 
-            guard let requiredFee = StandardSendFee.requiredFee(summary: summary, rate: freshFeeRate, tangemInputs: activeProfile.isTangemWallet),
+            guard let requiredFee = StandardSendFee.requiredFee(summary: summary, rate: freshFeeRate, tangemInputs: activeProfile.isTangemWallet, kip22Inputs: activeProfile.isKip22Wallet),
                   let actualFee = summary.feeSompi else {
                 showBuildError("Could not calculate the transaction fee. Try again.")
                 return
@@ -2435,7 +2435,8 @@ private struct VerifiedTransactionReviewView: View {
             )
             let summary = try await engine.summarizePSKB(review.unsignedPSKB, network: selectedNetwork)
             guard let requiredFee = StandardSendFee.requiredFee(summary: summary,
-                    rate: review.usesExactFee ? 0 : estimate.normalSompiPerGram) else {
+                    rate: review.usesExactFee ? 0 : estimate.normalSompiPerGram,
+                    kip22Inputs: walletStore.profiles.first(where: { $0.id == review.profileID })?.isKip22Wallet == true) else {
                 return "Could not verify the transaction fee. Go back and try again."
             }
             if review.feeSompi < requiredFee {
@@ -2748,7 +2749,7 @@ private struct VerifiedTransactionReviewView: View {
             try CovenantNetworkPolicy.requireCurrentReview(context,
                 current: .init(network: preferences.network.rawValue, node: preferences.nodeConfiguration),
                 accountID: review.profileID, selectedAccountID: walletStore.selectedProfileID)
-            guard walletStore.profiles.contains(where: { $0.id == profile.id && $0.kpub == profile.kpub && $0.isLocalTestnetWallet }) else {
+            guard walletStore.profiles.contains(where: { $0.id == profile.id && $0.kpub == profile.kpub && $0.isLocalTestnetWallet && $0.addressFormat == profile.addressFormat }) else {
                 throw SendVerificationError.walletStateChanged
             }
         }
@@ -2777,16 +2778,22 @@ private struct VerifiedTransactionReviewView: View {
             let unsigned = try await engine.summarizePSKB(review.unsignedPSKB, network: .testnet10)
             try verifyContext()
             let mnemonic = try TestnetSeedStore.load(for: profile.id)
-            let signed = try await engine.signTestnet10FundingPSKB(review.unsignedPSKB, mnemonic: mnemonic)
+            let signed = try await (profile.isKip22Wallet
+                ? engine.signKip22PSKB(review.unsignedPSKB, mnemonic: mnemonic)
+                : engine.signTestnet10FundingPSKB(review.unsignedPSKB, mnemonic: mnemonic))
             try verifyContext()
             let signedSummary = try await engine.summarizePSKB(signed, network: .testnet10)
             try SignedProtectedVaultFundingVerifier.verify(unsigned: unsigned, signed: signedSummary)
             try await engine.verifyStandardPSKBSignatures(signed)
-            _ = try await engine.finalizeSignedPSKB(signed)
+            if profile.isKip22Wallet { try await engine.finalizeKip22PSKB(signed) }
+            else { _ = try await engine.finalizeSignedPSKB(signed) }
             try verifyContext()
             guard let txid = try await TransactionBroadcastAuthorization.run(verifyContext: verifyContext,
                 authorize: { await appLockService.authorizeTransactionBroadcast() },
-                broadcast: { try await engine.broadcastSignedPSKB(signed, nodeConfiguration: node) }) else {
+                broadcast: {
+                    if profile.isKip22Wallet { return try await engine.broadcastKip22PSKB(signed, nodeConfiguration: node) }
+                    return try await engine.broadcastSignedPSKB(signed, nodeConfiguration: node)
+                }) else {
                 testnetErrorMessage = appLockService.authenticationError.map {
                     "Authentication failed: \($0)"
                 } ?? "Authentication is required to broadcast this transaction."

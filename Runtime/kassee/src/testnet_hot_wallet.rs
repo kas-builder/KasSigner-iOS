@@ -130,14 +130,19 @@ impl ExtendedPrivateKey {
 }
 
 pub fn import(mnemonic: &str) -> Result<HotWalletImport, String> {
+    import_for_purpose(mnemonic, 44)
+}
+
+pub(crate) fn import_for_purpose(mnemonic: &str, purpose: u32) -> Result<HotWalletImport, String> {
+    if purpose != 44 && purpose != 22 { return Err("Unsupported wallet purpose".into()); }
     let mnemonic = normalized_mnemonic(mnemonic)?;
     let seed = pbkdf2_seed(&mnemonic)?;
     let account = ExtendedPrivateKey::master(&seed)?
-        .derive(HARDENED + 44)?
+        .derive(HARDENED + purpose)?
         .derive(HARDENED + 111_111)?
         .derive(HARDENED)?;
     let parent = ExtendedPrivateKey::master(&seed)?
-        .derive(HARDENED + 44)?
+        .derive(HARDENED + purpose)?
         .derive(HARDENED + 111_111)?;
     let parent_bytes = parent.secret.public_key().to_encoded_point(true);
     let fingerprint = ripemd::Ripemd160::digest(Sha256::digest(parent_bytes.as_bytes()));
@@ -160,19 +165,28 @@ pub fn import(mnemonic: &str) -> Result<HotWalletImport, String> {
 }
 
 pub fn generate() -> Result<HotWalletImport, String> {
+    generate_for_purpose(44)
+}
+
+pub(crate) fn generate_for_purpose(purpose: u32) -> Result<HotWalletImport, String> {
     let mut entropy = [0u8; 16];
     getrandom::getrandom(&mut entropy).map_err(|_| "Secure random generation failed")?;
-    import(&mnemonic_from_entropy(&entropy))
+    import_for_purpose(&mnemonic_from_entropy(&entropy), purpose)
 }
 
 pub fn private_key_for(mnemonic: &str, chain: u32, index: u32) -> Result<[u8; 32], String> {
+    private_key_for_purpose(mnemonic, chain, index, 44)
+}
+
+pub(crate) fn private_key_for_purpose(mnemonic: &str, chain: u32, index: u32, purpose: u32) -> Result<[u8; 32], String> {
+    if purpose != 44 && purpose != 22 { return Err("Unsupported wallet purpose".into()); }
     if chain > 1 || index >= HARDENED {
         return Err("Invalid Testnet wallet derivation path".into());
     }
     let mnemonic = normalized_mnemonic(mnemonic)?;
     let seed = pbkdf2_seed(&mnemonic)?;
     let key = ExtendedPrivateKey::master(&seed)?
-        .derive(HARDENED + 44)?
+        .derive(HARDENED + purpose)?
         .derive(HARDENED + 111_111)?
         .derive(HARDENED)?
         .derive(chain)?

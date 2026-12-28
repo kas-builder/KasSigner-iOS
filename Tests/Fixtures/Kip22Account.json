@@ -1,0 +1,50 @@
+{
+  "note": "Independent Python standard-library BIP32/secp256k1/CashAddr arithmetic; public BIP39 test vector only.",
+  "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+  "ktub": "ktub23t3ZihZtKnQV1kdU8gtVWeUzFQedUL1pBqnbKQ7kYSMfGAUuE8bjmWQkARLW5Rwp2JGtfqRFGXBj8R95uVH2TUnCtXRE2WVYzth8uoBzmp",
+  "kpub": "kpub2KC7syqtvM4VJxXmeNW1AkqXjbXRjDayvwZ45A5oakHNxy95EPCxAYeNxjKLR84TyEfovttqEBNG23vaZZzdZRJRCV5hXjD5yFi8XyCF1rU",
+  "vectors": [
+    {
+      "chain": 0,
+      "index": 0,
+      "publicKey": "02fa507ef4400da1016770879248322820e16cdea980b83261b5bb5d384f2e2b45",
+      "testnet": "kaspatest:pq02dzckvs0g6hhl9s9c484fv0wsd93sltwct9symfad4yw062w5y52nqyphe",
+      "mainnet": "kaspa:pq02dzckvs0g6hhl9s9c484fv0wsd93sltwct9symfad4yw062w5y4v4mtlxa"
+    },
+    {
+      "chain": 0,
+      "index": 1,
+      "publicKey": "021425410b3dc13423ad3ddb31861055403f2061a99e9ae5b04708bc9900cbd8a6",
+      "testnet": "kaspatest:ppsrqsssgzsxt42ls7lensdkf2882cw5far42nc9gckexdk9lfsd63dstsetk",
+      "mainnet": "kaspa:ppsrqsssgzsxt42ls7lensdkf2882cw5far42nc9gckexdk9lfsd6stksl86j"
+    },
+    {
+      "chain": 0,
+      "index": 19,
+      "publicKey": "02943b0af7e6a97048172ce190ee8095aa3fd169930a9afaa64c3f2fa301a34778",
+      "testnet": "kaspatest:prgz5qtadvjjl479s570rgfut2dwdp0t04jt2tmmhvxnf3knhrumspjt4hxvx",
+      "mainnet": "kaspa:prgz5qtadvjjl479s570rgfut2dwdp0t04jt2tmmhvxnf3knhrumsq5dwccaz"
+    },
+    {
+      "chain": 1,
+      "index": 0,
+      "publicKey": "02a7521d727b42682622c3b507d7ec4342c108c7181b59601188645cba60fe2f6a",
+      "testnet": "kaspatest:pzv90cw9fk5pflejuzqx64te5d4wgmfh2zqpnd9n5va6pceh5kfew5flsymgl",
+      "mainnet": "kaspa:pzv90cw9fk5pflejuzqx64te5d4wgmfh2zqpnd9n5va6pceh5kfew40ett9em"
+    },
+    {
+      "chain": 1,
+      "index": 1,
+      "publicKey": "024cd7bd45c909dcb2f9851bd679797106e24758553b041e2f01721a0665413671",
+      "testnet": "kaspatest:prsct4arwc39qfm38mwfvjs430h87e7uhnszhwh2fdr7fq457huec30s2kale",
+      "mainnet": "kaspa:prsct4arwc39qfm38mwfvjs430h87e7uhnszhwh2fdr7fq457huecsfk3erwa"
+    },
+    {
+      "chain": 1,
+      "index": 19,
+      "publicKey": "0363572abdd77e54c8b8a6762bfbd267d79cff89c905b0305ffcd05fcb52b7314b",
+      "testnet": "kaspatest:ppdl96larwgd00e4hc7ryt4mn89azqcyjypt84juwvffp4yz875wjfm6ltvnc",
+      "mainnet": "kaspa:ppdl96larwgd00e4hc7ryt4mn89azqcyjypt84juwvffp4yz875wjgauyyjzu"
+    }
+  ]
+}

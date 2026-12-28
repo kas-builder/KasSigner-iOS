@@ -28,8 +28,12 @@ struct WalletImportResult: Codable, Equatable {
 }
 
 struct TestnetHotWalletImportResult: Decodable {
+    let addressFormat: WalletAddressFormat?
     let mnemonic: String
     let wallet: WalletImportResult
+    init(mnemonic: String, wallet: WalletImportResult, addressFormat: WalletAddressFormat? = nil) {
+        self.mnemonic = mnemonic; self.wallet = wallet; self.addressFormat = addressFormat
+    }
 }
 
 @MainActor
@@ -115,7 +119,8 @@ final class TestnetAccountImportCoordinator: ObservableObject {
                     changeAddresses: result.wallet.changeAddresses,
                     requiresInitialDiscovery: isRestoring,
                     requiresInitialHistorySync: isRestoring,
-                    requiresTestnetVaultRecovery: true
+                    requiresTestnetVaultRecovery: result.addressFormat != .kip22,
+                    addressFormat: result.addressFormat ?? .standard
                 )
             }
             guard let proposed = candidate, proposed.kpub == result.wallet.kpub else {
@@ -186,6 +191,7 @@ final class TestnetAccountImportCoordinator: ObservableObject {
     private func finishRecovery(profile: WalletProfile, walletStore: WalletStore,
                                 reassociateVaults: (WalletProfile) -> Bool,
                                 recoverLegacyVaults: (WalletProfile) async throws -> Void) async -> Bool {
+        if profile.isKip22Wallet { stage = .complete; return true }
         stage = .restoringVaults
         await Task.yield()
         guard reassociateVaults(profile) else {

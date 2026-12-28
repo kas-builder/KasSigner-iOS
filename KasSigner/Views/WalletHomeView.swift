@@ -1088,6 +1088,7 @@ struct WalletHomeView: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(profile.isTangemWallet)
+                .disabled(profile.isKip22Wallet)
                 .overlay(alignment: .topTrailing) {
                     if preferences.showsProgrammableUTXOBadge && activeVaultCount > 0 {
                         Text(activeVaultCount > 99 ? "99+" : String(activeVaultCount))

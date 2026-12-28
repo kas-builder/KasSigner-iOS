@@ -1985,3 +1985,40 @@ fn tangem_normal_send_mixed_receive_change_inputs_match_consensus() {
     let ctx=EngineCtx::new(&cache).with_reused(&reused).with_covenants_ctx(&covenants);
     assert!(TxScriptEngine::from_transaction_input(&bad,&tx.inputs[0],0,&entries[0],ctx,EngineFlags::default()).execute().is_err());
 }
+
+#[test]
+fn kip22_hot_wallet_receive_and_change_spends_execute_in_consensus() {
+    use kaspa_consensus_core::mass::MassCalculator;
+    for (mode,max) in [("standard",false),("privacyFocused",false),("decoy",false),("standard",true)] {
+        let (wire,_)=kassee_web::kip22::test_fixture(mode,max).unwrap();
+        let signed=kassee_web::kip22::sign(&wire,"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about").unwrap();
+        kassee_web::kip22::verify(&signed).unwrap();
+        let obj:serde_json::Value=serde_json::from_slice(&hex::decode(String::from_utf8(hex::decode(&signed).unwrap()[4..].to_vec()).unwrap()).unwrap()).unwrap();
+        let obj=&obj[0];
+        let body:serde_json::Value=serde_json::from_str(&kassee_web::finalized_history_body_native(&signed).unwrap()).unwrap();
+        let body=&body["body"];
+        let inputs=body["inputs"].as_array().unwrap().iter().map(|v|TransactionInput::new(TransactionOutpoint::new(
+            Hash::from_slice(&hex::decode(v["previousOutpoint"]["transactionId"].as_str().unwrap()).unwrap()),v["previousOutpoint"]["index"].as_u64().unwrap() as u32),
+            hex::decode(v["signatureScript"].as_str().unwrap()).unwrap(),0,1)).collect();
+        let outputs=body["outputs"].as_array().unwrap().iter().map(|v|TransactionOutput::new(v["amount"].as_str().unwrap().parse().unwrap(),
+            ScriptPublicKey::from_vec(0,hex::decode(v["scriptPublicKey"]["scriptPublicKey"].as_str().unwrap()).unwrap()))).collect();
+        let mut tx=Transaction::new(0,inputs,outputs,0,SubnetworkId::default(),0,vec![]);
+        let entries=obj["inputs"].as_array().unwrap().iter().map(|v|UtxoEntry::new(v["utxoEntry"]["amount"].as_u64().unwrap(),
+            ScriptPublicKey::from_vec(0,hex::decode(&v["utxoEntry"]["scriptPublicKey"].as_str().unwrap()[4..]).unwrap()),1,false,None)).collect::<Vec<_>>();
+        let populated=PopulatedTransaction::new(&tx,entries.clone());let covenants=CovenantsContext::from_tx(&populated).unwrap();
+        let cache=Cache::new(10000);let reused=SigHashReusedValuesUnsync::new();
+        for i in 0..tx.inputs.len() {
+            let ctx=EngineCtx::new(&cache).with_reused(&reused).with_covenants_ctx(&covenants);
+            TxScriptEngine::from_transaction_input(&populated,&tx.inputs[i],i,&entries[i],ctx,EngineFlags::default()).execute().unwrap();
+        }
+        let masses=MassCalculator::new(1,10,1_000_000_000_000).calc_non_contextual_masses(&tx);
+        let expected_mass=94+1153*tx.inputs.len() as u64+tx.outputs.iter().map(|o| {
+            let n=o.script_public_key.script().len() as u64;18+n+10*(2+n)
+        }).sum::<u64>();
+        assert_eq!(masses.compute_mass,expected_mass);
+        assert!(1_000_000>=masses.compute_mass.max(masses.transient_mass/2)*100);
+        tx.outputs[0].value+=1;tx.finalize();let bad=PopulatedTransaction::new(&tx,entries.clone());let covenants=CovenantsContext::from_tx(&bad).unwrap();let reused=SigHashReusedValuesUnsync::new();
+        let ctx=EngineCtx::new(&cache).with_reused(&reused).with_covenants_ctx(&covenants);
+        assert!(TxScriptEngine::from_transaction_input(&bad,&tx.inputs[0],0,&entries[0],ctx,EngineFlags::default()).execute().is_err());
+    }
+}

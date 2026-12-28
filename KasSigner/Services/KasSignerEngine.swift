@@ -44,24 +44,29 @@ enum StandardSendFee {
         }
         return message
     }
-    static func estimate(inputCount: Int, outputScriptLengths: [Int], rate: Double) -> UInt64? {
+    static func estimate(inputCount: Int, outputScriptLengths: [Int], rate: Double, kip22Inputs: Bool = false) -> UInt64? {
         guard (1...8).contains(inputCount), !outputScriptLengths.isEmpty,
               outputScriptLengths.count <= 12,
               outputScriptLengths.allSatisfy({ (1...10_000).contains($0) }),
               rate.isFinite, rate >= 0 else { return nil }
-        let compute = 94 + 1_118 * inputCount
+        let compute = 94 + (kip22Inputs ? 1_153 : 1_118) * inputCount
             + outputScriptLengths.reduce(0) { $0 + 18 + $1 + 10 * (2 + $1) }
-        let transient = 2 * (94 + 118 * inputCount
+        let transient = 2 * (94 + (kip22Inputs ? 153 : 118) * inputCount
             + outputScriptLengths.reduce(0) { $0 + 18 + $1 })
         let fee = ceil(Double(max(compute, transient)) * max(100, rate))
         guard fee.isFinite, fee > 0, fee < Double(UInt64.max) else { return nil }
         return UInt64(fee)
     }
 
-    static func requiredFee(summary: PSKTSummary, rate: Double, tangemInputs: Bool = false) -> UInt64? {
+    static func requiredFee(summary: PSKTSummary, rate: Double, tangemInputs: Bool = false, kip22Inputs: Bool = false) -> UInt64? {
         guard let inputs = summary.inputs, let outputs = summary.outputs,
               inputs.count == summary.inputCount, outputs.count == summary.outputCount,
               inputs.allSatisfy({ input in
+                  if kip22Inputs {
+                      guard input.covenantID == nil, let redeem = input.redeemScriptHex, let script = input.scriptHex else { return false }
+                      return redeem.count == 68 && redeem.hasPrefix("20") && redeem.hasSuffix("ac") && redeem.allSatisfy(\.isHexDigit)
+                          && script.count == 70 && script.hasPrefix("aa20") && script.hasSuffix("87") && script.allSatisfy(\.isHexDigit)
+                  }
                   guard input.redeemScriptHex == nil else { return false }
                   if tangemInputs {
                       guard input.covenantID == nil, let script = input.scriptHex else { return false }
@@ -74,7 +79,7 @@ enum StandardSendFee {
                   return !script.isEmpty && script.count.isMultiple(of: 2) && script.allSatisfy(\.isHexDigit)
               }),
               let relayFee = estimate(inputCount: inputs.count,
-                  outputScriptLengths: outputs.map { ($0.scriptHex?.count ?? 0) / 2 }, rate: 0),
+                  outputScriptLengths: outputs.map { ($0.scriptHex?.count ?? 0) / 2 }, rate: 0, kip22Inputs: kip22Inputs),
               rate.isFinite, rate >= 0,
               inputs.allSatisfy({ $0.covenantID.map { $0.count == 64 && $0.allSatisfy(\.isHexDigit) } ?? true })
         else { return nil }
@@ -104,7 +109,7 @@ enum StandardSendFee {
             inputTerm = inCount * (c / max(1, total / inCount))
         }
         let storage = harmonicOut > inputTerm ? harmonicOut - inputTerm : 0
-        let compute = 94 + 1_118 * inputs.count + outputs.reduce(0) {
+        let compute = 94 + (kip22Inputs ? 1_153 : 1_118) * inputs.count + outputs.reduce(0) {
             let length = ($1.scriptHex?.count ?? 0) / 2
             return $0 + 18 + length + 10 * (2 + length)
         }
@@ -655,20 +660,21 @@ final class KasSignerEngine: NSObject, ObservableObject {
     func buildUTXOSubscriptionRequest(
         address: String,
         requestID: UInt64,
-        tangem: Bool = false
+        tangem: Bool = false,
+        kip22: Bool = false
     ) async throws -> Data {
         try await ensureReady()
 
         let result = try await webView.callAsyncJavaScript(
             """
             return Array.from(
-                window.kaspi.buildUTXOSubscriptionRequest(address, requestID, tangem)
+                kip22 ? window.kaspi.buildKip22UTXOSubscriptionRequest(address, requestID) : window.kaspi.buildUTXOSubscriptionRequest(address, requestID, tangem)
             );
             """,
             arguments: [
                 "address": address,
                 "requestID": String(requestID),
-                "tangem": tangem
+                "tangem": tangem, "kip22": kip22
             ],
             in: nil,
             contentWorld: .page
@@ -798,11 +804,11 @@ final class KasSignerEngine: NSObject, ObservableObject {
         return wallet
     }
 
-    func testnetHotWallet(mnemonic: String? = nil) async throws -> TestnetHotWalletImportResult {
+    func testnetHotWallet(mnemonic: String? = nil, addressFormat: WalletAddressFormat = .standard) async throws -> TestnetHotWalletImportResult {
         try await ensureReady()
         let result = try await webView.callAsyncJavaScript(
-            "return mnemonic == null ? window.kaspi.generateTestnet10Wallet() : window.kaspi.restoreTestnet10Wallet(mnemonic);",
-            arguments: ["mnemonic": mnemonic as Any? ?? NSNull()],
+            "return kip22 ? window.kaspi.kip22HotWallet(mnemonic) : (mnemonic == null ? window.kaspi.generateTestnet10Wallet() : window.kaspi.restoreTestnet10Wallet(mnemonic));",
+            arguments: ["mnemonic": mnemonic as Any? ?? NSNull(), "kip22": addressFormat == .kip22],
             in: nil,
             contentWorld: .page
         )
@@ -850,6 +856,7 @@ final class KasSignerEngine: NSObject, ObservableObject {
         delayDAA: UInt64,
         scriptVersion: Int = 2
     ) async throws -> ProtectedVaultDescriptor {
+        guard !profile.isKip22Wallet else { throw EngineError.javascript("Programmable UTXOs are not available for KIP-22 accounts yet.") }
         guard !profile.isTangemWallet else { throw EngineError.javascript("Programmable UTXOs are not available for Tangem accounts yet.") }
         guard [KaspaNetwork.mainnet.rawValue, KaspaNetwork.testnet10.rawValue].contains(profile.network) else {
             throw EngineError.javascript(
@@ -1066,6 +1073,7 @@ final class KasSignerEngine: NSObject, ObservableObject {
         nonceHex: String? = nil,
         scriptVersion: Int = 1
     ) async throws -> TimeLockedDestinationDescriptor {
+        guard !profile.isKip22Wallet else { throw EngineError.javascript("Programmable UTXOs are not available for KIP-22 accounts yet.") }
         guard [KaspaNetwork.mainnet.rawValue, KaspaNetwork.testnet10.rawValue].contains(profile.network) else {
             throw EngineError.javascript("Unsupported vault network.")
         }
@@ -1135,7 +1143,7 @@ final class KasSignerEngine: NSObject, ObservableObject {
         }
         try await ensureReady()
 
-        let wallet: [String: Any] = [
+        var wallet: [String: Any] = [
             "kpub": draft.profile.kpub,
             "receive_addresses": draft.profile.receiveAddresses,
             "change_addresses": draft.profile.changeAddresses,
@@ -1165,6 +1173,11 @@ final class KasSignerEngine: NSObject, ObservableObject {
             throw EngineError.invalidResponse
         }
 
+        if draft.profile.isKip22Wallet {
+            guard draft.profile.isLocalTestnetWallet else { throw EngineError.javascript("KIP-22 hot wallets are Testnet 10 only.") }
+            wallet["address_format"] = "kip22"
+            wallet["network"] = draft.profile.network
+        }
         let result = try await webView.callAsyncJavaScript(
             """
             try {
@@ -2186,6 +2199,29 @@ final class KasSignerEngine: NSObject, ObservableObject {
         }
     }
 
+    func signKip22PSKB(_ wire: String, mnemonic: String) async throws -> String {
+        try await ensureReady()
+        let result = try await webView.callAsyncJavaScript("return window.kaspi.kip22Sign(wire, mnemonic);",
+            arguments: ["wire": wire, "mnemonic": mnemonic], in: nil, contentWorld: .page)
+        guard let signed = result as? String else { throw EngineError.invalidResponse }
+        return signed
+    }
+
+    func finalizeKip22PSKB(_ wire: String) async throws {
+        try await ensureReady()
+        _ = try await webView.callAsyncJavaScript("return window.kaspi.kip22Finalize(wire);",
+            arguments: ["wire": wire], in: nil, contentWorld: .page)
+    }
+
+    func broadcastKip22PSKB(_ wire: String, nodeConfiguration: [String: Any]) async throws -> String {
+        guard nodeConfiguration["network"] as? String == "testnet-10" else { throw EngineError.invalidResponse }
+        try await ensureReady()
+        let result = try await webView.callAsyncJavaScript("return await window.kaspi.kip22Broadcast(wire, node);",
+            arguments: ["wire": wire, "node": nodeConfiguration], in: nil, contentWorld: .page)
+        guard let id = result as? String else { throw EngineError.invalidResponse }
+        return id
+    }
+
     func signTestnet10FundingPSKB(_ wireHex: String, mnemonic: String) async throws -> String {
         try await ensureReady()
         let result = try await webView.callAsyncJavaScript(
@@ -2422,7 +2458,7 @@ final class KasSignerEngine: NSObject, ObservableObject {
     ) async throws -> WalletSyncPayload {
         try await ensureReady()
 
-        let wallet: [String: Any] = [
+        var wallet: [String: Any] = [
             "kpub": profile.kpub,
             "receive_addresses": profile.receiveAddresses,
             "change_addresses": profile.changeAddresses,
@@ -2431,6 +2467,7 @@ final class KasSignerEngine: NSObject, ObservableObject {
             "address_type": profile.isTangemWallet ? "ecdsa" : "schnorr"
         ]
 
+        if profile.isKip22Wallet { wallet["address_type"] = "kip22" }
         let result = try await webView.callAsyncJavaScript(
             "return await window.kaspi.syncWallet(wallet, nodeConfig);",
             arguments: [
@@ -2519,6 +2556,18 @@ final class KasSignerEngine: NSObject, ObservableObject {
         receiveCount: Int = 20,
         changeCount: Int = 20
     ) async throws -> WalletImportResult {
+        if profile.isKip22Wallet {
+            guard profile.isLocalTestnetWallet, receiveCount >= 0, changeCount >= 0 else { throw EngineError.invalidResponse }
+            try await ensureReady()
+            let wallet: [String: Any] = ["kpub": profile.kpub, "receive_addresses": profile.receiveAddresses,
+                "change_addresses": profile.changeAddresses, "next_receive_index": profile.nextReceiveIndex, "next_change_index": profile.nextChangeIndex]
+            let result = try await webView.callAsyncJavaScript("return window.kaspi.kip22Extend(wallet, receive, change, network);",
+                arguments: ["wallet": wallet, "receive": receiveCount, "change": changeCount, "network": profile.network], in: nil, contentWorld: .page)
+            guard let raw = result as? String else { throw EngineError.invalidResponse }
+            let derived = try JSONDecoder().decode(WalletImportResult.self, from: Data(raw.utf8))
+            try validateExtendedAddresses(derived, original: profile, receiveCount: receiveCount, changeCount: changeCount)
+            return derived
+        }
         if profile.isTangemWallet {
             guard KaspaNetwork(rawValue: profile.network) != nil,
                   profile.tangem?.accountPath == TangemProofAccount.accountPath,
