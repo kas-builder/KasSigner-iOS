@@ -432,7 +432,7 @@
       },
       importKpub(payload) {
         if (!payload || typeof payload.kpub !== "string") {
-          throw new Error("A KasSigner kpub is required.");
+          throw new Error("A KasSigner-iOS kpub is required.");
         }
         const network = payload.network ?? "mainnet";
         const runtime = network === "testnet-10" ? transactionModule : module;

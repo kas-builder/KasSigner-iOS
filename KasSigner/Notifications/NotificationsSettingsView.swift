@@ -341,7 +341,7 @@ private struct NotificationMessageFormatView: View {
             }
             Section("Preview") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(format.title.isEmpty ? "KasSigner" : format.title)
+                    Text(format.title.isEmpty ? "KasSigner-iOS" : format.title)
                         .font(.headline)
                     Text(format.body(name: previewAddress.map { settings.configuration.notificationName(for: $0) } ?? "Entity X",
                         changeSompi: 2_550_000_000, balanceSompi: 100_000_000_000,

@@ -7494,7 +7494,7 @@ private struct VaultFundingUTXOSelectionView: View {
         .alert("Eight-UTXO limit", isPresented: $showingSelectionLimit) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("KasSigner supports at most 8 selected UTXOs in one funding transaction.")
+            Text("KasSigner-iOS supports at most 8 selected UTXOs in one funding transaction.")
         }
     }
 
@@ -8756,7 +8756,7 @@ struct SendUTXOSelectionView: View {
         .alert("Eight-UTXO limit", isPresented: $showingUTXOSelectionLimit) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("KasSigner supports at most 8 selected UTXOs in one transaction. Additional UTXOs were not selected.")
+            Text("KasSigner-iOS supports at most 8 selected UTXOs in one transaction. Additional UTXOs were not selected.")
         }
         .alert("Send could not begin", isPresented: $showingSessionError) {
             Button("OK", role: .cancel) {}

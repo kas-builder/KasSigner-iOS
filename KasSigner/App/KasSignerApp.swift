@@ -253,7 +253,7 @@ private struct AppSecurityContainer<Content: View>: View {
         Button {
             Task { await appLockService.unlock() }
         } label: {
-            Text("Unlock KasSigner")
+            Text("Unlock KasSigner-iOS")
                 .frame(maxWidth: .infinity)
         }
         .buttonStyle(.borderedProminent)

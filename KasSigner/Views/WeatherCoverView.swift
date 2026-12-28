@@ -792,7 +792,7 @@ struct DecoyLaunchSettingsView: View {
                     }
             } footer: {
                 if appLockService.isEnabled {
-                    Text("When enabled, KasSigner opens to a functional weather screen.")
+                    Text("When enabled, KasSigner-iOS opens to a functional weather screen.")
                 } else {
                     Text("Turn on \(appLockService.biometricName) in Security before enabling Weather Cover.")
                 }

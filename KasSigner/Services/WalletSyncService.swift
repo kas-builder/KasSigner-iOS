@@ -3207,7 +3207,7 @@ final class WalletSyncService: ObservableObject {
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch where !beganWithInitialDiscovery {
-                    discoveryNotice = "Complete historical address discovery could not be refreshed. KasSigner kept the account's previously discovered addresses and synchronized current UTXOs instead."
+                    discoveryNotice = "Complete historical address discovery could not be refreshed. KasSigner-iOS kept the account's previously discovered addresses and synchronized current UTXOs instead."
                     initialDiscoveryProgress = DiscoveryProgress(
                         title: "Synchronizing wallet",
                         detail: "Loading current UTXOs from the selected Kaspa node…",
@@ -4228,7 +4228,7 @@ final class WalletSyncService: ObservableObject {
         try Task.checkCancellation()
         guard activeProfileID == profile.id, activeProfileGeneration == generation else { throw CancellationError() }
         if result.plan.reachedSafetyLimit {
-            discoveryNotice = "This account has reached the supported 512-address discovery range. Existing discovered addresses remain usable, but KasSigner cannot safely prepare a full 50-address buffer beyond this point."
+            discoveryNotice = "This account has reached the supported 512-address discovery range. Existing discovered addresses remain usable, but KasSigner-iOS cannot safely prepare a full 50-address buffer beyond this point."
         }
         initialDiscoveryProgress = DiscoveryProgress(title: "Synchronizing wallet",
             detail: "Loading current UTXOs from the selected Kaspa node…", fraction: 0.68)

@@ -917,7 +917,7 @@ struct ReceiveView: View {
                 guard walletStore.update(updatedProfile) else {
                     freshSelectionStatus = .unavailable
                     addressErrorTitle = "Unable to Save Address"
-                    addressErrorMessage = "KasSigner couldn't save the fresh receive-address choice. Your current address was kept. Please try again."
+                    addressErrorMessage = "KasSigner-iOS couldn't save the fresh receive-address choice. Your current address was kept. Please try again."
                     return
                 }
             }

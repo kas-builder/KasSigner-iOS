@@ -247,7 +247,7 @@ struct AddWalletView: View {
                 }
 
                 if preferences.network == .mainnet && !usesTangemImport {
-                Text("KasSigner stores watch-only public wallet data. It never requests or stores the seed phrase or private keys.")
+                Text("KasSigner-iOS stores watch-only public wallet data. It never requests or stores the seed phrase or private keys.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .listRowBackground(Color.clear)
@@ -314,7 +314,7 @@ struct AddWalletView: View {
                     duplicateProfile = nil
                 }
             } message: { _ in
-                Text("This KasSigner account is already on this iPhone.")
+                Text("This KasSigner-iOS account is already on this iPhone.")
             }
             .overlay {
                 if isImporting && usesPublicImport {

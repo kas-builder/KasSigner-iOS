@@ -26,7 +26,7 @@ struct NotificationAccount: Identifiable, Codable, Equatable {
 }
 
 struct NotificationMessageFormat: Codable, Equatable {
-    var title = "KasSigner"
+    var title = "KasSigner-iOS"
     var decimalPlaces = 1
     var showTotalBalance = true
 
@@ -474,7 +474,7 @@ final class NotificationBackendClient: ObservableObject {
             throw decodingFailure(error, source: "Setup code")
         }
         guard pairing.service == "kassigner-notifications" else {
-            throw failure("Setup code is for a different service. Copy the complete code printed by KasSigner backend setup.")
+            throw failure("Setup code is for a different service. Copy the complete code printed by KasSigner-iOS backend setup.")
         }
         guard (32...256).contains(pairing.token.count) else {
             throw failure("Setup code has an invalid token. Copy the complete code printed below the backend QR.")

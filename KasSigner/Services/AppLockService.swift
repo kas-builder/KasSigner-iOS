@@ -99,7 +99,7 @@ final class AppLockService: ObservableObject {
     func unlock() async {
         guard isEnabled, isLocked else { return }
         let generation = authenticationGeneration
-        if await authenticate(reason: "Unlock KasSigner"), generation == authenticationGeneration, isEnabled {
+        if await authenticate(reason: "Unlock KasSigner-iOS"), generation == authenticationGeneration, isEnabled {
             isLocked = false
         }
     }

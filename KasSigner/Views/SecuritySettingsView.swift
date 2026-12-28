@@ -60,7 +60,7 @@ struct SecuritySettingsView: View {
             } header: {
                 Text("Biometrics")
             } footer: {
-                Text("Use \(appLockService.biometricName) or your device passcode to unlock KasSigner.")
+                Text("Use \(appLockService.biometricName) or your device passcode to unlock KasSigner-iOS.")
             }
 
             Section("Privacy") {

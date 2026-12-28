@@ -577,11 +577,11 @@ final class KasSignerEngine: NSObject, ObservableObject {
         var errorDescription: String? {
             switch self {
             case .resourceMissing:
-                return "The embedded KasSigner engine files are missing."
+                return "The embedded KasSigner-iOS engine files are missing."
             case .notReady:
-                return "KasSigner is still starting."
+                return "KasSigner-iOS is still starting."
             case .invalidResponse:
-                return "KasSigner returned an unreadable response."
+                return "KasSigner-iOS returned an unreadable response."
             case .javascript(let message):
                 return message
             }
@@ -2448,7 +2448,7 @@ final class KasSignerEngine: NSObject, ObservableObject {
         do {
             return try JSONDecoder().decode(WalletSyncPayload.self, from: data)
         } catch {
-            throw EngineError.javascript("KasSigner sync response could not be decoded: \(error.localizedDescription)")
+            throw EngineError.javascript("KasSigner-iOS sync response could not be decoded: \(error.localizedDescription)")
         }
     }
 
@@ -2564,7 +2564,7 @@ final class KasSignerEngine: NSObject, ObservableObject {
         } catch let error as EngineError {
             throw error
         } catch {
-            throw EngineError.javascript("KasSigner address derivation failed: \(error.localizedDescription)")
+            throw EngineError.javascript("KasSigner-iOS address derivation failed: \(error.localizedDescription)")
         }
     }
 
