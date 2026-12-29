@@ -47,6 +47,19 @@ import Foundation
                 blockDAAScore: 1, covenantID: nil)
             precondition(output.outputTypeLabel == "Unknown")
         }
+        let output = { (script: [UInt8]) in
+            WalletUTXO(txID: "summary", index: 0, amount: 1, scriptPublicKey: script,
+                blockDAAScore: 1, covenantID: nil)
+        }
+        let p2pk = output([0x20] + payload + [0xac])
+        let p2sh = output([0xaa, 0x20] + payload + [0x87])
+        let unknown = output([])
+        precondition(WalletUTXO.outputTypeSummary(for: []) == nil)
+        precondition(WalletUTXO.outputTypeSummary(for: [p2pk, p2pk]) == "P2PK")
+        precondition(WalletUTXO.outputTypeSummary(for: [p2sh, p2sh]) == "P2SH")
+        precondition(WalletUTXO.outputTypeSummary(for: [p2pk, p2sh]) == "Mixed")
+        precondition(WalletUTXO.outputTypeSummary(for: [p2pk, unknown]) == "Unknown")
+        precondition(WalletUTXO.outputTypeSummary(for: [unknown, p2pk, p2sh]) == "Mixed")
         let first = addresses[0]
         let invalid = String(first.dropLast()) + (first.last == "q" ? "p" : "q")
         for value in [invalid,"",String(repeating:"q",count:121),"kaspa:invalid",first.uppercased()] {

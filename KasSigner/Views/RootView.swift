@@ -1736,8 +1736,8 @@ struct UTXOsView: View {
                                 kycStatusMenu(for: utxo, status: kycStatus)
                             }
 
-                            Text("\(utxoTypeLabel(for: utxo)) · \(utxo.outputTypeLabel)")
-                                .font(.footnote)
+                            Text(utxoTypeLabel(for: utxo))
+                                .font(.subheadline.monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .trailing)
                                 .padding(.top, 3)

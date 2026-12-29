@@ -56,6 +56,25 @@ struct WalletUTXO: Codable, Equatable, Identifiable {
         }
     }
 
+    static func outputTypeSummary(for utxos: [WalletUTXO]) -> String? {
+        guard let first = utxos.first?.outputTypeLabel else { return nil }
+        var hasUnknown = first == "Unknown"
+        var knownType = hasUnknown ? nil : first
+
+        for output in utxos.dropFirst() {
+            let type = output.outputTypeLabel
+            if type == "Unknown" {
+                hasUnknown = true
+            } else if let knownType, knownType != type {
+                return "Mixed"
+            } else {
+                knownType = type
+            }
+        }
+
+        return hasUnknown ? "Unknown" : first
+    }
+
     init(
         txID: String,
         index: UInt32,

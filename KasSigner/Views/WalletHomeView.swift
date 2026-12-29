@@ -7577,6 +7577,18 @@ private struct VaultFundingUTXOSelectionView: View {
         }
         .navigationTitle("Select UTXOs")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !utxos.isEmpty {
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 1) {
+                        Text("Select UTXOs")
+                            .font(.headline)
+                            .accessibilityAddTraits(.isHeader)
+                        UTXOOutputTypeCaption(utxos: utxos)
+                    }
+                }
+            }
+        }
         .background(Color(.systemGroupedBackground))
         .navigationDestination(isPresented: $showingFundingReview) {
             ReviewVaultFundingView(
@@ -8705,6 +8717,18 @@ struct SendTransactionTypeSelectionView: View {
     }
 }
 
+struct UTXOOutputTypeCaption: View {
+    let utxos: [WalletUTXO]
+
+    var body: some View {
+        if let type = WalletUTXO.outputTypeSummary(for: utxos) {
+            Text(type)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
 /// Read-only rendering of the saved UTXO status, shared by the UTXO tab and
 /// every selection list. Status editing remains in the UTXO tab's Menu.
 struct UTXOKYCStatusBadge: View {
@@ -8835,6 +8859,18 @@ struct SendUTXOSelectionView: View {
         }
         .navigationTitle("Select UTXOs")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !utxos.isEmpty {
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 1) {
+                        Text("Select UTXOs")
+                            .font(.headline)
+                            .accessibilityAddTraits(.isHeader)
+                        UTXOOutputTypeCaption(utxos: utxos)
+                    }
+                }
+            }
+        }
         .background(Color(.systemGroupedBackground))
         .navigationDestination(isPresented: $showingDestination) {
             if let activeSessionID,
