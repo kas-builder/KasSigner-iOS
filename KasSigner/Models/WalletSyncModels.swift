@@ -45,6 +45,17 @@ struct WalletUTXO: Codable, Equatable, Identifiable {
     var id: String { "\(txID):\(index)" }
     var amountKas: Double { Double(amount) / 100_000_000 }
 
+    var outputTypeLabel: String {
+        switch (scriptPublicKey.count, scriptPublicKey.first, scriptPublicKey.last) {
+        case (34, 0x20?, 0xac?), (35, 0x21?, 0xab?):
+            return "P2PK"
+        case (35, 0xaa?, 0x87?) where scriptPublicKey[1] == 0x20:
+            return "P2SH"
+        default:
+            return "Unknown"
+        }
+    }
+
     init(
         txID: String,
         index: UInt32,

@@ -24,6 +24,7 @@ import Foundation
                 WalletUTXO(txID: "other",index: 0,amount: 999000000,scriptPublicKey: unrelated,
                            blockDAAScore: 1,covenantID: nil,derivationChain: "receive",derivationIndex: 0)
             ]
+            precondition(outputs[0].outputTypeLabel == (decoded.type == "P2SH" ? "P2SH" : "P2PK"))
             let summary = AddressDetailsData.summary(address: address,utxos: outputs)
             precondition(summary.balanceSompi == 200000000 && summary.utxoCount == 2)
             let empty = AddressDetailsData.summary(address: address,utxos: [])
@@ -34,6 +35,17 @@ import Foundation
             overflowOutputs[0] = WalletUTXO(txID:"max",index:0,amount:UInt64.max,
                 scriptPublicKey:decoded.script,blockDAAScore:1,covenantID:nil)
             precondition(AddressDetailsData.summary(address:address,utxos:overflowOutputs).balanceSompi == nil)
+        }
+        let payload = [UInt8](repeating: 0x42, count: 32)
+        let unrecognized: [[UInt8]] = [
+            [], [0x20] + payload, [0x20] + payload + [0x87],
+            [0xaa, 0x21] + payload + [0x87], [0xaa, 0x20] + payload + [0xac],
+            [0xaa, 0x20] + payload + [0x87, 0x00], [0x21] + payload + [0xab]
+        ]
+        for script in unrecognized {
+            let output = WalletUTXO(txID: "unknown", index: 0, amount: 1, scriptPublicKey: script,
+                blockDAAScore: 1, covenantID: nil)
+            precondition(output.outputTypeLabel == "Unknown")
         }
         let first = addresses[0]
         let invalid = String(first.dropLast()) + (first.last == "q" ? "p" : "q")
