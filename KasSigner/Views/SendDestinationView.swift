@@ -5153,6 +5153,7 @@ struct ChangeAddressSelectionRow: View {
     let isLocallyUsed: Bool
     let allowsUnverifiedSelection: Bool
     let select: () -> Void
+    @ObservedObject private var usageChecker = AddressUsageChecker.shared
     @State private var status: AddressUsageStatus = .checking
     private let accentColor = Color(red: 0.20, green: 0.62, blue: 0.57)
 
@@ -5176,7 +5177,7 @@ struct ChangeAddressSelectionRow: View {
                             .foregroundStyle(accentColor)
                             .accessibilityLabel("Address tracking enabled")
                     }
-                    statusView
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in statusView }
                 }
             }
             .padding(.horizontal, 13)
@@ -5212,9 +5213,14 @@ struct ChangeAddressSelectionRow: View {
     }
 
     @ViewBuilder private var statusView: some View {
-        switch status {
+        switch isLocallyUsed ? .used : (usageChecker.cachedStatus(for: address) ?? status) {
         case .checking: ProgressView().controlSize(.mini)
-        case .fresh: Text("Fresh").foregroundStyle(.green)
+        case .fresh:
+            if usageChecker.cachedStatus(for: address) == .fresh {
+                Text("Fresh").foregroundStyle(.green)
+            } else {
+                Text("Check Status").foregroundStyle(.secondary)
+            }
         case .used: Text("Used").foregroundStyle(.orange)
         case .unavailable: Text("Unavailable").foregroundStyle(.secondary)
         }

@@ -76,7 +76,8 @@ final class UsageProtocol: URLProtocol, @unchecked Sendable {
         let session = URLSession(configuration: config)
         let storage = ProtectedWalletStorage(directoryURL: FileManager.default.temporaryDirectory
             .appending(path: "AddressUsageChecks-" + UUID().uuidString, directoryHint: .isDirectory))
-        let checker = AddressUsageChecker(session: session, storage: storage)
+        var clock = Date()
+        let checker = AddressUsageChecker(session: session, storage: storage, now: { clock })
         async let one = checker.status(for: "kaspa:fresh")
         async let two = checker.status(for: "kaspa:fresh")
         let results = try await (one,two)
@@ -96,6 +97,12 @@ final class UsageProtocol: URLProtocol, @unchecked Sendable {
             } catch {}
         }
         precondition(UsageProtocol.requests == 4)
+        clock.addTimeInterval(30)
+        precondition(checker.cachedStatus(for: "kaspa:fresh") == nil)
+        precondition(checker.cachedStatus(for: "kaspa:used") == .used)
+        precondition(UsageProtocol.requests == 4)
+        let refreshed = try await checker.status(for: "kaspa:fresh", forceRefresh: true)
+        precondition(refreshed == .fresh && UsageProtocol.requests == 5)
         session.invalidateAndCancel()
         print("Passed earliest-gap selection (Receive 11), cached fast path, used/local-reserved advancement, all-used/offline behavior, request coalescing, caching, and retry checks")
     }

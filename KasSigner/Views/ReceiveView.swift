@@ -717,8 +717,14 @@ struct ReceiveView: View {
         return addressUsageStatus
     }
 
-    @ViewBuilder
     private func addressUsageLabel(showsText: Bool) -> some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            addressUsageBadge(showsText: showsText)
+        }
+    }
+
+    @ViewBuilder
+    private func addressUsageBadge(showsText: Bool) -> some View {
         switch displayedAddressUsageStatus {
         case .checking:
             HStack(spacing: 5) {
@@ -736,7 +742,10 @@ struct ReceiveView: View {
                     await checkAddressUsage(currentAddress, forceRefresh: true)
                 }
             } label: {
-                if showsText {
+                if usageChecker.cachedStatus(for: currentAddress) != .fresh {
+                    Label("Check Status", systemImage: "arrow.clockwise")
+                        .foregroundStyle(.secondary)
+                } else if showsText {
                     Label("Fresh Address", systemImage: "checkmark.circle.fill")
                         .foregroundStyle(.green)
                 } else {
@@ -745,7 +754,7 @@ struct ReceiveView: View {
                 }
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Fresh address")
+            .accessibilityLabel(usageChecker.cachedStatus(for: currentAddress) == .fresh ? "Fresh address" : "Check Status")
             .accessibilityHint("Checks this address again")
         case .used:
             Group {
@@ -1226,7 +1235,7 @@ private struct AddressNavigationSelectionRow: View {
                             .accessibilityLabel("Address tracking enabled")
                     }
                     if showsAddressStatus {
-                        statusView
+                        TimelineView(.periodic(from: .now, by: 1)) { _ in statusView }
                     }
                 }
             }
@@ -1265,7 +1274,12 @@ private struct AddressNavigationSelectionRow: View {
     @ViewBuilder private var statusView: some View {
         switch status == .used ? .used : (usageChecker.cachedStatus(for: address) ?? checkedStatus ?? status) {
         case .checking: ProgressView().controlSize(.mini)
-        case .fresh: Text("Fresh").foregroundStyle(.green)
+        case .fresh:
+            if usageChecker.cachedStatus(for: address) == .fresh {
+                Text("Fresh").foregroundStyle(.green)
+            } else {
+                Text("Check Status").foregroundStyle(.secondary)
+            }
         case .used: Text("Used").foregroundStyle(.orange)
         case .unavailable: Text("Unavailable").foregroundStyle(.secondary)
         }
