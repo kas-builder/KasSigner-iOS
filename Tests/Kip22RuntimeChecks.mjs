@@ -11,6 +11,29 @@ const legacy=JSON.parse(r.restore_testnet10_wallet(fixture.mnemonic)).wallet;
 assert.notEqual(wallet.kpub,legacy.kpub);
 const mainnet=JSON.parse(r.kip22_extend_addresses(JSON.stringify({...wallet,kpub:fixture.kpub,receive_addresses:[],change_addresses:[]}),20,20,'mainnet'));
 for(const v of fixture.vectors)assert.equal((v.chain?mainnet.change_addresses:mainnet.receive_addresses)[v.index],v.mainnet);
+for (const [network, key, expected, prefix] of [
+ ['mainnet', fixture.kpub, mainnet, 'kaspa:'],
+ ['testnet-10', fixture.ktub, wallet, 'kaspatest:'],
+]) {
+ const pastedKip22 = JSON.parse(r.kip22_public_wallet(key, network));
+ assert.deepEqual(pastedKip22.receive_addresses, expected.receive_addresses);
+ assert.deepEqual(pastedKip22.change_addresses, expected.change_addresses);
+ const pastedP2PK = JSON.parse(r.import_kpub(key, network));
+ assert.throws(() => r.import_kpub(key.slice(0, -1), network));
+ assert.throws(() => r.import_kpub(key + '0', network));
+ for (const branch of ['receive_addresses', 'change_addresses']) {
+  assert.equal(pastedP2PK[branch].length, 20);
+  pastedP2PK[branch].forEach((address, index) => {
+   assert.ok(address.startsWith(prefix + 'q'));
+   assert.equal(JSON.parse(r.decode_address(address)).version, 0);
+   assert.notEqual(address, pastedKip22[branch][index]);
+  });
+ }
+ if (network === 'testnet-10') {
+  assert.deepEqual(JSON.parse(r.import_kpub(legacy.kpub, network)), legacy);
+ }
+}
+console.log('PASS: raw public account import for P2PK and KIP-22 on Mainnet and Testnet 10');
 const generated=JSON.parse(r.kip22_hot_wallet());assert.equal(generated.addressFormat,'kip22');
 assert.equal(JSON.parse(r.kip22_hot_wallet(generated.mnemonic)).wallet.kpub,generated.wallet.kpub);
 

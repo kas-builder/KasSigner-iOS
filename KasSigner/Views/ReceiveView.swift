@@ -56,16 +56,17 @@ enum AddressDetailsData {
         guard bits < 5, ((accumulator << (8 - bits)) & 255) == 0, let version = bytes.first else { return nil }
         let payload = Array(bytes.dropFirst())
         switch (version, payload.count) {
-        case (0, 32): return Decoded(type: "P2PK · Schnorr", script: [0x20] + payload + [0xac])
+        case (0, 32): return Decoded(type: "P2PK", script: [0x20] + payload + [0xac])
         case (1, 33): return Decoded(type: "P2PK · ECDSA", script: [0x21] + payload + [0xab])
         case (8, 32): return Decoded(type: "P2SH", script: [0xaa, 0x20] + payload + [0x87])
         default: return nil
         }
     }
 
-    static func summary(address: String, utxos: [WalletUTXO]?) -> Summary {
+    static func summary(address: String, utxos: [WalletUTXO]?, isKip22: Bool = false) -> Summary {
         guard let decoded = decode(address) else { return Summary(type: nil, balanceSompi: nil, utxoCount: nil) }
-        guard let utxos else { return Summary(type: decoded.type, balanceSompi: nil, utxoCount: nil) }
+        let type = decoded.type == "P2SH" && isKip22 ? "P2SH (KIP-22)" : decoded.type
+        guard let utxos else { return Summary(type: type, balanceSompi: nil, utxoCount: nil) }
         var count = 0
         var balance: UInt64 = 0
         var overflow = false
@@ -75,7 +76,7 @@ enum AddressDetailsData {
             balance = addition.partialValue
             overflow = overflow || addition.overflow
         }
-        return Summary(type: decoded.type, balanceSompi: overflow ? nil : balance, utxoCount: count)
+        return Summary(type: type, balanceSompi: overflow ? nil : balance, utxoCount: count)
     }
 
 
@@ -318,12 +319,21 @@ enum FreshReceiveAddressSelection {
             return cachedIndex
         }
         let active = Set(try await fetchActive(addresses).map { $0.lowercased() })
+        return try await firstVerifiedIndex(in: addresses, isKnownUsed: {
+            active.contains($0.lowercased()) || isLocallyUsed($0)
+        }, verifyCandidate: verifyCandidate)
+    }
+
+    static func firstVerifiedIndex(
+        in addresses: [String],
+        isKnownUsed: (String) -> Bool,
+        verifyCandidate: (String) async throws -> Bool
+    ) async throws -> Int? {
         try Task.checkCancellation()
-        for index in addresses.indices {
+        for (index, address) in addresses.enumerated() {
             try Task.checkCancellation()
-            let address = addresses[index]
-            guard !active.contains(address.lowercased()), !isLocallyUsed(address) else { continue }
-            if try await verifyCandidate(address) {
+            guard !isKnownUsed(address) else { continue }
+            if try await verifyCandidate(address), !isKnownUsed(address) {
                 try Task.checkCancellation()
                 return index
             }
@@ -361,6 +371,7 @@ struct ReceiveView: View {
     @State private var addressChain: AddressChain = .receive
     @State private var showingChangeAddressWarning = false
     @State private var showingAddressPicker = false
+    @State private var freshJumpID: UUID?
     @State private var freshAddressSelectionID: UUID?
     @State private var freshSelectionStatus: AddressUsageStatus = .checking
 
@@ -487,7 +498,7 @@ struct ReceiveView: View {
                                 in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                     ReceiveAddressDetailsCard(profileID: profile.id, address: currentAddress,
-                                              network: activeProfile.network)
+                                              network: activeProfile.network, isKip22: activeProfile.isKip22Wallet)
                 }
 
                 if needsMoreDerivedAddresses {
@@ -564,7 +575,19 @@ struct ReceiveView: View {
                 .tint(Color(red: 0.20, green: 0.62, blue: 0.57))
                 .accessibilityLabel("Address Options")
             }
-
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Find Fresh Address", systemImage: "arrow.clockwise") {
+                    addressWasManuallySelected = true
+                    freshAddressSelectionID = nil
+                    freshJumpID = UUID()
+                }
+                .tint(Color(red: 0.20, green: 0.62, blue: 0.57))
+                .disabled(currentAddress.isEmpty || freshJumpID != nil || isGeneratingAddress)
+            }
+        }
+        .task(id: freshJumpID) {
+            guard let freshJumpID else { return }
+            await jumpToFirstFreshAddress(requestID: freshJumpID)
         }
         .task {
             engine.startIfNeeded()
@@ -587,10 +610,12 @@ struct ReceiveView: View {
             }
         }
         .onChange(of: addressChain) { _, _ in
+            freshJumpID = nil
             addressWasManuallySelected = false
             selectInitialAddress()
         }
         .onDisappear {
+            freshJumpID = nil
             persistSelectedAddressIndex()
         }
         .sheet(isPresented: $showingAddressPicker) {
@@ -860,10 +885,60 @@ struct ReceiveView: View {
     }
 
     @MainActor
+    private func jumpToFirstFreshAddress(requestID: UUID) async {
+        let chain = addressChain
+        let addresses = currentAddresses
+        let startingAddress = currentAddress
+        defer {
+            if freshJumpID == requestID { freshJumpID = nil }
+        }
+
+        func isCurrent() -> Bool {
+            !Task.isCancelled && freshJumpID == requestID && addressChain == chain
+                && currentAddress == startingAddress && walletStore.selectedProfileID == profile.id
+        }
+
+        func isKnownUsed(_ address: String) -> Bool {
+            let usedLocally = chain == .receive
+                ? walletStore.isReceiveAddressLocallyUsed(address, profileID: profile.id)
+                : walletStore.isChangeAddressLocallyUsed(address, profileID: profile.id)
+            return usedLocally || usageChecker.cachedStatus(for: address) == .used
+        }
+
+        do {
+            let index = try await FreshReceiveAddressSelection.firstVerifiedIndex(
+                in: addresses, isKnownUsed: isKnownUsed,
+                verifyCandidate: { address in
+                    guard isCurrent() else { throw CancellationError() }
+                    return try await usageChecker.status(for: address, forceRefresh: true) == .fresh
+                }
+            )
+            guard isCurrent() else { return }
+            guard let index else {
+                addressErrorTitle = "No Fresh Address"
+                addressErrorMessage = "All existing \(chain.rawValue.lowercased()) addresses have activity."
+                return
+            }
+            guard currentAddresses.indices.contains(index),
+                  currentAddresses[index] == addresses[index] else { return }
+            selectedAddressIndex = index
+            addressUsageAddress = addresses[index]
+            addressUsageStatus = .fresh
+            persistSelectedAddressIndex()
+        } catch is CancellationError {
+            return
+        } catch {
+            guard isCurrent() else { return }
+            addressErrorTitle = "Unable to Verify a Fresh Address"
+            addressErrorMessage = "Your current address is still selected. Try again when the address service is available."
+        }
+    }
+
+    @MainActor
     private func selectOldestFreshAddress(forceRefresh: Bool = false) async {
         let addresses = activeProfile.receiveAddresses
         guard preferences.openToFreshAddress, addressChain == .receive,
-              !addressWasManuallySelected, !addresses.isEmpty else { return }
+              !addressWasManuallySelected, freshJumpID == nil, !addresses.isEmpty else { return }
 
         freshSelectionStatus = .checking
         let selectionID = UUID()
@@ -1004,12 +1079,13 @@ private struct ReceiveAddressDetailsCard: View {
     let profileID: UUID
     let address: String
     let network: String
+    let isKip22: Bool
     @EnvironmentObject private var syncService: WalletSyncService
     @EnvironmentObject private var preferences: AppPreferences
 
     var body: some View {
         let utxos = syncService.snapshotProfileID == profileID ? syncService.snapshot?.utxos : nil
-        let details = AddressDetailsData.summary(address: address, utxos: utxos)
+        let details = AddressDetailsData.summary(address: address, utxos: utxos, isKip22: isKip22)
         VStack(spacing: 0) {
             LabeledContent("Address Type", value: details.type ?? "—")
                 .padding(.vertical, 8)

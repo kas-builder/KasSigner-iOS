@@ -7,10 +7,12 @@ import Foundation
         let addresses = try JSONDecoder().decode([String].self,
             from: Data(contentsOf: URL(fileURLWithPath: "Tests/Fixtures/AddressQRScan.json")))
         var vectors: [Vector] = []
-        let expectedTypes = ["P2PK · Schnorr", "P2PK · Schnorr", "P2PK · ECDSA", "P2PK · ECDSA", "P2SH", "P2SH"]
+        let expectedTypes = ["P2PK", "P2PK", "P2PK · ECDSA", "P2PK · ECDSA", "P2SH", "P2SH"]
         for (i,address) in addresses.enumerated() {
             guard let decoded = AddressDetailsData.decode(address) else { fatalError("Valid fixture rejected") }
             precondition(decoded.type == expectedTypes[i % 6])
+            let kip22 = AddressDetailsData.summary(address: address, utxos: nil, isKip22: true)
+            precondition(kip22.type == (decoded.type == "P2SH" ? "P2SH (KIP-22)" : decoded.type))
             vectors.append(Vector(address: address,type: decoded.type,
                 script: decoded.script.map { String(format: "%02x",$0) }.joined()))
             let unrelated = AddressDetailsData.decode(addresses[(i + 1) % addresses.count])!.script

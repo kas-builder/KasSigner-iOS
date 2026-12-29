@@ -7,6 +7,9 @@ enum KpubQRPayloadError: LocalizedError {
     case invalidLength
     case unsupportedTransport
     case invalidKpub
+    case invalidMainnetP2PKKey
+    case wrongNetwork
+    case wrongAddressFormat(WalletAddressFormat)
 
     var errorDescription: String? {
         switch self {
@@ -17,7 +20,13 @@ enum KpubQRPayloadError: LocalizedError {
         case .unsupportedTransport:
             return "This KasSigner QR format is not supported."
         case .invalidKpub:
-            return "The KasSigner QR did not contain a valid account kpub."
+            return "This is not a valid account kpub."
+        case .invalidMainnetP2PKKey:
+            return "Copy the full kpub from your Mainnet P2PK account and paste it again."
+        case .wrongNetwork:
+            return "This KIP-22 export is for a different network."
+        case .wrongAddressFormat(let format):
+            return format == .kip22 ? "Choose KIP-22 to import this account." : "Choose P2PK to import this account."
         }
     }
 }
@@ -107,6 +116,22 @@ enum KpubQRPayload {
         return nil
     }
 
+    static func importKey(_ value: String, format: WalletAddressFormat, network: KaspaNetwork) throws -> String {
+        let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key: String
+        if let export = kip22Export(cleaned) {
+            guard export.network == network else { throw KpubQRPayloadError.wrongNetwork }
+            guard format == .kip22 else { throw KpubQRPayloadError.wrongAddressFormat(.kip22) }
+            key = export.key
+        } else {
+            key = cleaned
+        }
+        if network == .testnet10 { return try canonicalTestnetKpub(key) }
+        if format == .kip22 { return try validatedMainnetKpub(key) }
+        guard key.hasPrefix("kpub") else { throw KpubQRPayloadError.invalidMainnetP2PKKey }
+        return key
+    }
+
     /// Parent fingerprint and version are serialization metadata; the account
     /// public key plus chain code define the non-hardened descendants.
     static func sameTestnetAccount(_ lhs: String, _ rhs: String) -> Bool {
@@ -181,7 +206,7 @@ struct AddWalletView: View {
     private enum TestnetAccountType: String, CaseIterable {
         case external = "M5Stack Core S3"
         case local = "Hot Wallet"
-        case tangem = "Tangem"
+        case tangem = "Tangem Cards"
     }
     @State private var addressFormat: WalletAddressFormat = .standard
     @State private var testnetAccountType: TestnetAccountType = .external
@@ -208,23 +233,20 @@ struct AddWalletView: View {
         NavigationStack {
             Form {
                 Section {
-                    Picker("Signing", selection: $testnetAccountType) {
+                    Picker("Signing Method", selection: $testnetAccountType) {
                         if preferences.network == .testnet10 {
                             ForEach(TestnetAccountType.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                         } else {
                             Text(TestnetAccountType.external.rawValue).tag(TestnetAccountType.external)
-                            Text("Tangem").tag(TestnetAccountType.tangem)
+                            Text(TestnetAccountType.tangem.rawValue).tag(TestnetAccountType.tangem)
                         }
                     }
                     .disabled(isImporting)
-                }
-                if preferences.network == .testnet10 && testnetAccountType != .tangem {
-                    Section {
+
+                    if !usesTangemImport {
                         Picker("Address Format", selection: $addressFormat) {
-                            Text(WalletAddressFormat.standard.title).tag(WalletAddressFormat.standard)
-                            if testnetAccountType == .local {
-                                Text(WalletAddressFormat.kip22.title).tag(WalletAddressFormat.kip22)
-                            }
+                            Text("P2PK").tag(WalletAddressFormat.standard)
+                            Text("P2SH (KIP-22)").tag(WalletAddressFormat.kip22)
                         }
                         .disabled(isImporting)
                     }
@@ -267,6 +289,7 @@ struct AddWalletView: View {
                         Button { isShowingScanner = true } label: {
                             Label("Scan kpub", systemImage: "qrcode.viewfinder")
                         }
+                        .disabled(isImporting)
                     }
                 }
 
@@ -421,6 +444,9 @@ struct AddWalletView: View {
         }
         .interactiveDismissDisabled((preferences.network == .testnet10 || usesTangemImport) && (isImporting || testnetImport.isRunning))
         .onChange(of: testnetAccountType) { _, _ in addressFormat = .standard }
+        .onChange(of: addressFormat) { _, _ in
+            if !usesTangemImport { errorMessage = nil }
+        }
         .tint(teal)
     }
 
@@ -532,52 +558,38 @@ struct AddWalletView: View {
         isProcessingScan = true
         defer { isProcessingScan = false }
 
+        guard usesPublicImport else { return }
+        let addressFormat = addressFormat
         let network = preferences.network
         do {
-            if let export = KpubQRPayload.kip22Export(value) {
-                guard usesPublicImport, network == export.network else {
-                    throw KasSignerEngine.EngineError.javascript("This KIP-22 QR is for a different network.")
-                }
-                _ = try await engine.importKip22Public(export.key, network: network)
-                kpub = value
-                errorMessage = nil
-                scannerFeedback = .accepted
-                isShowingScanner = false
-                return
-            }
+            let accountText: String
             if value.hasPrefix("KSBIN:") {
+                guard addressFormat == .standard else {
+                    throw KpubQRPayloadError.wrongAddressFormat(.standard)
+                }
                 let frameHex = String(value.dropFirst("KSBIN:".count))
                 guard !frameHex.isEmpty,
                       frameHex.count.isMultiple(of: 2),
                       frameHex.allSatisfy({ $0.isHexDigit })
                 else { throw KpubQRPayloadError.invalidHex }
 
-                if let completedHex = try await engine.decodeQRFrame(frameHex) {
-                    let canonicalKpub = try KpubQRPayload.canonicalKpub(
-                        from: completedHex
-                    )
-                    let imported = try await engine.importKpub(canonicalKpub, network: network)
-                    kpub = imported.kpub
-                    errorMessage = nil
+                guard let completedHex = try await engine.decodeQRFrame(frameHex) else {
+                    let progress = try await engine.decoderProgress()
                     scannerFeedback = .accepted
-                    try? await engine.resetQRDecoder()
-                    isShowingScanner = false
+                    scannerProgressText = "\(progress.count) of \(progress.total) frames received"
                     return
                 }
-
-                let progress = try await engine.decoderProgress()
-                scannerFeedback = .accepted
-                scannerProgressText = "\(progress.count) of \(progress.total) frames received"
+                accountText = try KpubQRPayload.canonicalKpub(from: completedHex)
+                try? await engine.resetQRDecoder()
             } else {
-                guard value.hasPrefix("kpub") || (network == .testnet10 && value.hasPrefix("ktub")) else {
-                    throw KpubQRPayloadError.invalidKpub
-                }
-                let imported = try await engine.importKpub(value, network: network)
-                kpub = imported.kpub
-                errorMessage = nil
-                scannerFeedback = .accepted
-                isShowingScanner = false
+                accountText = value
             }
+
+            _ = try await engine.importM5Account(accountText, format: addressFormat, network: network)
+            kpub = accountText
+            errorMessage = nil
+            scannerFeedback = .accepted
+            isShowingScanner = false
         } catch {
             scannerFeedback = .rejected
             scannerProgressText = error.localizedDescription
@@ -626,6 +638,7 @@ struct AddWalletView: View {
 
     private func importWallet() {
         guard canImport, usesPublicImport else { return }
+        let format = addressFormat
         isImporting = true
         errorMessage = nil
         discoveryPresentation.start()
@@ -635,17 +648,7 @@ struct AddWalletView: View {
         Task { @MainActor in
             defer { isImporting = false }
             do {
-                let export = KpubQRPayload.kip22Export(cleanedKpub)
-                let format: WalletAddressFormat = export == nil ? .standard : .kip22
-                let imported: WalletImportResult
-                if let export {
-                    guard network == export.network else {
-                        throw KasSignerEngine.EngineError.javascript("This KIP-22 QR is for a different network.")
-                    }
-                    imported = try await engine.importKip22Public(export.key, network: network)
-                } else {
-                    imported = try await engine.importKpub(cleanedKpub, network: network)
-                }
+                let imported = try await engine.importM5Account(cleanedKpub, format: format, network: network)
                 guard preferences.network == network, usesPublicImport else {
                     throw KasSignerEngine.EngineError.javascript("The network changed. Import the account again.")
                 }
@@ -656,6 +659,9 @@ struct AddWalletView: View {
                 }) {
                     guard !walletStore.pendingAccountDeletionIDs.contains(existing.id) else {
                         throw KasSignerEngine.EngineError.javascript("Account cleanup is still pending. Reopen the app before importing this account again.")
+                    }
+                    guard existing.addressFormat == format else {
+                        throw KasSignerEngine.EngineError.javascript("This account key is already saved with a different address format.")
                     }
                     if network == .mainnet || !existing.requiresTestnetVaultRecovery {
                         discoveryPresentation.cancel()

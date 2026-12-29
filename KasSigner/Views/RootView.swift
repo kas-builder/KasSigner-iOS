@@ -301,6 +301,7 @@ struct RootView: View {
 
     @State private var selectedTab: Tab = .wallet
     @State private var showingAddWallet = false
+    @State private var pendingTangemWarningID: UUID?
     @State private var notificationRefreshTask: Task<Void, Never>?
     @State private var notificationRefreshReasons = Set<WalletSyncService.RefreshReason>()
     @State private var notificationRefreshID: UUID?
@@ -410,6 +411,27 @@ struct RootView: View {
             }
         } message: {
             Text(syncService.discoveryNotice ?? "")
+        }
+        .alert(
+            "Experimental Tangem Support",
+            isPresented: Binding(
+                get: {
+                    pendingTangemWarningID != nil
+                        && walletStore.selectedProfileID == pendingTangemWarningID
+                        && selectedTab == .wallet
+                        && scenePhase == .active
+                        && !isInitialDiscoveryBlocking
+                        && !discoveryPresentation.isVisible
+                        && !accountSwitchPresentation.isVisible
+                        && !networkSwitchPresentation.isVisible
+                        && !showingAddWallet
+                },
+                set: { if !$0 { pendingTangemWarningID = nil } }
+            )
+        ) {
+            Button("I Understand") { pendingTangemWarningID = nil }
+        } message: {
+            Text("Tangem support is experimental and unaudited. It may lag behind the latest app changes. Use this account only for testing and avoid keeping meaningful funds in it.")
         }
         .alert(
             "Account Storage",
@@ -546,6 +568,14 @@ struct RootView: View {
                 discoveryPresentation.complete()
             }
         }
+        .onChange(of: tangemDiscoveryAccountID) { previousID, discoveryID in
+            guard let previousID, discoveryID == nil,
+                  let profile = walletStore.selectedProfile,
+                  profile.id == previousID, profile.isTangemWallet,
+                  !profile.requiresInitialDiscovery else { return }
+            selectedTab = .wallet
+            pendingTangemWarningID = profile.id
+        }
         .onChange(of: syncService.initialDiscoveryProgress) { _, progress in
             guard let progress else { return }
             if isInitialDiscoveryBlocking || discoveryPresentation.isVisible {
@@ -662,6 +692,12 @@ struct RootView: View {
                 additionalAddresses: protectedVaultStore.watchedAddresses(for: profile.id)
             )
         }
+    }
+
+    private var tangemDiscoveryAccountID: UUID? {
+        guard let profile = walletStore.selectedProfile,
+              profile.isTangemWallet, profile.requiresInitialDiscovery else { return nil }
+        return profile.id
     }
 
     private var isInitialDiscoveryBlocking: Bool {

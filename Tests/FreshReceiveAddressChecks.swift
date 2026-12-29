@@ -57,6 +57,20 @@ final class UsageProtocol: URLProtocol, @unchecked Sendable {
                 fetchActive: { _ in throw URLError(.notConnectedToInternet) })
             preconditionFailure("An unavailable API cannot establish a fresh address")
         } catch is URLError {}
+        for chain in ["receive", "change"] {
+            let pool = (1...8).map { "\(chain)-\($0)" }
+            var verified: [String] = []
+            let result = try await FreshReceiveAddressSelection.firstVerifiedIndex(
+                in: pool, isKnownUsed: { Set(pool.prefix(5)).contains($0) },
+                verifyCandidate: { verified.append($0); return true })
+            precondition(result == 5 && verified == [pool[5]])
+            do {
+                _ = try await FreshReceiveAddressSelection.firstVerifiedIndex(
+                    in: pool, isKnownUsed: { _ in false },
+                    verifyCandidate: { _ in throw URLError(.notConnectedToInternet) })
+                preconditionFailure("An unverified earlier address must stop the jump")
+            } catch is URLError {}
+        }
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [UsageProtocol.self]
         let session = URLSession(configuration: config)

@@ -2202,14 +2202,28 @@ final class KasSignerEngine: NSObject, ObservableObject {
         }
     }
 
-    func importKip22Public(_ publicKey: String, network: KaspaNetwork) async throws -> WalletImportResult {
-        let key = network == .testnet10
-            ? try KpubQRPayload.canonicalTestnetKpub(publicKey)
-            : try KpubQRPayload.validatedMainnetKpub(publicKey)
+    func importM5Account(_ value: String, format: WalletAddressFormat, network: KaspaNetwork) async throws -> WalletImportResult {
+        let key = try KpubQRPayload.importKey(value, format: format, network: network)
+        if format == .standard {
+            do {
+                return try await importKpub(key, network: network)
+            } catch EngineError.javascript(_) where network == .mainnet {
+                throw KpubQRPayloadError.invalidMainnetP2PKKey
+            }
+        }
+
         try await ensureReady()
-        let result = try await webView.callAsyncJavaScript("return window.kaspi.kip22PublicWallet(key, network);",
+        let result = try await webView.callAsyncJavaScript(
+            """
+            try { return { ok: true, value: window.kaspi.kip22PublicWallet(key, network) }; }
+            catch (error) { return { ok: false, error: String(error?.message ?? error) }; }
+            """,
             arguments: ["key": key, "network": network.rawValue], in: nil, contentWorld: .page)
-        guard let raw = result as? String else { throw EngineError.invalidResponse }
+        guard let envelope = result as? [String: Any] else { throw EngineError.invalidResponse }
+        guard envelope["ok"] as? Bool == true else {
+            throw EngineError.javascript(envelope["error"] as? String ?? "The KIP-22 account is invalid.")
+        }
+        guard let raw = envelope["value"] as? String else { throw EngineError.invalidResponse }
         return try JSONDecoder().decode(WalletImportResult.self, from: Data(raw.utf8))
     }
 
