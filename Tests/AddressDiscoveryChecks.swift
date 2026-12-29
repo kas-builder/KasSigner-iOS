@@ -88,7 +88,7 @@ private final class DiscoveryFixture: URLProtocol, @unchecked Sendable {
             // Spent-only mining activity and a distant change address must be kept.
             let used: Set<String> = [receive[0], receive[16], receive[301], change[187]]
             var profile = WalletProfile(name: "Mining", kpub: "public-fixture", network: network.rawValue,
-                receiveAddresses: Array(receive.prefix(20)), changeAddresses: Array(change.prefix(20)))
+                receiveAddresses: Array(receive.prefix(20)), changeAddresses: Array(change.prefix(20)), addressFormat: .kip22)
             profile.requiresInitialDiscovery = true
             for mode in [DiscoveryFixture.Mode.healthy, .timeout, .gateway, .throttled] {
                 DiscoveryFixture.reset(mode, used: used)
@@ -99,6 +99,7 @@ private final class DiscoveryFixture: URLProtocol, @unchecked Sendable {
                     }, activityLookup: { n, addresses in
                         try await client.activeAddresses(in: addresses, network: n, recoverSlowBatches: true)
                     })
+                precondition(discovered.profile.isKip22Wallet)
                 precondition(discovered.profile.nextReceiveIndex == 302 && discovered.profile.nextChangeIndex == 188)
                 precondition(discovered.profile.receiveAddresses.count == 352 && discovered.profile.changeAddresses.count == 238)
                 precondition(discovered.profile.earliestFreshReceiveIndex == 1)

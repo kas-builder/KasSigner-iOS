@@ -19,7 +19,7 @@ parts = {
     "Transactions.swift": "import Foundation\n" + section(wallet, "enum WalletTransactionDirection:", "enum SendSessionStage:"),
     "Network.swift": "import Foundation\n" + section(network, "enum KaspaNetwork:", "enum AppearanceTheme:"),
     "History.swift": history[:history.index("@MainActor\nfinal class WalletSnapshotCache")].replace("import Network\n", ""),
-    "Discovery.swift": "import Foundation\n" + section(import_model, "struct WalletImportResult:", "    func publicProfile(") + "}\n"
+    "Discovery.swift": "import Foundation\n" + section(import_model, "struct WalletImportResult:", "    func validateAddressPools(") + "}\n"
         + "enum WalletSyncService {\n" + section(history, "    struct DiscoveryPlan:", "    struct TransactionHistoryProgress:")
         + section(history, "    static func discoverHistoricalAddresses(", "    private func syncWithAddressDiscovery(") + "}\n",
 }

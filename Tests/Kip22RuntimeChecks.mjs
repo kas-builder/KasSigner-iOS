@@ -162,7 +162,11 @@ if (process.env.KIP22_M5_HOST_SIGNER) {
  assert.ok(maxResult.signed, maxResult.error);
  assert.equal(JSON.parse(r.kip22_finalize(r.kip22_merge_hardware(maxDraft,maxResult.signed))).body.outputs.length,1);
  for (const { network, account } of scenarios) {
-  for (const [mode, recipientCount, changeCount, sendMax] of [
+  // Re-import the public account and model the cursor recovered from prior activity.
+  const restored = JSON.parse(r.kip22_public_wallet(account.kpub, network));
+  restored.next_change_index = 10;
+  for (const [mode, recipientCount, changeCount, sendMax, automaticChange] of [
+   ['standard', 1, 1, false, true],
    ['standard', 4, 1, false],
    ['standard', 1, 0, true],
    ['privacyFocused', 4, 4, false],
@@ -171,12 +175,12 @@ if (process.env.KIP22_M5_HOST_SIGNER) {
   ]) {
    const selected = Array.from({length: 8}, (_, i) => {
     const input = inputs[i % inputs.length];
-    const pool = input.derivation_chain === 'change' ? account.change_addresses : account.receive_addresses;
+    const pool = input.derivation_chain === 'change' ? restored.change_addresses : restored.receive_addresses;
     return {...input, tx_id: (i + 1).toString(16).padStart(2, '0').repeat(32),
      derivation_index: i + 1, script_public_key: script(pool[i + 1])};
    });
    const recipients = Array.from({length: recipientCount}, (_, i) => ({
-    address: account.receive_addresses[10 + i], amount_sompi: 100_000_000,
+    address: restored.receive_addresses[10 + i], amount_sompi: 100_000_000,
    }));
    if (recipientCount === 4) {
     recipients[1].address = r.encode_p2pk_address('79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798', network);
@@ -184,19 +188,24 @@ if (process.env.KIP22_M5_HOST_SIGNER) {
      recipients[2].address = 'kaspa:qyp0r5mcq4rd5grj3652ra09u5dcgwqq9ntuswp247nama5quyj40eq03sc2dkx';
     }
    }
-   const change = Array.from({length: changeCount}, (_, i) => ({
-    address: account.change_addresses[10 + i], amount_sompi: mode === 'decoy' ? 0 : 200_000_000,
+   const change = Array.from({length: automaticChange ? 0 : changeCount}, (_, i) => ({
+    address: restored.change_addresses[restored.next_change_index + i], amount_sompi: mode === 'decoy' ? 0 : 200_000_000,
    }));
    let fee = 0n;
    if (change.length) {
-    const quote = JSON.parse(r.plan_send_change_outputs_with_utxos(JSON.stringify(account),
+    const quote = JSON.parse(r.plan_send_change_outputs_with_utxos(JSON.stringify(restored),
      mode, JSON.stringify(recipients), 0n, 150, JSON.stringify(change), JSON.stringify(selected)));
     fee = BigInt(quote.fee_sompi);
     change.forEach((output, i) => { output.amount_sompi = quote.amounts_sompi[i]; });
    }
-   const plain = await r.create_send_pskb_with_utxos(JSON.stringify(account), mode,
+   const plain = await r.create_send_pskb_with_utxos(JSON.stringify(restored), mode,
     JSON.stringify(recipients), fee, 150, sendMax, JSON.stringify(change), JSON.stringify(selected));
-   const prepared = r.kip22_prepare(plain, JSON.stringify(account), network);
+   const prepared = r.kip22_prepare(plain, JSON.stringify(restored), network);
+   const actualChange = decode(prepared).outputs
+    .filter(output => output.proprietaries.kasSignerDerivation)
+    .map(output => output.proprietaries.kasSignerDerivation.index).sort((a, b) => a - b);
+   assert.deepEqual(actualChange,
+    Array.from({length: changeCount}, (_, i) => restored.next_change_index + i));
    const relay = r.kip22_hardware_request(prepared);
    const unsignedBytes = Buffer.from(relay, 'hex');
    const frames = JSON.parse(r.generate_qr_frames(relay));
