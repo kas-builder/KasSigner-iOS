@@ -3648,7 +3648,10 @@ struct VerifiedSigningPreparationView: View {
             }
             let rawTransactionID: String
             try verifySigningContext()
-            if protectedVaultMode || preferences.network == .testnet10 {
+            if walletStore.profiles.first(where: { $0.id == review.profileID })?.isKip22Wallet == true {
+                rawTransactionID = try await engine.broadcastKip22PSKB(verifiedSignedPSKBForBroadcast,
+                    nodeConfiguration: preferences.nodeConfiguration)
+            } else if protectedVaultMode || preferences.network == .testnet10 {
                 rawTransactionID = try await engine.broadcastSignedPSKB(
                     verifiedSignedPSKBForBroadcast,
                     nodeConfiguration: preferences.nodeConfiguration
@@ -3757,14 +3760,19 @@ struct VerifiedSigningPreparationView: View {
                     throw SendVerificationError.missingOriginalRelay
                 }
 
-                let mergedPSKB = try await engine.verifyAndMergeSignedKSPTIntoPSKB(
+                let isKip22 = walletStore.profiles.first(where: { $0.id == review.profileID })?.isKip22Wallet == true
+                let mergedPSKB = try await (isKip22
+                    ? engine.mergeKip22Hardware(originalHardwarePSKB, signed: signedKSPT)
+                    : engine.verifyAndMergeSignedKSPTIntoPSKB(
                     signedKSPTHex: signedKSPT,
                     originalRelayKSPTHex: originalRelayKSPT,
                     originalPSKBHex: originalHardwarePSKB
-                )
+                ))
 
                 try verifySigningContext()
-                if protectedVaultMode || preferences.network == .testnet10 {
+                if isKip22 {
+                    try await engine.finalizeKip22PSKB(mergedPSKB)
+                } else if protectedVaultMode || preferences.network == .testnet10 {
                     let unsignedSummary = try await engine.summarizePSKB(review.unsignedPSKB, network: vaultSigningNetwork ?? preferences.network)
                     let signedSummary = try await engine.summarizePSKB(mergedPSKB, network: vaultSigningNetwork ?? preferences.network)
                     try SignedProtectedVaultFundingVerifier.verify(
@@ -3930,7 +3938,11 @@ struct VerifiedSigningPreparationView: View {
                 throw SendVerificationError.integrityCheckFailed
             }
             var hardwarePSKB = review.unsignedPSKB
-            if vaultSigningNetwork == nil && (preferences.network == .testnet10 || vaultBroadcastHandler != nil) {
+            let isKip22 = walletStore.profiles.first(where: { $0.id == review.profileID })?.isKip22Wallet == true
+            if isKip22 && (protectedVaultMode || vaultBroadcastHandler != nil || vaultSigningNetwork != nil) {
+                throw KasSignerEngine.EngineError.javascript("KIP-22 M5 does not support vault transactions.")
+            }
+            if !isKip22 && vaultSigningNetwork == nil && (preferences.network == .testnet10 || vaultBroadcastHandler != nil) {
                 guard let profile = walletStore.profiles.first(where: { $0.id == review.profileID }) else {
                     throw SendVerificationError.integrityCheckFailed
                 }
@@ -3940,7 +3952,9 @@ struct VerifiedSigningPreparationView: View {
                 try SignedProtectedVaultFundingVerifier.verifyTransactionContents(unsigned: before, signed: after)
             }
             try verifySigningContext()
-            let compactKSPT = try await engine.relayPSKBToKSPT(hardwarePSKB)
+            let compactKSPT = try await (isKip22
+                ? engine.kip22HardwareRequest(hardwarePSKB)
+                : engine.relayPSKBToKSPT(hardwarePSKB))
             if vaultBroadcastHandler != nil {
                 guard protectedVaultMode else {
                     throw SendVerificationError.integrityCheckFailed

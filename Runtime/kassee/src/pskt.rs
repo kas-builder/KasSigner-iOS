@@ -1993,7 +1993,7 @@ fn push_spk_len(buf: &mut Vec<u8>, len: usize) {
     }
 }
 
-fn encode_output_kspt(buf: &mut Vec<u8>, out: &Value) -> Result<(), String> {
+pub(crate) fn encode_output_kspt(buf: &mut Vec<u8>, out: &Value) -> Result<(), String> {
     let obj = out.as_object().ok_or_else(|| "not object".to_string())?;
     let value = obj
         .get("amount")
@@ -2321,7 +2321,7 @@ pub fn relay_pskb_as_kspt_v2_hex(wire_hex: &str) -> Result<String, String> {
 /// no M-of-N gate. Byte-for-byte identical to `encode_input_kspt_v2`
 /// except that empty `partialSigs` is allowed.
 #[allow(clippy::unnecessary_unwrap)]
-fn encode_input_kspt_v2_relay(buf: &mut Vec<u8>, inp: &Value) -> Result<(), String> {
+pub(crate) fn encode_input_kspt_v2_relay(buf: &mut Vec<u8>, inp: &Value) -> Result<(), String> {
     let obj = inp.as_object().ok_or_else(|| "not object".to_string())?;
 
     // utxoEntry

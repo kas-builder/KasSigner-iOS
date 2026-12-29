@@ -13,7 +13,15 @@ enum KaspaNetwork: String { case testnet10 = "testnet-10" }
         let roundtrip = try JSONDecoder().decode(WalletProfile.self, from: JSONEncoder().encode(kip))
         precondition(roundtrip == kip && roundtrip.isKip22Wallet && roundtrip.isLocalTestnetWallet)
         precondition(kip.stableIdentity != legacy.stableIdentity)
-        for (network, mode) in [("mainnet", "localTestnet"), ("testnet-10", "external"), ("testnet-10", "tangem")] {
+        let hardware = WalletProfile(name: "M5", kpub: kip.kpub, network: kip.network,
+            signingMode: .external, addressFormat: .kip22)
+        let restoredHardware = try JSONDecoder().decode(WalletProfile.self, from: JSONEncoder().encode(hardware))
+        precondition(restoredHardware == hardware && !restoredHardware.isLocalTestnetWallet)
+        let mainnetM5 = WalletProfile(name: "Mainnet M5", kpub: kip.kpub, network: "mainnet",
+            signingMode: .external, addressFormat: .kip22)
+        let restoredMainnet = try JSONDecoder().decode(WalletProfile.self, from: JSONEncoder().encode(mainnetM5))
+        precondition(restoredMainnet == mainnetM5 && restoredMainnet.isMainnetKip22M5Wallet)
+        for (network, mode) in [("mainnet", "localTestnet"), ("mainnet", "tangem"), ("testnet-10", "tangem")] {
             var invalid = try JSONSerialization.jsonObject(with: JSONEncoder().encode(kip)) as! [String: Any]
             invalid["network"] = network; invalid["signingMode"] = mode
             do {

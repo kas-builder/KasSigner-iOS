@@ -95,6 +95,18 @@ enum KpubQRPayload {
         return base58Encode(raw + Array(hash.prefix(4)))
     }
 
+    static func validatedMainnetKpub(_ value: String) throws -> String {
+        guard value.hasPrefix("kpub") else { throw KpubQRPayloadError.invalidKpub }
+        _ = try accountPayload(value)
+        return value
+    }
+
+    static func kip22Export(_ value: String) -> (network: KaspaNetwork, key: String)? {
+        if value.hasPrefix("kip22m:") { return (.mainnet, String(value.dropFirst(7))) }
+        if value.hasPrefix("kip22:") { return (.testnet10, String(value.dropFirst(6))) }
+        return nil
+    }
+
     /// Parent fingerprint and version are serialization metadata; the account
     /// public key plus chain code define the non-hardened descendants.
     static func sameTestnetAccount(_ lhs: String, _ rhs: String) -> Bool {
@@ -522,6 +534,17 @@ struct AddWalletView: View {
 
         let network = preferences.network
         do {
+            if let export = KpubQRPayload.kip22Export(value) {
+                guard usesPublicImport, network == export.network else {
+                    throw KasSignerEngine.EngineError.javascript("This KIP-22 QR is for a different network.")
+                }
+                _ = try await engine.importKip22Public(export.key, network: network)
+                kpub = value
+                errorMessage = nil
+                scannerFeedback = .accepted
+                isShowingScanner = false
+                return
+            }
             if value.hasPrefix("KSBIN:") {
                 let frameHex = String(value.dropFirst("KSBIN:".count))
                 guard !frameHex.isEmpty,
@@ -612,7 +635,17 @@ struct AddWalletView: View {
         Task { @MainActor in
             defer { isImporting = false }
             do {
-                let imported = try await engine.importKpub(cleanedKpub, network: network)
+                let export = KpubQRPayload.kip22Export(cleanedKpub)
+                let format: WalletAddressFormat = export == nil ? .standard : .kip22
+                let imported: WalletImportResult
+                if let export {
+                    guard network == export.network else {
+                        throw KasSignerEngine.EngineError.javascript("This KIP-22 QR is for a different network.")
+                    }
+                    imported = try await engine.importKip22Public(export.key, network: network)
+                } else {
+                    imported = try await engine.importKpub(cleanedKpub, network: network)
+                }
                 guard preferences.network == network, usesPublicImport else {
                     throw KasSignerEngine.EngineError.javascript("The network changed. Import the account again.")
                 }
@@ -632,7 +665,7 @@ struct AddWalletView: View {
                 }
                 if network == .testnet10 {
                     let complete = await testnetImport.finishPublic(result: imported, name: cleanedName,
-                        walletStore: walletStore,
+                        walletStore: walletStore, addressFormat: format,
                         reassociateVaults: { protectedVaultStore.reassociateVaults(to: $0) },
                         recoverLegacyVaults: { profile in
                             _ = try await protectedVaultStore.recoverLegacyOrphanedVaults(to: profile,
@@ -642,7 +675,7 @@ struct AddWalletView: View {
                     guard complete else { errorMessage = testnetImport.errorMessage; return }
                     clearTestnetImportDraft()
                 } else {
-                    walletStore.beginPendingImport(try imported.publicProfile(name: cleanedName, network: network))
+                    walletStore.beginPendingImport(try imported.publicProfile(name: cleanedName, network: network, addressFormat: format))
                     dismiss()
                 }
             } catch {

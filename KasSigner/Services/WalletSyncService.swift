@@ -2501,6 +2501,10 @@ final class WalletSyncService: ObservableObject {
         committedSnapshotSequence = 0
         virtualBlueScoreRefreshID = nil
         confirmationResolutionInFlight.removeAll()
+        nodeAcceptanceRun?.task.cancel()
+        nodeAcceptanceRun = nil
+        // Keep the same node anchor while switching accounts on that node.
+        nodeAcceptanceRetryAt = .distantPast
         cancelRefreshRequests()
         historicalDiscoveryRun?.task.cancel()
         historicalDiscoveryRun = nil
@@ -3962,6 +3966,105 @@ final class WalletSyncService: ObservableObject {
     private let confirmationNow: () -> Date
     private var confirmationResolutionInFlight: [UUID: UUID] = [:]
 
+    private struct NodeAcceptanceCursor {
+        let url: URL
+        let anchor: Data
+        let advancedAt: Date
+    }
+
+    private var nodeAcceptanceCursor: NodeAcceptanceCursor?
+    private var nodeAcceptanceRun: (id: UUID, task: Task<Void, Never>)?
+    private var nodeAcceptanceRetryAt = Date.distantPast
+
+    private func scheduleNodeAcceptance(profile: WalletProfile, walletStore: WalletStore) {
+        let generation = activeProfileGeneration
+        let now = confirmationNow()
+        guard nodeAcceptanceRun == nil, now >= nodeAcceptanceRetryAt,
+              let nodeURL = snapshot?.nodeURL, let url = URL(string: nodeURL),
+              ["ws", "wss"].contains(url.scheme ?? "") else { return }
+
+        let pending = walletStore.pendingTransactions.filter {
+            $0.profileID == profile.id && $0.requiresAcceptanceResolution
+                && now.timeIntervalSince($0.broadcastAt) < 600
+        }
+        let cursor = nodeAcceptanceCursor
+        // Maintain an anchor before new sends arrive. A short idle window also
+        // retains transactions observed just before their wallet rows are added.
+        if let cursor, cursor.url == url, pending.isEmpty,
+           now.timeIntervalSince(cursor.advancedAt) < 120 { return }
+
+        let runID = UUID()
+        let task = Task { @MainActor [weak self, weak walletStore] in
+            guard let self, let walletStore else { return }
+            defer {
+                if self.nodeAcceptanceRun?.id == runID { self.nodeAcceptanceRun = nil }
+            }
+            @MainActor func isCurrent() -> Bool {
+                self.incrementalHistoryIsCurrent(profile.id, generation: generation, walletStore: walletStore)
+                    && self.snapshot?.nodeURL == nodeURL
+            }
+
+            do {
+                guard let cursor, cursor.url == url, !pending.isEmpty else {
+                    let anchor = try await NodeTransactionAcceptance.sink(url)
+                    guard isCurrent() else { return }
+                    self.nodeAcceptanceCursor = NodeAcceptanceCursor(url: url, anchor: anchor, advancedAt: now)
+                    return
+                }
+                var ids: [Data: WalletTransaction] = [:]
+                for row in pending {
+                    let hex = Array(row.transactionID.utf8)
+                    guard hex.count == 64 else { continue }
+                    let bytes = stride(from: 0, to: hex.count, by: 2).compactMap {
+                        UInt8(String(decoding: hex[$0..<($0 + 2)], as: UTF8.self), radix: 16)
+                    }
+                    if bytes.count == 32 { ids[Data(bytes)] = row }
+                }
+                guard !ids.isEmpty else { return }
+                let segment = try await NodeTransactionAcceptance.segment(url, from: cursor.anchor,
+                    matching: Set(ids.keys), minimumConfirmations: WalletTransaction.confirmationThreshold)
+                guard isCurrent() else { return }
+                var scores: [Data: UInt64] = [:]
+                var evidence: [WalletTransaction] = []
+                for (id, block) in segment.matches {
+                    guard let row = ids[id] else { continue }
+                    let score: UInt64
+                    if let cached = scores[block] {
+                        score = cached
+                    } else {
+                        score = try await NodeTransactionAcceptance.blueScore(url, block: block)
+                        scores[block] = score
+                    }
+                    guard isCurrent() else { return }
+                    evidence.append(WalletTransaction(id: row.id, profileID: row.profileID,
+                        transactionID: row.transactionID, destination: row.destination, amountSompi: row.amountSompi,
+                        feeSompi: row.feeSompi, broadcastAt: row.broadcastAt, direction: row.direction,
+                        kind: row.kind, status: .confirmed, acceptingBlockBlueScore: score,
+                        isLocallyBroadcast: row.isLocallyBroadcast, reportedAcceptance: true,
+                        isCoinbase: row.isCoinbase).verifyingAcceptance(true, at: now))
+                }
+                guard walletStore.mergeResolvedTransactions(evidence, profileID: profile.id,
+                    confirmationMetadataOnly: true) else { return }
+                // Keep the original anchor while unresolved recent rows remain.
+                // A UTXO notification may publish another row for this same segment.
+                if !evidence.isEmpty, let tip = segment.tip,
+                   now.timeIntervalSince(cursor.advancedAt) >= 120,
+                   walletStore.pendingTransactions.allSatisfy({ $0.profileID != profile.id
+                       || now.timeIntervalSince($0.broadcastAt) >= 600 }) {
+                    self.nodeAcceptanceCursor = NodeAcceptanceCursor(url: url, anchor: tip, advancedAt: now)
+                }
+            } catch {
+                guard isCurrent() else { return }
+                self.nodeAcceptanceRetryAt = now.addingTimeInterval(30)
+                if now.timeIntervalSince(cursor?.advancedAt ?? now) > 600 {
+                    self.nodeAcceptanceCursor = nil
+                }
+            }
+        }
+        nodeAcceptanceRun = (runID, task)
+        nodeAcceptanceRetryAt = now.addingTimeInterval(10)
+    }
+
     func reconcilePendingTransactions(
         profile: WalletProfile,
         walletStore: WalletStore,
@@ -3971,6 +4074,7 @@ final class WalletSyncService: ObservableObject {
         guard !profile.requiresInitialDiscovery, !profile.requiresInitialHistorySync,
               incrementalHistoryIsCurrent(profile.id, generation: generation, walletStore: walletStore),
               confirmationResolutionInFlight[profile.id] == nil else { return }
+        scheduleNodeAcceptance(profile: profile, walletStore: walletStore)
         let pending = walletStore.pendingTransactions.filter {
             $0.profileID == profile.id && $0.requiresAcceptanceResolution
         }
@@ -4504,6 +4608,10 @@ final class WalletSyncService: ObservableObject {
         activeProfileGeneration &+= 1
         virtualBlueScoreRefreshID = nil
         confirmationResolutionInFlight.removeAll()
+        nodeAcceptanceRun?.task.cancel()
+        nodeAcceptanceRun = nil
+        nodeAcceptanceCursor = nil
+        nodeAcceptanceRetryAt = .distantPast
         cancelRefreshRequests()
         historicalDiscoveryRun?.task.cancel()
         historicalDiscoveryRun = nil

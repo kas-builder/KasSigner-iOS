@@ -433,6 +433,95 @@ pub fn signature_script(
     Ok([vec![0x41], sig, vec![1, 0x22], redeem.to_vec()].concat())
 }
 #[wasm_bindgen]
+pub fn kip22_public_wallet(account_key: &str, network: &str) -> Result<String, JsValue> {
+    let wallet = WalletData { kpub: account_key.to_owned(), receive_addresses: vec![], change_addresses: vec![],
+        next_receive_index: 0, next_change_index: 0 };
+    let wallet = extend(&wallet, 20, 20, network).map_err(error)?;
+    serde_json::to_string(&wallet).map_err(|e| error(e.to_string()))
+}
+
+fn hardware_request(obj: &Value) -> Result<(Vec<u8>, Vec<usize>), String> {
+    let (wallet, network) = context(obj)?;
+    validate(obj, &wallet, &network, false)?;
+    let inputs = obj["inputs"].as_array().unwrap();
+    let outputs = obj["outputs"].as_array().unwrap();
+    let network_id = match network.as_str() {
+        "mainnet" => 0,
+        "testnet-10" => 1,
+        _ => return Err("Unsupported KIP-22 network".into()),
+    };
+    let mut out = b"KSPT\x08\x00".to_vec();
+    out.push(network_id);
+    out.extend_from_slice(&[0, 0, inputs.len() as u8, outputs.len() as u8]);
+    out.extend_from_slice(&[0; 38]);
+    let mut signature_counts = Vec::with_capacity(inputs.len());
+    let mut paths = Vec::new();
+    for input in inputs {
+        pskt::encode_input_kspt_v2_relay(&mut out, input)?;
+        // Zero signatures, then the two-byte length and the 34-byte redeem script.
+        signature_counts.push(out.len() - 37);
+        let (chain, index) = path(input)?;
+        paths.push(chain as u8 + 1);
+        paths.extend_from_slice(&index.to_le_bytes());
+    }
+    let mut recipients = 0;
+    for output in outputs {
+        pskt::encode_output_kspt(&mut out, output)?;
+        if output["proprietaries"]["kasSignerDerivation"].is_null() {
+            recipients += 1;
+            paths.extend_from_slice(&[0; 5]);
+        } else {
+            let (_, index) = path(output)?;
+            paths.push(2);
+            paths.extend_from_slice(&index.to_le_bytes());
+        }
+    }
+    if !(1..=4).contains(&recipients) || outputs.len() - recipients > 4 {
+        return Err("KIP-22 M5 supports up to four recipients and four change outputs".into());
+    }
+    out.extend_from_slice(&paths);
+    Ok((out, signature_counts))
+}
+
+#[wasm_bindgen]
+pub fn kip22_hardware_request(wire: &str) -> Result<String, JsValue> {
+    let obj = crate::vault_policy::decode(wire).map_err(error)?;
+    hardware_request(&obj).map(|(bytes, _)| hex::encode(bytes)).map_err(error)
+}
+
+fn merge_hardware_signature(wire: &str, signed: &str) -> Result<String, String> {
+    let mut obj = crate::vault_policy::decode(wire)?;
+    let (mut expected, offsets) = hardware_request(&obj)?;
+    let returned = hex::decode(signed).map_err(|_| "Invalid KIP-22 M5 response")?;
+    const SIGNATURE_RECORD_BYTES: usize = 66;
+    if returned.len() != expected.len() + offsets.len() * SIGNATURE_RECORD_BYTES {
+        return Err("Invalid KIP-22 M5 response length".into());
+    }
+    expected[5] = 1;
+    for (index, unsigned_offset) in offsets.into_iter().enumerate() {
+        let offset = unsigned_offset + index * SIGNATURE_RECORD_BYTES;
+        if returned[offset..offset + 3] != [1, 0, 1] {
+            return Err("Invalid KIP-22 M5 signature record".into());
+        }
+        let record = &returned[offset..offset + 1 + SIGNATURE_RECORD_BYTES];
+        expected.splice(offset..offset + 1, record.iter().copied());
+        let input = &mut obj["inputs"][index];
+        let redeem = hex::decode(input["redeemScript"].as_str().unwrap()).map_err(|_| "Invalid redeem")?;
+        let key = hex::encode([&[2], &redeem[1..33]].concat());
+        input["partialSigs"] = json!({key: {"schnorr": hex::encode(&record[3..])}});
+    }
+    if returned != expected { return Err("M5 changed the reviewed KIP-22 transaction".into()); }
+    let signed = encode(obj)?;
+    verify(&signed)?;
+    Ok(signed)
+}
+
+#[wasm_bindgen]
+pub fn kip22_merge_hardware(wire: &str, signed: &str) -> Result<String, JsValue> {
+    merge_hardware_signature(wire, signed).map_err(error)
+}
+
+#[wasm_bindgen]
 pub fn kip22_hot_wallet(mnemonic: Option<String>) -> Result<String, JsValue> {
     let imported = match mnemonic {
         Some(s) => crate::testnet_hot_wallet::import_for_purpose(&s, 22),
@@ -473,14 +562,21 @@ pub fn kip22_verify(wire: &str) -> Result<bool, JsValue> {
     Ok(true)
 }
 #[wasm_bindgen]
-pub async fn kip22_broadcast(wire: &str, url: &str) -> Result<String, JsValue> {
+pub async fn kip22_broadcast(wire: &str, url: &str, expected_network: &str) -> Result<String, JsValue> {
     verify(wire).map_err(error)?;
     let obj = crate::vault_policy::decode(wire).map_err(error)?;
     let (wallet, network) = context(&obj).map_err(error)?;
-    if network != "testnet-10" {
-        return Err(error("KIP-22 Mainnet broadcasting is not enabled".into()));
+    if network != expected_network {
+        return Err(error("KIP-22 transaction and selected node network differ".into()));
     }
-    rpc::assert_testnet10(url).await.map_err(error)?;
+    if network == "mainnet" {
+        let mut unsigned = obj.clone();
+        for input in unsigned["inputs"].as_array_mut().unwrap() {
+            input["partialSigs"] = json!({});
+        }
+        hardware_request(&unsigned).map_err(error)?;
+    }
+    rpc::assert_tangem_network(url, &network).await.map_err(error)?;
     let live = rpc::fetch_all_utxos(url, &wallet).await.map_err(error)?;
     for v in obj["inputs"].as_array().unwrap() {
         let (_, script) = pskt::parse_spk_hex(v["utxoEntry"]["scriptPublicKey"].as_str().unwrap())

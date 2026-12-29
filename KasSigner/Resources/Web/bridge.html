@@ -145,7 +145,7 @@
   try {
     post({ event: "status", message: "Loading KasSigner module…" });
     const runtimeVersion = "db218007d8f955c5";
-    const transactionRuntimeVersion = "16cc241d84db4e2a";
+    const transactionRuntimeVersion = "780631975090e7cc";
     const module = await import(
       `./pkg/kassee_web.js?runtime=${runtimeVersion}`
     );
@@ -440,6 +440,9 @@
         return runtime.import_kpub(payload.kpub.trim(), network);
       },
 
+      kip22PublicWallet(key, network) { return transactionModule.kip22_public_wallet(String(key), String(network)); },
+      kip22HardwareRequest(wire) { return transactionModule.kip22_hardware_request(String(wire)); },
+      kip22MergeHardware(wire, signed) { return transactionModule.kip22_merge_hardware(String(wire), String(signed)); },
       kip22HotWallet(mnemonic) {
         return JSON.parse(transactionModule.kip22_hot_wallet(mnemonic == null ? undefined : String(mnemonic)));
       },
@@ -449,9 +452,9 @@
       kip22Sign(wire, mnemonic) { return transactionModule.kip22_sign(String(wire), String(mnemonic)); },
       kip22Finalize(wire) { return transactionModule.kip22_finalize(String(wire)); },
       async kip22Broadcast(wire, nodeConfig) {
-        if (nodeConfig?.network !== "testnet-10") throw new Error("KIP-22 hot signing is Testnet 10 only.");
+        if (!["mainnet", "testnet-10"].includes(nodeConfig?.network)) throw new Error("Unsupported KIP-22 network.");
         const resolved = await resolveNode(nodeConfig);
-        return transactionModule.kip22_broadcast(String(wire), String(resolved.nodeURL));
+        return transactionModule.kip22_broadcast(String(wire), String(resolved.nodeURL), nodeConfig.network);
       },
       generateTestnet10Wallet() {
         return JSON.parse(transactionModule.generate_testnet10_wallet());

@@ -2032,7 +2032,14 @@ fn serialize_pskb_single_sig_inner(
                     .as_ref()
                     .is_ok_and(|candidate| candidate == script)
             }) {
-                if index >= 0x8000_0000 || (index > 511 && !wallet.kpub.starts_with("ktub")) {
+                // The legacy Mainnet relay has a smaller range. Permit a larger
+                // index only for the exact purpose-22-style P2SH change commitment.
+                let extended_kip22_change = index > 511 && index < 10_000
+                    && script.len() == 35 && script.starts_with(&[0xaa, 0x20])
+                    && crate::bip32::ExtPubKey::from_kpub(&wallet.kpub)
+                        .and_then(|account| crate::kip22::redeem(&account, 1, index as u32))
+                        .is_ok_and(|redeem| protected_vault_p2sh_script(&redeem).as_slice() == script.as_slice());
+                if index >= 0x8000_0000 || (index > 511 && !wallet.kpub.starts_with("ktub") && !extended_kip22_change) {
                     return Err("Change derivation index exceeds the signing format range".into());
                 }
                 proprietaries = serde_json::json!({

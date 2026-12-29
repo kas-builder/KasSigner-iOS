@@ -1174,7 +1174,10 @@ final class KasSignerEngine: NSObject, ObservableObject {
         }
 
         if draft.profile.isKip22Wallet {
-            guard draft.profile.isLocalTestnetWallet else { throw EngineError.javascript("KIP-22 hot wallets are Testnet 10 only.") }
+            guard draft.profile.isMainnetKip22M5Wallet
+                || (draft.profile.network == KaspaNetwork.testnet10.rawValue && !draft.profile.isTangemWallet) else {
+                throw EngineError.javascript("Unsupported KIP-22 signing account.")
+            }
             wallet["address_format"] = "kip22"
             wallet["network"] = draft.profile.network
         }
@@ -2199,6 +2202,33 @@ final class KasSignerEngine: NSObject, ObservableObject {
         }
     }
 
+    func importKip22Public(_ publicKey: String, network: KaspaNetwork) async throws -> WalletImportResult {
+        let key = network == .testnet10
+            ? try KpubQRPayload.canonicalTestnetKpub(publicKey)
+            : try KpubQRPayload.validatedMainnetKpub(publicKey)
+        try await ensureReady()
+        let result = try await webView.callAsyncJavaScript("return window.kaspi.kip22PublicWallet(key, network);",
+            arguments: ["key": key, "network": network.rawValue], in: nil, contentWorld: .page)
+        guard let raw = result as? String else { throw EngineError.invalidResponse }
+        return try JSONDecoder().decode(WalletImportResult.self, from: Data(raw.utf8))
+    }
+
+    func kip22HardwareRequest(_ wire: String) async throws -> String {
+        try await ensureReady()
+        let result = try await webView.callAsyncJavaScript("return window.kaspi.kip22HardwareRequest(wire);",
+            arguments: ["wire": wire], in: nil, contentWorld: .page)
+        guard let relay = result as? String else { throw EngineError.invalidResponse }
+        return relay
+    }
+
+    func mergeKip22Hardware(_ wire: String, signed: String) async throws -> String {
+        try await ensureReady()
+        let result = try await webView.callAsyncJavaScript("return window.kaspi.kip22MergeHardware(wire, signed);",
+            arguments: ["wire": wire, "signed": signed], in: nil, contentWorld: .page)
+        guard let merged = result as? String else { throw EngineError.invalidResponse }
+        return merged
+    }
+
     func signKip22PSKB(_ wire: String, mnemonic: String) async throws -> String {
         try await ensureReady()
         let result = try await webView.callAsyncJavaScript("return window.kaspi.kip22Sign(wire, mnemonic);",
@@ -2214,7 +2244,9 @@ final class KasSignerEngine: NSObject, ObservableObject {
     }
 
     func broadcastKip22PSKB(_ wire: String, nodeConfiguration: [String: Any]) async throws -> String {
-        guard nodeConfiguration["network"] as? String == "testnet-10" else { throw EngineError.invalidResponse }
+        guard let network = nodeConfiguration["network"] as? String, KaspaNetwork(rawValue: network) != nil else {
+            throw EngineError.invalidResponse
+        }
         try await ensureReady()
         let result = try await webView.callAsyncJavaScript("return await window.kaspi.kip22Broadcast(wire, node);",
             arguments: ["wire": wire, "node": nodeConfiguration], in: nil, contentWorld: .page)
@@ -2557,7 +2589,11 @@ final class KasSignerEngine: NSObject, ObservableObject {
         changeCount: Int = 20
     ) async throws -> WalletImportResult {
         if profile.isKip22Wallet {
-            guard profile.isLocalTestnetWallet, receiveCount >= 0, changeCount >= 0 else { throw EngineError.invalidResponse }
+            guard profile.isMainnetKip22M5Wallet
+                || (profile.network == KaspaNetwork.testnet10.rawValue && !profile.isTangemWallet) else {
+                throw EngineError.invalidResponse
+            }
+            guard receiveCount >= 0, changeCount >= 0 else { throw EngineError.invalidResponse }
             try await ensureReady()
             let wallet: [String: Any] = ["kpub": profile.kpub, "receive_addresses": profile.receiveAddresses,
                 "change_addresses": profile.changeAddresses, "next_receive_index": profile.nextReceiveIndex, "next_change_index": profile.nextChangeIndex]

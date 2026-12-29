@@ -7,8 +7,9 @@ struct WalletImportResult: Codable, Equatable {
     let receiveAddresses: [String]
     let changeAddresses: [String]
 
-    func publicProfile(name: String, network: KaspaNetwork) throws -> WalletProfile {
-        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+    func publicProfile(name: String, network: KaspaNetwork, addressFormat: WalletAddressFormat = .standard) throws -> WalletProfile {
+        guard addressFormat == .standard || network == .testnet10 || network == .mainnet,
+              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !receiveAddresses.isEmpty, !changeAddresses.isEmpty,
               (receiveAddresses + changeAddresses).allSatisfy({ $0.hasPrefix(network.addressPrefix) }) else {
             throw KasSignerEngine.EngineError.invalidResponse
@@ -17,7 +18,8 @@ struct WalletImportResult: Codable, Equatable {
         return WalletProfile(name: name.trimmingCharacters(in: .whitespacesAndNewlines), kpub: key,
             network: network.rawValue, receiveAddresses: receiveAddresses, changeAddresses: changeAddresses,
             requiresInitialDiscovery: true, requiresInitialHistorySync: true,
-            requiresTestnetVaultRecovery: network == .testnet10, signingMode: .external)
+            requiresTestnetVaultRecovery: network == .testnet10 && addressFormat == .standard,
+            signingMode: .external, addressFormat: addressFormat)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -154,13 +156,14 @@ final class TestnetAccountImportCoordinator: ObservableObject {
 
     /// Public-only import has no seed input or Keychain operations.
     func finishPublic(result: WalletImportResult, name: String, walletStore: WalletStore,
+                      addressFormat: WalletAddressFormat = .standard,
                       reassociateVaults: (WalletProfile) -> Bool,
                       recoverLegacyVaults: (WalletProfile) async throws -> Void) async -> Bool {
         guard !isRunning, !candidateSeedStored else { return false }
         isRunning = true; errorMessage = nil; savedProfileID = nil; stage = .savingAccount
         defer { isRunning = false }
         let proposed: WalletProfile
-        do { proposed = try result.publicProfile(name: name, network: .testnet10) }
+        do { proposed = try result.publicProfile(name: name, network: .testnet10, addressFormat: addressFormat) }
         catch { return fail("The public Testnet account could not be verified.") }
         let profile: WalletProfile
         if let existing = walletStore.profiles.first(where: {

@@ -8950,7 +8950,7 @@ struct SendUTXOSelectionView: View {
                 }
                 .font(.subheadline.weight(.semibold))
                 .buttonStyle(.bordered)
-            } else {
+            } else if !selectedUTXOs.isEmpty {
                 Button("Clear All") {
                     coinControlStore.clearSelection()
                 }

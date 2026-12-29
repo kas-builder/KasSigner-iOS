@@ -542,3 +542,136 @@ private extension FixedWidthInteger {
             }
     }
 }
+
+/// The same Borsh wRPC operations used by the vault runtime. Ask the node
+/// for mature acceptance so shallow reorganizations do not finalize rows.
+enum NodeTransactionAcceptance {
+    struct Segment {
+        let removed: [Data]
+        let tip: Data?
+        let matches: [Data: Data]
+    }
+
+    enum InvalidResponse: Error { case malformed }
+
+    private struct Reader {
+        var bytes: Data
+        var offset = 0
+
+        mutating func take(_ count: Int) throws -> Data {
+            guard count >= 0, count <= bytes.count - offset else { throw InvalidResponse.malformed }
+            defer { offset += count }
+            return Data(bytes[offset..<(offset + count)])
+        }
+
+        mutating func number<T: FixedWidthInteger>(_ type: T.Type) throws -> T {
+            T(littleEndianBytes: Array(try take(MemoryLayout<T>.size)), at: 0)
+        }
+
+        func envelope() throws -> Reader {
+            var reader = self
+            guard try reader.number(UInt8.self) == 1 else { throw InvalidResponse.malformed }
+            let length = Int(try reader.number(UInt32.self))
+            let body = try reader.take(length)
+            guard reader.offset == bytes.count else { throw InvalidResponse.malformed }
+            return Reader(bytes: body)
+        }
+
+        mutating func hashes() throws -> [Data] {
+            let count = Int(try number(UInt32.self))
+            guard count <= (bytes.count - offset) / 32 else { throw InvalidResponse.malformed }
+            return try (0..<count).map { _ in try take(32) }
+        }
+    }
+
+    private static func rpc(_ url: URL, operation: UInt8, payload: Data) async throws -> Data {
+        let id = UInt64.random(in: 1...UInt64.max)
+        var frame = Data([1])
+        frame.appendLittleEndian(id)
+        frame.append(operation)
+        frame.appendLengthPrefixed(payload)
+        let socket = URLSession.shared.webSocketTask(with: url)
+        socket.maximumMessageSize = 8 * 1024 * 1024
+        socket.resume()
+        defer { socket.cancel(with: .goingAway, reason: nil) }
+        return try await withTaskCancellationHandler {
+            let timeout = Task {
+                try await Task.sleep(for: .seconds(6))
+                socket.cancel(with: .goingAway, reason: nil)
+            }
+            defer { timeout.cancel() }
+            try await socket.send(.data(frame))
+            guard case .data(let data) = try await socket.receive() else { throw InvalidResponse.malformed }
+            var reader = Reader(bytes: data)
+            guard try reader.number(UInt8.self) == 1,
+                  try reader.number(UInt64.self) == id,
+                  try reader.number(UInt8.self) == 0 else { throw InvalidResponse.malformed }
+            switch try reader.number(UInt8.self) {
+            case 0: break
+            case 1:
+                guard try reader.number(UInt8.self) == operation else { throw InvalidResponse.malformed }
+            default: throw InvalidResponse.malformed
+            }
+            return try reader.take(data.count - reader.offset)
+        } onCancel: {
+            socket.cancel(with: .goingAway, reason: nil)
+        }
+    }
+
+    static func sink(_ url: URL) async throws -> Data {
+        let response = try await rpc(url, operation: 120, payload: Data([1, 0]))
+        var reader = try Reader(bytes: response).envelope()
+        guard try reader.number(UInt16.self) == 1, reader.bytes.count == 34 else {
+            throw InvalidResponse.malformed
+        }
+        return try reader.take(32)
+    }
+
+    static func segment(_ url: URL, from anchor: Data, matching ids: Set<Data>,
+                        minimumConfirmations: UInt64) async throws -> Segment {
+        var payload = Data([2, 0])
+        payload.append(anchor)
+        payload.append(contentsOf: [1, 1]) // Include accepted IDs and a minimum depth.
+        payload.appendLittleEndian(minimumConfirmations)
+        let response = try await rpc(url, operation: 128, payload: payload)
+        return try decodeSegment(response, matching: ids)
+    }
+
+    static func decodeSegment(_ response: Data, matching ids: Set<Data>) throws -> Segment {
+        var reader = try Reader(bytes: response).envelope()
+        guard try reader.number(UInt16.self) == 1 else { throw InvalidResponse.malformed }
+        let removed = try reader.hashes()
+        let added = try reader.hashes()
+        guard try reader.number(UInt32.self) == added.count else { throw InvalidResponse.malformed }
+        var matches: [Data: Data] = [:]
+        for block in added {
+            guard try reader.take(32) == block else { throw InvalidResponse.malformed }
+            for transaction in try reader.hashes() where ids.contains(transaction) {
+                matches[transaction] = block
+            }
+        }
+        guard reader.offset == reader.bytes.count else { throw InvalidResponse.malformed }
+        return Segment(removed: removed, tip: added.last, matches: matches)
+    }
+
+    static func blueScore(_ url: URL, block: Data) async throws -> UInt64 {
+        var payload = Data([1, 0])
+        payload.append(block)
+        payload.append(0) // Header only.
+        let response = try await rpc(url, operation: 126, payload: payload)
+        var reader = try Reader(bytes: response).envelope()
+        guard try reader.number(UInt16.self) == 1 else { throw InvalidResponse.malformed }
+        var body = Reader(bytes: try reader.take(Int(try reader.number(UInt32.self))))
+        guard try body.number(UInt16.self) == 1 else { throw InvalidResponse.malformed }
+        var header = Reader(bytes: try body.take(Int(try body.number(UInt32.self))))
+        guard try header.number(UInt16.self) == 1, try header.take(32) == block else {
+            throw InvalidResponse.malformed
+        }
+        _ = try header.take(2) // Block version.
+        let levels = try header.number(UInt32.self)
+        guard levels <= 256 else { throw InvalidResponse.malformed }
+        for _ in 0..<levels { _ = try header.hashes() }
+        _ = try header.take(96 + 8 + 4 + 8 + 8 + 24)
+        return try header.number(UInt64.self)
+    }
+}

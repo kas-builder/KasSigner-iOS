@@ -26,6 +26,9 @@ struct WalletProfile: Identifiable, Codable, Equatable {
     let network: String
     let addressFormat: WalletAddressFormat
     var isKip22Wallet: Bool { addressFormat == .kip22 }
+    var isMainnetKip22M5Wallet: Bool {
+        isKip22Wallet && network == "mainnet" && signingMode == .external
+    }
     let signingMode: WalletSigningMode
     var tangem: TangemAccountDescriptor?
 
@@ -121,7 +124,8 @@ struct WalletProfile: Identifiable, Codable, Equatable {
         signingMode = try container.decodeIfPresent(WalletSigningMode.self, forKey: .signingMode)
             ?? (network == KaspaNetwork.testnet10.rawValue ? .localTestnet : .external)
         addressFormat = try container.decodeIfPresent(WalletAddressFormat.self, forKey: .addressFormat) ?? .standard
-        guard addressFormat == .standard || (network == "testnet-10" && signingMode == .localTestnet) else {
+        guard addressFormat == .standard || (network == "mainnet" && signingMode == .external)
+            || (network == "testnet-10" && (signingMode == .localTestnet || signingMode == .external)) else {
             throw DecodingError.dataCorruptedError(forKey: .addressFormat, in: container, debugDescription: "Unsupported KIP-22 signing configuration")
         }
         tangem = try container.decodeIfPresent(TangemAccountDescriptor.self, forKey: .tangem)
