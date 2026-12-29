@@ -58,6 +58,22 @@ for (const [network, key, expected, prefix] of [
  }
 }
 console.log('PASS: raw public account import for P2PK and KIP-22 on Mainnet and Testnet 10');
+// Restore from the public key encoded in each labeled M5 export. Compare
+// against independently derived, checked-in addresses rather than another
+// runtime result so a future path change cannot move both sides of the test.
+for (const [network, tag, key, vectorField] of [
+ ['mainnet', 'kip22m:', fixture.kpub, 'mainnet'],
+ ['testnet-10', 'kip22:', fixture.ktub, 'testnet'],
+]) {
+ const exportCode = tag + key;
+ const recovered = JSON.parse(r.kip22_public_wallet(exportCode.slice(tag.length), network));
+ assert.equal(recovered.kpub, key);
+ for (const {chain, index, [vectorField]: expected} of fixture.vectors) {
+  assert.equal(recovered[chain === 0 ? 'receive_addresses' : 'change_addresses'][index], expected);
+ }
+ console.log(`PASS: ${network} purpose-22 public recovery matches fixed receive and change addresses`);
+}
+
 const generated=JSON.parse(r.kip22_hot_wallet());assert.equal(generated.addressFormat,'kip22');
 assert.equal(JSON.parse(r.kip22_hot_wallet(generated.mnemonic)).wallet.kpub,generated.wallet.kpub);
 
