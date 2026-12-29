@@ -32,6 +32,30 @@ for (const [network, key, expected, prefix] of [
  if (network === 'testnet-10') {
   assert.deepEqual(JSON.parse(r.import_kpub(legacy.kpub, network)), legacy);
  }
+ for (const [addressFormat, imported] of [['standard', pastedP2PK], ['kip22', pastedKip22]]) {
+  const saved = JSON.parse(JSON.stringify({ addressFormat, wallet: imported }));
+  const wireWallet = JSON.stringify(saved.wallet);
+  const kip22 = saved.addressFormat === 'kip22';
+  const expanded = JSON.parse(kip22
+   ? r.kip22_extend_addresses(wireWallet, 1, 1, network)
+   : r.extend_addresses(wireWallet, 1, 1, network));
+  for (const chain of ['receive_addresses', 'change_addresses']) {
+   assert.deepEqual(expanded[chain].slice(0, 20), imported[chain]);
+   assert.equal(JSON.parse(r.decode_address(expanded[chain][20])).version, kip22 ? 8 : 0);
+  }
+  const payload = JSON.parse(r.decode_address(expanded.receive_addresses[20])).payload;
+  const input = {tx_id: '31'.repeat(32), index: 0, amount: 1_000_000_000,
+   script_public_key: kip22 ? 'aa20' + payload + '87' : '20' + payload + 'ac',
+   block_daa_score: 1, derivation_chain: 'receive', derivation_index: 20};
+  const extendedWallet = JSON.stringify(expanded);
+  const recipients = JSON.stringify([{address: expanded.receive_addresses[0], amount_sompi: 100_000_000}]);
+  const wire = await r.create_send_pskb_with_utxos(extendedWallet, 'standard', recipients,
+   0n, 150, false, '[]', JSON.stringify([input]));
+  const prepared = kip22 ? r.kip22_prepare(wire, extendedWallet, network) : wire;
+  const summary = JSON.parse(r.pskt_summary(prepared, network));
+  assert.equal(summary.input_count, 1);
+  assert.equal(summary.output_count, 2);
+ }
 }
 console.log('PASS: raw public account import for P2PK and KIP-22 on Mainnet and Testnet 10');
 const generated=JSON.parse(r.kip22_hot_wallet());assert.equal(generated.addressFormat,'kip22');

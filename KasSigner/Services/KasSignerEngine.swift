@@ -804,17 +804,27 @@ final class KasSignerEngine: NSObject, ObservableObject {
         return wallet
     }
 
-    func testnetHotWallet(mnemonic: String? = nil, addressFormat: WalletAddressFormat = .standard) async throws -> TestnetHotWalletImportResult {
+    func testnetHotWallet(mnemonic: String? = nil, addressFormat: WalletAddressFormat) async throws -> TestnetHotWalletImportResult {
         try await ensureReady()
         let result = try await webView.callAsyncJavaScript(
-            "return kip22 ? window.kaspi.kip22HotWallet(mnemonic) : (mnemonic == null ? window.kaspi.generateTestnet10Wallet() : window.kaspi.restoreTestnet10Wallet(mnemonic));",
+            """
+            if (kip22) return window.kaspi.kip22HotWallet(mnemonic);
+            const standard = mnemonic == null ? window.kaspi.generateTestnet10Wallet()
+                : window.kaspi.restoreTestnet10Wallet(mnemonic);
+            return { ...standard, addressFormat: "standard" };
+            """,
             arguments: ["mnemonic": mnemonic as Any? ?? NSNull(), "kip22": addressFormat == .kip22],
             in: nil,
             contentWorld: .page
         )
         guard let json = result as? [String: Any] else { throw EngineError.invalidResponse }
         let data = try JSONSerialization.data(withJSONObject: json)
-        return try JSONDecoder().decode(TestnetHotWalletImportResult.self, from: data)
+        let imported = try JSONDecoder().decode(TestnetHotWalletImportResult.self, from: data)
+        guard imported.addressFormat == addressFormat else {
+            throw EngineError.javascript("The wallet engine returned a different address format. The account was not saved.")
+        }
+        try imported.wallet.validateAddressPools(network: .testnet10, addressFormat: addressFormat)
+        return imported
     }
 
 

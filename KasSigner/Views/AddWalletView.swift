@@ -484,6 +484,10 @@ struct AddWalletView: View {
                     errorMessage = "Account cleanup is still pending. Reopen the app before importing this account again."
                     return
                 }
+                guard existing.addressFormat == result.addressFormat else {
+                    errorMessage = "This account key is already saved with a different address format."
+                    return
+                }
                 if !existing.requiresTestnetVaultRecovery {
                     duplicateProfile = existing
                     return

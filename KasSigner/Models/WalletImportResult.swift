@@ -7,13 +7,20 @@ struct WalletImportResult: Codable, Equatable {
     let receiveAddresses: [String]
     let changeAddresses: [String]
 
-    func publicProfile(name: String, network: KaspaNetwork, addressFormat: WalletAddressFormat = .standard) throws -> WalletProfile {
-        guard addressFormat == .standard || network == .testnet10 || network == .mainnet,
-              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !receiveAddresses.isEmpty, !changeAddresses.isEmpty,
-              (receiveAddresses + changeAddresses).allSatisfy({ $0.hasPrefix(network.addressPrefix) }) else {
+    func validateAddressPools(network: KaspaNetwork, addressFormat: WalletAddressFormat) throws {
+        let prefix = network.addressPrefix + (addressFormat == .kip22 ? "p" : "q")
+        guard !receiveAddresses.isEmpty, !changeAddresses.isEmpty,
+              receiveAddresses.allSatisfy({ $0.hasPrefix(prefix) }),
+              changeAddresses.allSatisfy({ $0.hasPrefix(prefix) }) else {
+            throw KasSignerEngine.EngineError.javascript("The derived addresses do not match the selected address format and network.")
+        }
+    }
+
+    func publicProfile(name: String, network: KaspaNetwork, addressFormat: WalletAddressFormat) throws -> WalletProfile {
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw KasSignerEngine.EngineError.invalidResponse
         }
+        try validateAddressPools(network: network, addressFormat: addressFormat)
         let key = network == .testnet10 ? try KpubQRPayload.canonicalTestnetKpub(kpub) : kpub
         return WalletProfile(name: name.trimmingCharacters(in: .whitespacesAndNewlines), kpub: key,
             network: network.rawValue, receiveAddresses: receiveAddresses, changeAddresses: changeAddresses,
@@ -30,12 +37,10 @@ struct WalletImportResult: Codable, Equatable {
 }
 
 struct TestnetHotWalletImportResult: Decodable {
-    let addressFormat: WalletAddressFormat?
+    let addressFormat: WalletAddressFormat
     let mnemonic: String
     let wallet: WalletImportResult
-    init(mnemonic: String, wallet: WalletImportResult, addressFormat: WalletAddressFormat? = nil) {
-        self.mnemonic = mnemonic; self.wallet = wallet; self.addressFormat = addressFormat
-    }
+
 }
 
 @MainActor
@@ -89,6 +94,9 @@ final class TestnetAccountImportCoordinator: ObservableObject {
             guard !walletStore.pendingAccountDeletionIDs.contains(existing.id) else {
                 return fail("Account cleanup is still pending. Reopen the app before importing this account again.")
             }
+            guard existing.addressFormat == result.addressFormat else {
+                return fail("This account key is already saved with a different address format.")
+            }
             if candidateSeedStored, let candidate {
                 if candidate.id != existing.id {
                     do { try removeSeed(candidate.id) }
@@ -122,10 +130,11 @@ final class TestnetAccountImportCoordinator: ObservableObject {
                     requiresInitialDiscovery: isRestoring,
                     requiresInitialHistorySync: isRestoring,
                     requiresTestnetVaultRecovery: result.addressFormat != .kip22,
-                    addressFormat: result.addressFormat ?? .standard
+                    addressFormat: result.addressFormat
                 )
             }
-            guard let proposed = candidate, proposed.kpub == result.wallet.kpub else {
+            guard let proposed = candidate, proposed.kpub == result.wallet.kpub,
+                  proposed.addressFormat == result.addressFormat else {
                 return fail("Cancel this import before choosing another account.")
             }
             if !candidateSeedStored {
@@ -156,7 +165,7 @@ final class TestnetAccountImportCoordinator: ObservableObject {
 
     /// Public-only import has no seed input or Keychain operations.
     func finishPublic(result: WalletImportResult, name: String, walletStore: WalletStore,
-                      addressFormat: WalletAddressFormat = .standard,
+                      addressFormat: WalletAddressFormat,
                       reassociateVaults: (WalletProfile) -> Bool,
                       recoverLegacyVaults: (WalletProfile) async throws -> Void) async -> Bool {
         guard !isRunning, !candidateSeedStored else { return false }
@@ -173,12 +182,15 @@ final class TestnetAccountImportCoordinator: ObservableObject {
             guard !walletStore.pendingAccountDeletionIDs.contains(existing.id) else {
                 return fail("Account cleanup is still pending. Reopen the app before importing this account again.")
             }
+            guard existing.addressFormat == proposed.addressFormat else {
+                return fail("This account key is already saved with a different address format.")
+            }
             profile = existing
             savedProfileID = existing.id
             walletStore.selectedProfileID = existing.id
             if !existing.requiresTestnetVaultRecovery { stage = .complete; return true }
         } else {
-            if let candidate, candidate.kpub != proposed.kpub {
+            if let candidate, candidate.kpub != proposed.kpub || candidate.addressFormat != proposed.addressFormat {
                 return fail("Cancel this import before choosing another account.")
             }
             if candidate == nil { candidate = proposed }
