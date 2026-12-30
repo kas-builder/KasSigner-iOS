@@ -35,13 +35,7 @@ enum AddressDetailsData {
             values.append(UInt8(value))
         }
         guard values.count >= 9 else { return nil }
-        let generators: [UInt64] = [0x98f2bc8e61, 0x79b76d99e2, 0xf33e5fb3c4, 0xae2eabe2a8, 0x1e4f43e470]
-        var checksum: UInt64 = 1
-        for value in parts[0].utf8.map({ $0 & 31 }) + [0] + values {
-            let top = checksum >> 35
-            checksum = ((checksum & 0x07ffffffff) << 5) ^ UInt64(value)
-            for bit in 0..<5 where top & (1 << bit) != 0 { checksum ^= generators[bit] }
-        }
+        let checksum = addressChecksum(prefix: parts[0], values: values)
         guard checksum == 1 else { return nil }
         var accumulator = 0, bits = 0
         var bytes: [UInt8] = []
@@ -61,6 +55,57 @@ enum AddressDetailsData {
         case (8, 32): return Decoded(type: "P2SH", script: [0xaa, 0x20] + payload + [0x87])
         default: return nil
         }
+    }
+
+    static func address(for script: [UInt8], network: KaspaNetwork) -> String? {
+        let version: UInt8
+        let payload: ArraySlice<UInt8>
+        switch (script.count, script.first, script.last) {
+        case (34, 0x20?, 0xac?):
+            version = 0
+            payload = script.dropFirst().dropLast()
+        case (35, 0x21?, 0xab?):
+            version = 1
+            payload = script.dropFirst().dropLast()
+        case (35, 0xaa?, 0x87?) where script[1] == 0x20:
+            version = 8
+            payload = script.dropFirst(2).dropLast()
+        default:
+            return nil
+        }
+
+        let prefix = network.addressPrefix.dropLast()
+        let alphabet = Array("qpzry9x8gf2tvdw0s3jn54khce6mua7l")
+        var values: [UInt8] = []
+        var buffer: UInt16 = 0
+        var bits = 0
+        for byte in [version] + payload {
+            buffer = (buffer << 8) | UInt16(byte)
+            bits += 8
+            while bits >= 5 {
+                bits -= 5
+                values.append(UInt8((buffer >> bits) & 31))
+            }
+        }
+        if bits > 0 {
+            values.append(UInt8((buffer << (5 - bits)) & 31))
+        }
+        let checksum = addressChecksum(prefix: prefix, values: values + Array(repeating: 0, count: 8)) ^ 1
+        for shift in stride(from: 35, through: 0, by: -5) {
+            values.append(UInt8((checksum >> shift) & 31))
+        }
+        return network.addressPrefix + String(values.map { alphabet[Int($0)] })
+    }
+
+    private static func addressChecksum(prefix: Substring, values: [UInt8]) -> UInt64 {
+        let generators: [UInt64] = [0x98f2bc8e61, 0x79b76d99e2, 0xf33e5fb3c4, 0xae2eabe2a8, 0x1e4f43e470]
+        var checksum: UInt64 = 1
+        for value in prefix.utf8.map({ $0 & 31 }) + [0] + values {
+            let top = checksum >> 35
+            checksum = ((checksum & 0x07ffffffff) << 5) ^ UInt64(value)
+            for bit in 0..<5 where top & (1 << bit) != 0 { checksum ^= generators[bit] }
+        }
+        return checksum
     }
 
     static func summary(address: String, utxos: [WalletUTXO]?, isKip22: Bool = false) -> Summary {

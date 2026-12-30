@@ -1777,6 +1777,36 @@ struct UTXOsView: View {
                 .buttonStyle(SubtlePressButtonStyle())
             }
 
+            if let address = AddressDetailsData.address(for: utxo.scriptPublicKey, network: preferences.network) {
+                Divider()
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Output Address")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    Button {
+                        openURL(preferences.explorer.addressURL(address, network: preferences.network))
+                    } label: {
+                        HStack(alignment: .top, spacing: 8) {
+                            Text(address)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                            Image(systemName: "arrow.up.right")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 2)
+                        }
+                    }
+                    .buttonStyle(SubtlePressButtonStyle())
+                    .accessibilityLabel(Text("Open address \(address) in explorer"))
+                }
+            }
+
             Divider()
 
             HStack(alignment: .center, spacing: 8) {

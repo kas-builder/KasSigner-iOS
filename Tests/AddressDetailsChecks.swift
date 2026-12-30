@@ -11,6 +11,8 @@ import Foundation
         for (i,address) in addresses.enumerated() {
             guard let decoded = AddressDetailsData.decode(address) else { fatalError("Valid fixture rejected") }
             precondition(decoded.type == expectedTypes[i % 6])
+            let network: KaspaNetwork = address.hasPrefix("kaspatest:") ? .testnet10 : .mainnet
+            precondition(AddressDetailsData.address(for: decoded.script, network: network) == address)
             let kip22 = AddressDetailsData.summary(address: address, utxos: nil, isKip22: true)
             precondition(kip22.type == (decoded.type == "P2SH" ? "P2SH (KIP-22)" : decoded.type))
             vectors.append(Vector(address: address,type: decoded.type,
@@ -46,6 +48,8 @@ import Foundation
             let output = WalletUTXO(txID: "unknown", index: 0, amount: 1, scriptPublicKey: script,
                 blockDAAScore: 1, covenantID: nil)
             precondition(output.outputTypeLabel == "Unknown")
+            precondition(AddressDetailsData.address(for: script, network: .mainnet) == nil)
+            precondition(AddressDetailsData.address(for: script, network: .testnet10) == nil)
         }
         let output = { (script: [UInt8]) in
             WalletUTXO(txID: "summary", index: 0, amount: 1, scriptPublicKey: script,
